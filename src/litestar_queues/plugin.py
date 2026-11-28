@@ -28,7 +28,7 @@ if TYPE_CHECKING:
     from litestar.datastructures import State
 
     from litestar_queues.backends import BaseQueueBackend
-    from litestar_queues.events import QueueEventPublisher
+    from litestar_queues.events import QueueEventPublisher, QueueEventsConfig
     from litestar_queues.events.typing import ChannelsLike
 
 __all__ = ("QueuePlugin",)
@@ -64,6 +64,20 @@ _MISSING_APP_PATH_ERROR = (
 
 def _find_registered_channels_plugin(plugins: "Iterable[object]") -> "ChannelsLike | None":
     return next((plugin for plugin in plugins if isinstance(plugin, ChannelsPlugin)), None)
+
+
+def _is_unregistered_explicit_channels(events: "QueueEventsConfig | None", plugins: "Iterable[object]") -> "bool":
+    """Return whether ``events.channels`` is a target Litestar will never start.
+
+    A bare backend is never a Litestar plugin, and a ``ChannelsPlugin`` missing
+    from ``app.plugins`` gets no lifespan, so the queue plugin must open and
+    close either one itself.
+
+    Returns:
+        ``True`` when the queue plugin owns the explicit Channels lifecycle.
+    """
+    explicit = events.channels if events is not None else None
+    return explicit is not None and not any(plugin is explicit for plugin in plugins)
 
 
 def _process_local_channels_backend(channels: "object | None") -> "str | None":
@@ -194,7 +208,10 @@ class QueuePlugin(InitPlugin, CLIPlugin):
             and event_config.channels is None
         ):
             self._auto_channels_backend = _find_registered_channels_plugin(app_config.plugins)
-        self._event_publisher = self._config.get_event_publisher(channels_backend=self._auto_channels_backend)
+        self._event_publisher = self._config.get_event_publisher(
+            channels_backend=self._auto_channels_backend,
+            manage_channels_lifecycle=_is_unregistered_explicit_channels(event_config, app_config.plugins),
+        )
         app_config.dependencies.update(self._config.dependencies)
         app_config.signature_namespace.update(self._config.signature_namespace)
         state = {

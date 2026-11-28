@@ -150,7 +150,7 @@ def test_app_publisher_is_non_owning_and_worker_publisher_is_owning() -> "None":
         )
     )
 
-    app_service = plugin.get_service(plugin.on_app_init(AppConfig()).state)
+    app_service = plugin.get_service(plugin.on_app_init(AppConfig(plugins=[channels])).state)
     worker_service = plugin.create_worker_service()
 
     app_sink = app_service.get_event_publisher().sink
@@ -160,6 +160,66 @@ def test_app_publisher_is_non_owning_and_worker_publisher_is_owning() -> "None":
     assert app_sink.manages_lifecycle is False
     assert worker_sink.manages_lifecycle is True
     assert worker_service.get_queue_backend() is not app_service.get_queue_backend()
+
+
+def test_app_publisher_owns_explicit_channels_plugin_that_is_not_registered() -> "None":
+    channels = ChannelsPlugin(backend=MemoryChannelsBackend(), arbitrary_channels_allowed=True)
+    plugin = QueuePlugin(
+        QueueConfig(
+            queue_backend="memory",
+            worker=WorkerConfig(placement="external"),
+            events=QueueEventsConfig(channels=channels, delivery=EventDeliveryConfig(buffer=None)),
+        )
+    )
+
+    app_sink = plugin.get_service(plugin.on_app_init(AppConfig()).state).get_event_publisher().sink
+
+    assert isinstance(app_sink, ChannelsQueueEventSink)
+    assert app_sink.manages_lifecycle is True
+
+
+async def test_explicit_bare_channels_backend_is_started_and_stopped_by_the_plugin(
+    caplog: "pytest.LogCaptureFixture",
+) -> "None":
+    """A bare backend in ``events.channels`` is not a Litestar plugin, so QueuePlugin owns its lifecycle."""
+    order: "list[str]" = []
+
+    @task("tests.bare_backend_publisher")
+    async def bare_backend_publisher() -> "str":
+        await publish_task_progress(percent=50)
+        return "ok"
+
+    backend = _RecordingMemoryChannelsBackend(order, history=100)
+    plugin = QueuePlugin(
+        QueueConfig(
+            queue_backend="memory",
+            worker=WorkerConfig(placement="asgi", poll_interval=0.01),
+            events=QueueEventsConfig(
+                channels=backend, delivery=EventDeliveryConfig(buffer=None, publish_global_lifecycle=True)
+            ),
+        )
+    )
+    app = Litestar(plugins=[plugin])
+
+    with caplog.at_level(logging.WARNING, logger="litestar_queues.events.publisher"):
+        async with AsyncTestClient(app=app) as client:
+            publisher = client.app.state["queue_event_publisher"]
+            assert isinstance(publisher.sink, ChannelsQueueEventSink)
+            assert publisher.sink.manages_lifecycle is True
+
+            result = await client.app.state["queue_service"].enqueue(bare_backend_publisher)
+            for _ in range(500):
+                await result.refresh()
+                if result.status == "completed":
+                    break
+                await asyncio.sleep(0.01)
+            assert result.status == "completed"
+            history = await backend.get_history(QueueChannels.queue("default"))
+
+    assert "Queue event publish failed" not in caplog.text
+    assert "publish_after_shutdown" not in order
+    assert order == ["channels_shutdown"]
+    assert any(b"task.progress" in payload for payload in history)
 
 
 def test_importing_litestar_queues_does_not_load_click() -> "None":
