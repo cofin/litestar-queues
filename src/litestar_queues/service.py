@@ -994,18 +994,13 @@ class QueueService:
         scope = provider(task_obj, record, task_context)
         extra_kwargs = await scope.__aenter__()
         try:
-            if payload_signature is None:
-                result = await task_obj.execute_record(
-                    record, task_context=task_context, extra_kwargs=extra_kwargs, sync_executor=self._sync_executor
-                )
-            else:
-                result = await task_obj.execute_record(
-                    record,
-                    task_context=task_context,
-                    extra_kwargs=extra_kwargs,
-                    sync_executor=self._sync_executor,
-                    payload_signature=payload_signature,
-                )
+            result = await task_obj.execute_record(
+                record,
+                task_context=task_context,
+                extra_kwargs=extra_kwargs,
+                sync_executor=self._sync_executor,
+                payload_signature=payload_signature,
+            )
         except BaseException as exc:
             await self._close_dependency_scope(scope, record, exc)
             raise

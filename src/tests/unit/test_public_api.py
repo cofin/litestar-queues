@@ -299,6 +299,7 @@ from litestar_queues import QueueConfig
 
 for module_name in (
     "advanced_alchemy",
+    "dishka",
     "opentelemetry",
     "prometheus_client",
     "redis",

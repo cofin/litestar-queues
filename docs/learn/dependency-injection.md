@@ -22,62 +22,8 @@ and resolves the marked parameters. Supply the ordinary task arguments when
 you enqueue. Marked parameters are supplied at execution and stay out of the
 stored payload and argument-based uniqueness.
 
-```python
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
-
-from dishka import FromDishka, Provider, Scope, make_async_container
-from dishka.integrations.litestar import inject, setup_dishka
-from litestar import Litestar, post
-from litestar.params import FromPath
-
-from litestar_queues import QueueConfig, QueuePlugin, QueueService, WorkerConfig, task
-from litestar_queues.integrations.dishka import DishkaTaskDependencyProvider, QueueServiceProvider
-
-
-class Greeting:
-    def format(self, name: str) -> str:
-        return f"Hello, {name}"
-
-
-@task
-async def greet(name: str, *, greeting: FromDishka[Greeting]) -> str:
-    return greeting.format(name)
-
-
-@post("/greet/{name:str}", status_code=202)
-@inject
-async def enqueue_greeting(name: FromPath[str], queue: FromDishka[QueueService]) -> dict[str, str]:
-    result = await queue.enqueue(greet, name)
-    return {"task_id": str(result.id)}
-
-
-dependencies = DishkaTaskDependencyProvider()
-queue_plugin = QueuePlugin(
-    QueueConfig(queue_backend="memory", worker=WorkerConfig(placement="asgi"), task_dependency_provider=dependencies)
-)
-
-
-def make_container():
-    services = Provider()
-    services.provide(Greeting, scope=Scope.APP)
-    return make_async_container(services, QueueServiceProvider(queue_plugin))
-
-
-container = make_container()
-
-
-@asynccontextmanager
-async def dishka_lifespan(app: Litestar) -> AsyncIterator[None]:
-    try:
-        yield
-    finally:
-        await container.close()
-
-
-app = Litestar(route_handlers=[enqueue_greeting], plugins=[queue_plugin], lifespan=[dishka_lifespan])
-setup_dishka(container, app)
-dependencies.bind(container)
+```python title="docs/examples/learn/dishka_dependency_injection.py"
+--8<-- "docs/examples/learn/dishka_dependency_injection.py"
 ```
 
 `POST /greet/Ada` returns a task ID. The worker resolves `Greeting` in the
@@ -92,7 +38,7 @@ its running service lifecycle. Helpers can also use
 
 For server or external workers that build their own container, use
 `DishkaTaskDependencyProvider(container_factory=make_container)`. The factory
-runs in the worker process during queue startup. The provider closes a
+runs in the worker process on the first task attempt. The provider closes a
 factory-created root during queue shutdown. A root supplied through `bind()`
 belongs to the application. Keep it open until the queue service has stopped.
 Use shared queue storage for separate worker processes.
@@ -118,7 +64,7 @@ Both `task_dependency_provider` and `task_dependency_resolver` can yield a share
 
 1. **Standard Signatures**: When a task function does not declare a `**kwargs` (`VAR_KEYWORD`) parameter, `litestar-queues` filters the yielded mapping to inject only keys matching parameters declared in the task's `inspect.Signature` that were not already supplied explicitly at `enqueue()` time.
 2. **Variadic Signatures (`**kwargs`)**: When a task declares `**kwargs`, all non-overlapping keys from the provider or resolver mapping are forwarded.
-3. **Explicit Enqueue Precedence**: Arguments passed explicitly to `await queue_service.enqueue(task_fn, ...)` always take precedence over keys yielded by a provider or resolver.
+3. **Explicit Enqueue Precedence**: Arguments passed explicitly to `await queue_service.enqueue(task_fn, ...)` take precedence over keys yielded by a provider or resolver, except for parameters declared attempt-injected via `dependency_parameter_names(task)` (such as `FromDishka` parameters), which are excluded from stored payloads and raise `TypeError` if passed to `enqueue()`.
 
 ## Lifecycle & Teardown Guarantees
 

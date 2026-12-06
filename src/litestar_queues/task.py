@@ -657,12 +657,14 @@ class Task(Generic[P, T]):
         """
         kwargs = dict(record.kwargs)
         injected = self._filter_extra_kwargs(extra_kwargs) if extra_kwargs else {}
-        if task_context is not None and self._accepts_task_context():
-            injected["_task_context"] = task_context
+        context_value = task_context if task_context is not None and self._accepts_task_context() else None
         if payload_signature is not None:
-            call = self._bind_injected_call(payload_signature, record.args, kwargs, injected)
+            call = self._bind_injected_call(payload_signature, record.args, kwargs, injected, context_value)
             return await self._invoke(call.args, call.kwargs, sync_executor=sync_executor)
-        kwargs.update(injected)
+        for name, value in injected.items():
+            kwargs.setdefault(name, value)
+        if context_value is not None:
+            kwargs["_task_context"] = context_value
         return await self._invoke(record.args, kwargs, sync_executor=sync_executor)
 
     def _bind_injected_call(
@@ -671,6 +673,7 @@ class Task(Generic[P, T]):
         args: "tuple[Any, ...]",
         kwargs: "dict[str, Any]",
         injected: "Mapping[str, object]",
+        task_context: "TaskExecutionContext | None" = None,
     ) -> "inspect.BoundArguments":
         signature = self.signature
         for name in signature.parameters.keys() - payload_signature.parameters.keys():
@@ -683,9 +686,18 @@ class Task(Generic[P, T]):
         for name, value in injected.items():
             parameter = signature.parameters.get(name)
             if parameter is not None and parameter.kind in (parameter.POSITIONAL_OR_KEYWORD, parameter.KEYWORD_ONLY):
-                arguments[name] = value
+                arguments.setdefault(name, value)
             elif keyword_rest is not None:
-                arguments.setdefault(keyword_rest, {})[name] = value
+                arguments.setdefault(keyword_rest, {}).setdefault(name, value)
+        if task_context is not None:
+            context_param = signature.parameters.get("_task_context")
+            if context_param is not None and context_param.kind in (
+                context_param.POSITIONAL_OR_KEYWORD,
+                context_param.KEYWORD_ONLY,
+            ):
+                arguments["_task_context"] = task_context
+            elif keyword_rest is not None:
+                arguments.setdefault(keyword_rest, {})["_task_context"] = task_context
         call = inspect.BoundArguments(signature, arguments)
         call.apply_defaults()
         return call

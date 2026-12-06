@@ -1,6 +1,8 @@
 import asyncio
-from collections.abc import AsyncIterator
-from typing import TYPE_CHECKING, Annotated
+from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager
+from functools import partial
+from typing import TYPE_CHECKING, Annotated, NewType
 
 import pytest
 from dishka import AsyncContainer, FromComponent, FromDishka, Provider, Scope, make_async_container, provide
@@ -8,18 +10,26 @@ from dishka.integrations.litestar import inject, setup_dishka
 from litestar import Litestar, get
 from litestar.testing import AsyncTestClient
 
-from litestar_queues import QueueConfig, QueuePlugin, QueueService, WorkerConfig, task
+from litestar_queues import QueueConfig, QueuePlugin, QueueService, Task, WorkerConfig, task
 from litestar_queues.backends.ephemeral.server import EphemeralServerContext
 from litestar_queues.events import QueueEventProducer, TaskExecutionContext
 from litestar_queues.exceptions import QueueConfigurationError
+from litestar_queues.integrations.dishka import (
+    DishkaTaskDependencyProvider,
+    QueueServiceProvider,
+    get_current_app_container,
+    get_current_task_container,
+)
 from litestar_queues.worker import Worker
 
 if TYPE_CHECKING:
+    from litestar_queues.models import QueuedTaskRecord
+
     _Payload = str
 
-__all__ = ()
-
 pytestmark = pytest.mark.anyio
+
+_ReadOnlyUrl = NewType("_ReadOnlyUrl", str)
 
 
 class _Attempt:
@@ -60,13 +70,22 @@ class _NamedResources(Provider):
         return "component"
 
 
-async def test_dishka_injects_only_marked_parameters_and_borrows_the_application_container() -> None:
-    from litestar_queues.integrations.dishka import (
-        DishkaTaskDependencyProvider,
-        get_current_app_container,
-        get_current_task_container,
-    )
+class _QualifiedResources(Provider):
+    @provide(scope=Scope.REQUEST)
+    def readonly_url(self) -> _ReadOnlyUrl:
+        return _ReadOnlyUrl("postgres://readonly")
 
+    @provide(scope=Scope.REQUEST)
+    def plain_url(self) -> str:
+        return "postgres://primary"
+
+
+async def _partial_target(prefix: str, value: str, *, attempt: "FromDishka[_Attempt]") -> str:
+    assert isinstance(attempt, _Attempt)
+    return f"{prefix}:{value}"
+
+
+async def test_dishka_injects_only_marked_parameters_and_borrows_the_application_container() -> None:
     resources = _Resources()
     container = make_async_container(resources, _NamedResources())
     provider = DishkaTaskDependencyProvider()
@@ -115,8 +134,6 @@ async def test_dishka_injects_only_marked_parameters_and_borrows_the_application
 
 
 async def test_dishka_omits_injected_parameters_from_positional_payloads_and_arguments_identity() -> None:
-    from litestar_queues.integrations.dishka import DishkaTaskDependencyProvider
-
     @task("dishka.identity", unique_by="arguments", unique_until="forever")
     async def run(attempt: FromDishka[_Attempt], payload: str) -> str:
         assert isinstance(attempt, _Attempt)
@@ -140,17 +157,11 @@ async def test_dishka_omits_injected_parameters_from_positional_payloads_and_arg
         assert record is not None
         assert record.args == ("payload",)
         assert record.kwargs == {}
-        with pytest.raises((QueueConfigurationError, TypeError), match="attempt"):
+        with pytest.raises(TypeError, match="attempt"):
             await service.enqueue("dishka.identity", payload="different", attempt="supplied")
 
 
 async def test_dishka_detached_child_cannot_access_expired_attempt_containers() -> None:
-    from litestar_queues.integrations.dishka import (
-        DishkaTaskDependencyProvider,
-        get_current_app_container,
-        get_current_task_container,
-    )
-
     child_started = asyncio.Event()
     attempt_closing = asyncio.Event()
     child_observed_teardown = asyncio.Event()
@@ -204,8 +215,6 @@ async def test_dishka_detached_child_cannot_access_expired_attempt_containers() 
 
 
 async def test_dishka_reconstructs_defaults_and_variadic_payload_arguments() -> None:
-    from litestar_queues.integrations.dishka import DishkaTaskDependencyProvider
-
     @task("dishka.variadics", unique_by="arguments", unique_until="forever")
     async def run(
         attempt: FromDishka[_Attempt], payload: str = "default", *parts: str, count: int = 1, **options: object
@@ -234,8 +243,6 @@ async def test_dishka_reconstructs_defaults_and_variadic_payload_arguments() -> 
 
 
 async def test_dishka_factory_stays_open_until_the_last_service_closes_and_reopens() -> None:
-    from litestar_queues.integrations.dishka import DishkaTaskDependencyProvider
-
     resources = _Resources()
     containers: list[AsyncContainer] = []
 
@@ -257,6 +264,7 @@ async def test_dishka_factory_stays_open_until_the_last_service_closes_and_reope
     first = QueueService(config)
     second = QueueService(config)
     async with first:
+        assert containers == []
         async with second:
             result = await second.enqueue("dishka.factory")
             assert result.status == "completed", result.error
@@ -272,8 +280,6 @@ async def test_dishka_factory_stays_open_until_the_last_service_closes_and_reope
 
 
 async def test_dishka_resolves_the_same_running_queue_service_in_a_request_and_task_attempt() -> None:
-    from litestar_queues.integrations.dishka import DishkaTaskDependencyProvider, QueueServiceProvider
-
     provider = DishkaTaskDependencyProvider()
     plugin = QueuePlugin(
         QueueConfig(
@@ -314,8 +320,6 @@ async def test_dishka_resolves_the_same_running_queue_service_in_a_request_and_t
 
 
 async def test_dishka_queue_service_depends_on_the_bound_plugin_and_standalone_lifespan() -> None:
-    from litestar_queues.integrations.dishka import QueueServiceProvider
-
     plugin = QueuePlugin(QueueConfig(queue_backend="memory", worker=WorkerConfig(placement="external")))
     other_plugin = QueuePlugin(plugin.config)
     container = make_async_container(QueueServiceProvider(plugin))
@@ -337,8 +341,6 @@ async def test_dishka_queue_service_depends_on_the_bound_plugin_and_standalone_l
 
 
 async def test_dishka_factory_opens_and_closes_for_a_server_placement_worker_service() -> None:
-    from litestar_queues.integrations.dishka import DishkaTaskDependencyProvider, QueueServiceProvider
-
     resources = _Resources()
 
     def make_container() -> AsyncContainer:
@@ -361,3 +363,224 @@ async def test_dishka_factory_opens_and_closes_for_a_server_placement_worker_ser
             assert result.status == "completed", result.error
             assert result.result is True
     assert resources.events == ["open application", "close application"]
+
+
+async def test_dishka_resolves_newtype_nested_partial_and_sync_tasks() -> None:
+    resources = _Resources()
+    provider = DishkaTaskDependencyProvider(
+        container_factory=lambda: make_async_container(resources, _QualifiedResources())
+    )
+
+    @task("dishka.annotated")
+    async def annotated_task(
+        payload: "asyncio.MissingType",  # type: ignore[name-defined]
+        *,
+        url: FromDishka[_ReadOnlyUrl],
+        plain_url: FromDishka[str],
+    ) -> list[str]:
+        return [str(payload), url, plain_url]
+
+    nested_partial = task("dishka.partial")(partial(partial(_partial_target, "a"), "b"))
+
+    @task("dishka.sync")
+    def sync_task(label: str, *, attempt: FromDishka[_Attempt]) -> str:
+        assert isinstance(attempt, _Attempt)
+        return f"sync:{label}"
+
+    config = QueueConfig(
+        queue_backend="memory",
+        execution_backend="immediate",
+        worker=WorkerConfig(placement="external"),
+        task_dependency_provider=provider,
+    )
+    async with QueueService(config) as service:
+        annotated_res = await service.enqueue(annotated_task, "ok")
+        partial_res = await service.enqueue(nested_partial)
+        sync_res = await service.enqueue(sync_task, "done")
+        assert annotated_res.status == "completed", annotated_res.error
+        assert annotated_res.result == ["ok", "postgres://readonly", "postgres://primary"]
+        assert partial_res.status == "completed", partial_res.error
+        assert partial_res.result == "a:b"
+        assert sync_res.status == "completed", sync_res.error
+        assert sync_res.result == "sync:done"
+    assert get_current_task_container() is None
+    assert get_current_app_container() is None
+    assert resources.events == ["open attempt", "close attempt", "open attempt", "close attempt"]
+
+
+async def test_dishka_configuration_guards_and_lazy_lifespan_binding() -> None:
+    provider = DishkaTaskDependencyProvider()
+
+    @task("dishka.guard")
+    async def guarded(*, attempt: FromDishka[_Attempt]) -> bool:
+        return isinstance(attempt, _Attempt)
+
+    @task("dishka.posonly")
+    async def posonly(attempt: FromDishka[_Attempt], /) -> bool:
+        return isinstance(attempt, _Attempt)
+
+    @task("dishka.unresolved")
+    async def unresolved(*, missing: "FromDishka[NonExistentType]") -> None:  # type: ignore[name-defined]  # noqa: F821
+        del missing
+
+    config = QueueConfig(
+        queue_backend="memory",
+        execution_backend="immediate",
+        worker=WorkerConfig(placement="external"),
+        task_dependency_provider=provider,
+    )
+    container = make_async_container(_Resources())
+    other = make_async_container(_Resources())
+    try:
+        async with QueueService(config) as service:
+            failed = await service.enqueue(guarded)
+            assert failed.status == "failed"
+            assert failed.error is not None and "bound container or a container_factory" in failed.error
+
+            provider.bind(container)
+            provider.bind(container)
+            with pytest.raises(QueueConfigurationError, match="Bind the Dishka container"):
+                provider.bind(other)
+
+            completed = await service.enqueue(guarded)
+            assert completed.status == "completed", completed.error
+            assert completed.result is True
+
+            with pytest.raises(QueueConfigurationError, match="keyword argument"):
+                await service.enqueue(posonly)
+
+            with pytest.raises(QueueConfigurationError, match="Could not resolve Dishka dependency annotation"):
+                await service.enqueue(unresolved)
+    finally:
+        await container.close()
+        await other.close()
+
+
+async def test_explicit_enqueue_kwargs_take_precedence_over_provider_and_resolver_values() -> None:
+    class _HybridProvider:
+        def dependency_parameter_names(self, task_obj: "Task[..., object]") -> "frozenset[str]":
+            del task_obj
+            return frozenset({"injected"})
+
+        @asynccontextmanager
+        async def __call__(
+            self, task: "Task[..., object]", record: "QueuedTaskRecord", context: "TaskExecutionContext"
+        ) -> "AsyncIterator[Mapping[str, object]]":
+            del task, record, context
+            yield {
+                "injected": "from-provider",
+                "sender": "default@example.com",
+                "extra": "provider-extra",
+                "_task_context": "hijacked",
+            }
+
+    @task("precedence.plain")
+    async def plain(sender: str = "fallback", **kwargs: object) -> list[object]:
+        assert isinstance(kwargs.pop("_task_context"), TaskExecutionContext)
+        return [sender, kwargs]
+
+    @task("precedence.hybrid")
+    async def hybrid(injected: str, sender: str = "fallback", **kwargs: object) -> list[object]:
+        assert isinstance(kwargs.pop("_task_context"), TaskExecutionContext)
+        return [injected, sender, kwargs]
+
+    plain_config = QueueConfig(
+        queue_backend="memory",
+        execution_backend="immediate",
+        worker=WorkerConfig(placement="external"),
+        task_dependency_resolver=lambda _t, _r, _c: _async_dict({
+            "sender": "resolver@example.com",
+            "_task_context": "hijacked",
+        }),
+    )
+    async with QueueService(plain_config) as service:
+        overridden = await service.enqueue(plain, sender="explicit@example.com")
+        defaulted = await service.enqueue(plain)
+        assert overridden.status == "completed", overridden.error
+        assert overridden.result == ["explicit@example.com", {}]
+        assert defaulted.status == "completed", defaulted.error
+        assert defaulted.result == ["resolver@example.com", {}]
+
+    hybrid_config = QueueConfig(
+        queue_backend="memory",
+        execution_backend="immediate",
+        worker=WorkerConfig(placement="external"),
+        task_dependency_provider=_HybridProvider(),
+    )
+    async with QueueService(hybrid_config) as service:
+        result = await service.enqueue(hybrid, sender="explicit@example.com", extra="explicit-extra")
+        assert result.status == "completed", result.error
+        assert result.result == ["from-provider", "explicit@example.com", {"extra": "explicit-extra"}]
+
+
+async def test_plugin_lifespan_cleans_up_service_when_startup_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    events: list[str] = []
+
+    class _TrackingProvider:
+        def open(self) -> None:
+            events.append("open")
+
+        async def close(self) -> None:
+            events.append("close")
+
+        @asynccontextmanager
+        async def __call__(
+            self, task: "Task[..., object]", record: "QueuedTaskRecord", context: "TaskExecutionContext"
+        ) -> "AsyncIterator[Mapping[str, object]]":
+            del task, record, context
+            yield {}
+
+    class _FailingOpenProvider(_TrackingProvider):
+        def open(self) -> None:
+            msg = "open failed"
+            raise QueueConfigurationError(msg)
+
+    failing_plugin = QueuePlugin(
+        QueueConfig(
+            queue_backend="memory",
+            worker=WorkerConfig(placement="external"),
+            task_dependency_provider=_FailingOpenProvider(),
+        )
+    )
+    failing_app = Litestar(plugins=[failing_plugin], logging_config=None)
+    with pytest.raises((QueueConfigurationError, ExceptionGroup)) as open_exc:
+        async with failing_app.lifespan():
+            pass
+    if isinstance(open_exc.value, ExceptionGroup):
+        assert any(
+            isinstance(err, QueueConfigurationError) and "open failed" in str(err) for err in open_exc.value.exceptions
+        )
+    else:
+        assert "open failed" in str(open_exc.value)
+    with pytest.raises(RuntimeError, match="external"):
+        failing_plugin.get_running_service()
+
+    schedule_plugin = QueuePlugin(
+        QueueConfig(
+            queue_backend="memory", worker=WorkerConfig(placement="asgi"), task_dependency_provider=_TrackingProvider()
+        )
+    )
+
+    async def boom_schedules(self: QueueService) -> "list[QueuedTaskRecord]":
+        del self
+        msg = "schedule init failed"
+        raise RuntimeError(msg)
+
+    app = Litestar(plugins=[schedule_plugin], logging_config=None)
+    monkeypatch.setattr(QueueService, "initialize_schedules", boom_schedules)
+    with pytest.raises((RuntimeError, ExceptionGroup)) as sched_exc:
+        async with app.lifespan():
+            pass
+    if isinstance(sched_exc.value, ExceptionGroup):
+        assert any(
+            isinstance(err, RuntimeError) and "schedule init failed" in str(err) for err in sched_exc.value.exceptions
+        )
+    else:
+        assert "schedule init failed" in str(sched_exc.value)
+    assert events == ["open", "close"]
+    with pytest.raises(RuntimeError, match="asgi"):
+        schedule_plugin.get_running_service()
+
+
+async def _async_dict(values: "dict[str, object]") -> "dict[str, object]":
+    return values

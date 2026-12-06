@@ -455,15 +455,16 @@ class QueuePlugin(InitPlugin, CLIPlugin):
         if observability_runtime is not None:
             app.state[self._config.observability_runtime_state_key] = observability_runtime
 
-        self._service = QueueService(
+        service = QueueService(
             self._config,
             queue_backend=self._queue_backend,
             event_publisher=self._event_publisher,
             observability_runtime=observability_runtime,
         )
-        await self._service.open()
-        self._bind_standalone_lifespan_state(app, self._service)
-        return self._service
+        await service.open()
+        self._service = service
+        self._bind_standalone_lifespan_state(app, service)
+        return service
 
     async def _close_lifespan_resources(self) -> "None":
         if self._worker is not None:
@@ -498,20 +499,18 @@ class QueuePlugin(InitPlugin, CLIPlugin):
             load_task_modules(self._config.task_modules)
 
         service = await self._open_lifespan_service(app)
-
-        owns_schedules = placement == "asgi" or any(
-            backend.schedules_on_enqueue for backend in service.get_execution_backends().values()
-        )
-        if owns_schedules and self._config.initialize_schedules:
-            await service.initialize_schedules()
-        if placement == "asgi":
-            self._worker = Worker(service, self._config.worker)
-            self._worker_task = asyncio.create_task(self._worker.start())
-            self._worker_task.add_done_callback(self._log_worker_task_result)
-            await asyncio.sleep(0)
-            app.state[self._config.worker_state_key] = self._worker
-
         try:
+            owns_schedules = placement == "asgi" or any(
+                backend.schedules_on_enqueue for backend in service.get_execution_backends().values()
+            )
+            if owns_schedules and self._config.initialize_schedules:
+                await service.initialize_schedules()
+            if placement == "asgi":
+                self._worker = Worker(service, self._config.worker)
+                self._worker_task = asyncio.create_task(self._worker.start())
+                self._worker_task.add_done_callback(self._log_worker_task_result)
+                await asyncio.sleep(0)
+                app.state[self._config.worker_state_key] = self._worker
             yield
         finally:
             await self._close_lifespan_resources()
