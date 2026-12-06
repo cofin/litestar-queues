@@ -41,6 +41,30 @@ def find_free_port() -> int:
         return int(sock.getsockname()[1])
 
 
+def _wait_for_process_group_exit(pgid: int, *, timeout: float) -> None:
+    """Wait until every child in a POSIX process group has exited."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            return
+        time.sleep(0.05)
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        return
+    kill_deadline = time.monotonic() + 2.0
+    while time.monotonic() < kill_deadline:
+        try:
+            os.killpg(pgid, 0)
+        except (ProcessLookupError, PermissionError):
+            return
+        time.sleep(0.05)
+
+
 class ExampleServer:
     """Start one realtime example through the Litestar CLI."""
 
@@ -143,6 +167,8 @@ class ExampleServer:
                 else:
                     os.killpg(process.pid, signal.SIGKILL)
                 process.wait(timeout=5.0)
+        if os.name != "nt":
+            _wait_for_process_group_exit(process.pid, timeout=5.0)
 
         if self._capture_thread is not None:
             self._capture_thread.join(timeout=2.0)
@@ -265,6 +291,8 @@ class QueueWorker:
                 else:
                     os.killpg(process.pid, signal.SIGKILL)
                 process.wait(timeout=5.0)
+        if os.name != "nt":
+            _wait_for_process_group_exit(process.pid, timeout=5.0)
         if self._capture_thread is not None:
             self._capture_thread.join(timeout=2.0)
             self._capture_thread = None
