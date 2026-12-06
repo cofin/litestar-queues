@@ -1,8 +1,6 @@
 """Integration-tier pytest fixtures and pytest-databases plugin registration."""
 
 from contextlib import suppress
-from datetime import timedelta
-from importlib import import_module
 from typing import TYPE_CHECKING, cast
 
 import pytest
@@ -17,38 +15,27 @@ if TYPE_CHECKING:
     from litestar_queues.backends import BaseQueueBackend
 
 _DATABASE_PLUGINS: "tuple[str, ...]" = (
-    "pytest_databases.docker",
-    "pytest_databases.docker.cockroachdb",
-    "pytest_databases.docker.localstack",
-    "pytest_databases.docker.mssql",
-    "pytest_databases.docker.mysql",
-    "pytest_databases.docker.oracle",
-    "pytest_databases.docker.postgres",
-    "pytest_databases.docker.pubsub",
-    "pytest_databases.docker.rabbitmq",
-    "pytest_databases.docker.redis",
-    "pytest_databases.docker.redpanda",
-    "pytest_databases.docker.spanner",
-    "pytest_databases.docker.valkey",
-)
-_SPANNER_SESSION_MANAGER_MODULES: "tuple[str, ...]" = (
-    "google.cloud.spanner_v1.database_sessions_manager",
-    "google.cloud.spanner_v1._async.database_sessions_manager",
+    "cockroachdb",
+    "localstack",
+    "mssql",
+    "mysql",
+    "oracle",
+    "postgres",
+    "pubsub",
+    "rabbitmq",
+    "redis",
+    "redpanda",
+    "spanner",
+    "valkey",
 )
 
 
 def pytest_configure(config: "pytest.Config") -> "None":
-    """Dynamically register pytest-databases container plugins and tune SDK shutdown polling."""
-    for plugin in _DATABASE_PLUGINS:
-        if not config.pluginmanager.has_plugin(plugin):
-            with suppress(ImportError, pytest.UsageError):
-                config.pluginmanager.import_plugin(plugin)
-    for module_name in _SPANNER_SESSION_MANAGER_MODULES:
-        with suppress(ImportError):
-            module = import_module(module_name)
-            manager_cls = getattr(module, "DatabaseSessionsManager", None)
-            if manager_cls is not None:
-                manager_cls._MAINTENANCE_THREAD_POLLING_INTERVAL = timedelta(seconds=0.05)
+    """Register container fixtures when the integration test dependency is installed."""
+    with suppress(ImportError):
+        from pytest_databases import register_plugins
+
+        register_plugins(config, *_DATABASE_PLUGINS, ignore_missing=True)
 
 
 @pytest.fixture

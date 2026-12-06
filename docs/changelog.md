@@ -2,6 +2,18 @@
 
 Notable changes to Litestar Queues are recorded here. Entries focus on user-visible behavior, public API changes, and operational fixes.
 
+## 0.16.0 - 2026-12-06
+
+**Added:**
+
+- The optional `litestar-queues[dishka]` extra adds `DishkaTaskDependencyProvider`, which resolves `FromDishka` parameters in a fresh scope per attempt and excludes them from stored arguments and argument-based uniqueness. `QueueServiceProvider` exposes the running queue service and event producer to Dishka in HTTP requests and workers. See [Task Dependency Injection](learn/dependency-injection.md#dishka) and [#204](https://github.com/cofin/litestar-queues/pull/204).
+
+## 0.15.1 - 2026-11-28
+
+**Fixed:**
+
+- `QueuePlugin` now starts and stops explicitly configured Channels backends and unregistered Channels plugins, so live event delivery can publish through them. See [Event Streams](events/streams.md) and [#201](https://github.com/cofin/litestar-queues/pull/201).
+
 ## 0.15.0 - 2026-11-18
 
 **Added:**

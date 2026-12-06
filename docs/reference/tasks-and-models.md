@@ -40,6 +40,20 @@ API reference for task registration, recurring schedule configuration, dependenc
 
 ::: litestar_queues.task.load_task_modules
 
+## Dishka Integration
+
+::: litestar_queues.integrations.dishka.DishkaTaskDependencyProvider
+    options:
+      inherited_members: false
+
+::: litestar_queues.integrations.dishka.QueueServiceProvider
+    options:
+      inherited_members: false
+
+::: litestar_queues.integrations.dishka.get_current_task_container
+
+::: litestar_queues.integrations.dishka.get_current_app_container
+
 ## Models & Statuses
 
 ::: litestar_queues.models.QueuedTaskRecord

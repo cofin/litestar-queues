@@ -40,7 +40,7 @@ license = { text = "MIT" }
 name = "litestar-queues"
 readme = "README.md"
 requires-python = ">=3.11"
-version = "0.15.1"
+version = "0.16.0"
 
 [project.urls]
 Changelog = "https://cofin.github.io/litestar-queues/changelog"
@@ -57,6 +57,7 @@ queues = "litestar_queues._cli:queues_group"
 advanced-alchemy = ["advanced-alchemy>=1.13.0b2", "sqlalchemy>=2.0.41"]
 cloud-tasks = ["google-cloud-tasks>=2.23.0"]
 cloudrun = ["google-cloud-run>=0.10.0"]
+dishka = ["dishka>=1.10.1,<2"]
 kafka = ["aiokafka>=0.14.0"]
 pubsub = ["google-cloud-pubsub>=2.39.0"]
 rabbitmq = ["aio-pika>=10.0.1"]
@@ -104,7 +105,7 @@ allow-direct-references = true
 allow_dirty = true
 commit = false
 commit_args = "--no-verify"
-current_version = "0.15.1"
+current_version = "0.16.0"
 ignore_missing_files = false
 ignore_missing_version = false
 message = "chore(release): bump to v{new_version}"
@@ -196,7 +197,7 @@ test-adapters = [
   "psutil",
   "pyarrow",
   "aio-pika>=10.0.1",
-  "pytest-databases>=0.20.0b3",
+  "pytest-databases>=0.20.0",
   "redis>=8.1.0",
   "sqlalchemy>=2.0.41",
   "sqlspec[adbc,aiosqlite,oracledb,aiomysql,psycopg,asyncpg,duckdb,psqlpy,asyncmy,arrow-odbc,cockroachdb,pymysql,spanner,litestar,mysql-connector,pymssql,mssql-python]>=0.72.2",
@@ -205,6 +206,7 @@ test-adapters = [
 test-core = [
   "anyio",
   "coverage[toml]",
+  "dishka>=1.10.1,<2",
   "litestar[standard,attrs,pydantic]",
   "pydantic>=2.0.0",
   "pytest",

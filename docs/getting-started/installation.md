@@ -128,6 +128,7 @@ Install the extra corresponding to your production database or key-value store:
 | `kafka` | `aiokafka>=0.14.0` | Apache Kafka execution dispatch via `KafkaExecutionConfig`. |
 | `otel` | `opentelemetry-api`, `opentelemetry-sdk` | OpenTelemetry distributed tracing spans and metrics via `ObservabilityConfig(enable_otel=True)`. |
 | `prometheus` | `prometheus-client` | Prometheus queue depth, latency, and outcome counters via `ObservabilityConfig(enable_prometheus=True)`. |
+| `dishka` | `dishka>=1.10.1,<2` | First-party Dishka task dependency injection via `DishkaTaskDependencyProvider` and `QueueServiceProvider`. |
 
 Combine multiple extras in a single install command:
 
