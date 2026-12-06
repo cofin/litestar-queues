@@ -211,10 +211,12 @@ def test_task_dependency_docs_cover_both_hooks() -> None:
         "QueueConfigurationError",
         "asyncio.CancelledError",
         "exactly once",
+        "DishkaTaskDependencyProvider",
+        "QueueServiceProvider",
+        "container_factory",
     ):
         assert marker in page
     assert "signature_namespace" not in page
-    assert "Dishka" not in page
 
 
 def test_scale_to_zero_and_runtime_hardening_docs_coverage() -> None:

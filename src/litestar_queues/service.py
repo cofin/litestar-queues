@@ -51,7 +51,8 @@ from litestar_queues.task import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Collection, Mapping, Sequence
+    from inspect import Signature
     from types import TracebackType
     from uuid import UUID
 
@@ -188,6 +189,11 @@ class QueueService:
     def config(self) -> "QueueConfig":
         """Queue configuration."""
         return self._config
+
+    @property
+    def is_open(self) -> "bool":
+        """Whether this service has finished opening and can accept work."""
+        return self._is_open
 
     def get_queue_backend(self) -> "BaseQueueBackend":
         """Return the configured queue backend."""
@@ -544,6 +550,14 @@ class QueueService:
             The effective key (or ``None``) and JSON-safe diagnostic metadata that
             never contains raw argument material.
         """
+        payload_signature = self._task_payload_signature(task_obj)
+        if payload_signature is not None:
+            injected_names = kwargs.keys() & (
+                task_obj.signature.parameters.keys() - payload_signature.parameters.keys()
+            )
+            if injected_names:
+                msg = f"Task {task_obj.name!r} receives {', '.join(sorted(injected_names))} from its attempt context."
+                raise TypeError(msg)
         if key is not None:
             return key, self._identity_lifetime_metadata(task_obj, {})
         if task_obj.key is not None:
@@ -556,7 +570,7 @@ class QueueService:
         else:
             derived = arguments_identity(
                 task_obj.name,
-                task_obj.signature,
+                payload_signature if payload_signature is not None else task_obj.signature,
                 args,
                 kwargs,
                 max_payload_bytes=self._config.max_argument_identity_bytes,
@@ -976,17 +990,41 @@ class QueueService:
             return await task_obj.execute_record(
                 record, task_context=task_context, extra_kwargs=extra_kwargs, sync_executor=self._sync_executor
             )
+        payload_signature = self._task_payload_signature(task_obj)
         scope = provider(task_obj, record, task_context)
         extra_kwargs = await scope.__aenter__()
         try:
-            result = await task_obj.execute_record(
-                record, task_context=task_context, extra_kwargs=extra_kwargs, sync_executor=self._sync_executor
-            )
+            if payload_signature is None:
+                result = await task_obj.execute_record(
+                    record, task_context=task_context, extra_kwargs=extra_kwargs, sync_executor=self._sync_executor
+                )
+            else:
+                result = await task_obj.execute_record(
+                    record,
+                    task_context=task_context,
+                    extra_kwargs=extra_kwargs,
+                    sync_executor=self._sync_executor,
+                    payload_signature=payload_signature,
+                )
         except BaseException as exc:
             await self._close_dependency_scope(scope, record, exc)
             raise
         await self._close_dependency_scope(scope, record, None)
         return result
+
+    def _task_payload_signature(self, task: "Task[Any, Any]") -> "Signature | None":
+        names_for_task = getattr(self._config.task_dependency_provider, "dependency_parameter_names", None)
+        if not callable(names_for_task):
+            return None
+        names = cast("Callable[[Task[Any, Any]], Collection[str]]", names_for_task)(task)
+        if not names:
+            return None
+        signature = task.signature
+        return signature.replace(
+            parameters=[
+                param for name, param in signature.parameters.items() if name not in names and name != "_task_context"
+            ]
+        )
 
     async def _close_dependency_scope(
         self,

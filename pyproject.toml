@@ -57,6 +57,7 @@ queues = "litestar_queues._cli:queues_group"
 advanced-alchemy = ["advanced-alchemy>=1.13.0b2", "sqlalchemy>=2.0.41"]
 cloud-tasks = ["google-cloud-tasks>=2.23.0"]
 cloudrun = ["google-cloud-run>=0.10.0"]
+dishka = ["dishka>=1.10.1,<2"]
 kafka = ["aiokafka>=0.14.0"]
 pubsub = ["google-cloud-pubsub>=2.39.0"]
 rabbitmq = ["aio-pika>=10.0.1"]
@@ -205,6 +206,7 @@ test-adapters = [
 test-core = [
   "anyio",
   "coverage[toml]",
+  "dishka>=1.10.1,<2",
   "litestar[standard,attrs,pydantic]",
   "pydantic>=2.0.0",
   "pytest",

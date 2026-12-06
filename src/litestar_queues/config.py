@@ -180,6 +180,10 @@ class TaskDependencyProvider(Protocol):
     An implementation that also owns process-level state may expose `open()`
     and `close()` (synchronous or asynchronous); `QueueService`
     includes them in its own lifecycle and partial-open rollback.
+
+    A provider may expose `dependency_parameter_names(task)` to declare the
+    parameters it supplies at execution. The queue excludes those parameters
+    from the task payload signature and argument-based identity.
     """
 
     def __call__(

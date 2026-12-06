@@ -648,6 +648,7 @@ class Task(Generic[P, T]):
         task_context: "TaskExecutionContext | None" = None,
         extra_kwargs: "Mapping[str, object] | None" = None,
         sync_executor: "Executor | None" = None,
+        payload_signature: "inspect.Signature | None" = None,
     ) -> "T":
         """Execute this task for a queued record in worker context.
 
@@ -655,11 +656,39 @@ class Task(Generic[P, T]):
             The wrapped callable result.
         """
         kwargs = dict(record.kwargs)
-        if extra_kwargs:
-            kwargs.update(self._filter_extra_kwargs(extra_kwargs))
+        injected = self._filter_extra_kwargs(extra_kwargs) if extra_kwargs else {}
         if task_context is not None and self._accepts_task_context():
-            kwargs["_task_context"] = task_context
+            injected["_task_context"] = task_context
+        if payload_signature is not None:
+            call = self._bind_injected_call(payload_signature, record.args, kwargs, injected)
+            return await self._invoke(call.args, call.kwargs, sync_executor=sync_executor)
+        kwargs.update(injected)
         return await self._invoke(record.args, kwargs, sync_executor=sync_executor)
+
+    def _bind_injected_call(
+        self,
+        payload_signature: "inspect.Signature",
+        args: "tuple[Any, ...]",
+        kwargs: "dict[str, Any]",
+        injected: "Mapping[str, object]",
+    ) -> "inspect.BoundArguments":
+        signature = self.signature
+        for name in signature.parameters.keys() - payload_signature.parameters.keys():
+            kwargs.pop(name, None)
+        payload = payload_signature.bind_partial(*args, **kwargs)
+        arguments = payload.arguments
+        keyword_rest = next(
+            (name for name, param in signature.parameters.items() if param.kind is inspect.Parameter.VAR_KEYWORD), None
+        )
+        for name, value in injected.items():
+            parameter = signature.parameters.get(name)
+            if parameter is not None and parameter.kind in (parameter.POSITIONAL_OR_KEYWORD, parameter.KEYWORD_ONLY):
+                arguments[name] = value
+            elif keyword_rest is not None:
+                arguments.setdefault(keyword_rest, {})[name] = value
+        call = inspect.BoundArguments(signature, arguments)
+        call.apply_defaults()
+        return call
 
     def metadata(self, values: "dict[str, Any] | None" = None) -> "dict[str, Any]":
         """Return enqueue metadata for this task."""

@@ -38,9 +38,6 @@ _APP_PATH_ENV_VAR = "LITESTAR_APP"
 _CLOUD_TASKS_BACKEND = "cloudtasks"
 _EXTERNAL_EXECUTION_BACKENDS = frozenset({"cloudrun", "cloudtasks", "kafka", "pubsub", "rabbitmq", "sqs"})
 _PROCESS_LOCAL_CHANNELS_BACKENDS = frozenset({"MemoryChannelsBackend"})
-_standalone_worker_service: 'ContextVar["QueueService | None"]' = ContextVar(
-    "_litestar_queues_standalone_worker_service", default=None
-)
 
 _MISSING_SERVER_CONTEXT_ERROR = (
     "WorkerConfig(placement='server') requires the Litestar CLI server lifecycle. Start the "
@@ -109,6 +106,7 @@ class QueuePlugin(InitPlugin, CLIPlugin):
         "_logger",
         "_queue_backend",
         "_service",
+        "_standalone_worker_service",
         "_worker",
         "_worker_task",
     )
@@ -118,6 +116,9 @@ class QueuePlugin(InitPlugin, CLIPlugin):
         self._config = config or QueueConfig()
         self._logger = logging.getLogger(self._config.names.logger("plugin"))
         self._service: "QueueService | None" = None
+        self._standalone_worker_service: "ContextVar[QueueService | None]" = ContextVar(
+            "litestar_queues_standalone_worker_service", default=None
+        )
         self._queue_backend: "BaseQueueBackend | None" = None
         self._event_publisher: "QueueEventPublisher | None" = None
         self._auto_channels_backend: "ChannelsLike | None" = None
@@ -134,6 +135,19 @@ class QueuePlugin(InitPlugin, CLIPlugin):
         if self._service is not None:
             return self._service
         return QueueService(self._config, queue_backend=self._queue_backend, event_publisher=self._event_publisher)
+
+    def get_running_service(self) -> "QueueService":
+        """Return this plugin's active worker service or application service.
+
+        Raises:
+            RuntimeError: If the service is outside its running lifecycle.
+        """
+        standalone = self._standalone_worker_service.get()
+        service = standalone if standalone is not None else self._service
+        if service is None or not service.is_open:
+            msg = f"QueueService is not running for placement={self._config.worker.placement!r}."
+            raise RuntimeError(msg)
+        return service
 
     def create_worker_service(self) -> "QueueService":
         """Create a fresh service that owns its process-local event resources."""
@@ -160,19 +174,17 @@ class QueuePlugin(InitPlugin, CLIPlugin):
         """
         target = service if service is not None else self.create_worker_service()
         previous_default = get_default_service()
+        token = self._standalone_worker_service.set(target)
         set_default_service(target)
         try:
             if app is not None and self._config.worker.run_app_lifespan and callable(getattr(app, "lifespan", None)):
-                token = _standalone_worker_service.set(target)
-                try:
-                    async with app.lifespan():
-                        yield target
-                finally:
-                    _standalone_worker_service.reset(token)
+                async with app.lifespan():
+                    yield target
             else:
                 yield target
         finally:
             set_default_service(previous_default)
+            self._standalone_worker_service.reset(token)
 
     @asynccontextmanager
     async def open_worker_service(self, app: "Litestar | None" = None) -> "AsyncIterator[QueueService]":
@@ -467,7 +479,7 @@ class QueuePlugin(InitPlugin, CLIPlugin):
 
     @asynccontextmanager
     async def _lifespan(self, app: "Litestar") -> "AsyncIterator[None]":
-        standalone_service = _standalone_worker_service.get()
+        standalone_service = self._standalone_worker_service.get()
         if standalone_service is not None:
             previous_default = self._bind_standalone_lifespan_state(app, standalone_service)
             try:

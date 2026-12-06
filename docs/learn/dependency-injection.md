@@ -14,6 +14,94 @@ Background tasks execute outside the scope of an incoming HTTP request. `litesta
 --8<-- "docs/examples/learn/dependency_injection.py"
 ```
 
+## Dishka
+
+Install `litestar-queues[dishka]` to use `FromDishka[T]` on queue tasks. A
+`DishkaTaskDependencyProvider` enters a fresh `Scope.REQUEST` for each attempt
+and resolves the marked parameters. Supply the ordinary task arguments when
+you enqueue. Marked parameters are supplied at execution and stay out of the
+stored payload and argument-based uniqueness.
+
+```python
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from dishka import FromDishka, Provider, Scope, make_async_container
+from dishka.integrations.litestar import inject, setup_dishka
+from litestar import Litestar, post
+from litestar.params import FromPath
+
+from litestar_queues import QueueConfig, QueuePlugin, QueueService, WorkerConfig, task
+from litestar_queues.integrations.dishka import DishkaTaskDependencyProvider, QueueServiceProvider
+
+
+class Greeting:
+    def format(self, name: str) -> str:
+        return f"Hello, {name}"
+
+
+@task
+async def greet(name: str, *, greeting: FromDishka[Greeting]) -> str:
+    return greeting.format(name)
+
+
+@post("/greet/{name:str}", status_code=202)
+@inject
+async def enqueue_greeting(name: FromPath[str], queue: FromDishka[QueueService]) -> dict[str, str]:
+    result = await queue.enqueue(greet, name)
+    return {"task_id": str(result.id)}
+
+
+dependencies = DishkaTaskDependencyProvider()
+queue_plugin = QueuePlugin(
+    QueueConfig(queue_backend="memory", worker=WorkerConfig(placement="asgi"), task_dependency_provider=dependencies)
+)
+
+
+def make_container():
+    services = Provider()
+    services.provide(Greeting, scope=Scope.APP)
+    return make_async_container(services, QueueServiceProvider(queue_plugin))
+
+
+container = make_container()
+
+
+@asynccontextmanager
+async def dishka_lifespan(app: Litestar) -> AsyncIterator[None]:
+    try:
+        yield
+    finally:
+        await container.close()
+
+
+app = Litestar(route_handlers=[enqueue_greeting], plugins=[queue_plugin], lifespan=[dishka_lifespan])
+setup_dishka(container, app)
+dependencies.bind(container)
+```
+
+`POST /greet/Ada` returns a task ID. The worker resolves `Greeting` in the
+attempt scope and records `Hello, Ada` as the task result.
+
+Register `QueueServiceProvider(queue_plugin)` to inject `QueueService` or
+`QueueEventProducer` into Dishka-resolved services, HTTP handlers, and tasks.
+The binding resolves through that plugin and raises `RuntimeError` outside
+its running service lifecycle. Helpers can also use
+`get_current_task_container()` and `get_current_app_container()` from
+`litestar_queues.integrations.dishka` during an attempt.
+
+For server or external workers that build their own container, use
+`DishkaTaskDependencyProvider(container_factory=make_container)`. The factory
+runs in the worker process during queue startup. The provider closes a
+factory-created root during queue shutdown. A root supplied through `bind()`
+belongs to the application. Keep it open until the queue service has stopped.
+Use shared queue storage for separate worker processes.
+
+The `litestar-autowire` integration named `queues` discovers task modules.
+Configure the task dependency provider on `QueuePlugin`. Autowire's `dishka`
+integration wraps HTTP controllers and uses the application's `setup_dishka`
+configuration.
+
 ## Attempt-Scoped Providers vs Stateless Resolvers
 
 | Capability | `task_dependency_provider` | `task_dependency_resolver` |

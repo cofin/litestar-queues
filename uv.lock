@@ -1322,6 +1322,15 @@ wheels = [
 ]
 
 [[package]]
+name = "dishka"
+version = "1.10.1"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/97/da/b75b5fe665d16725e1d46e291c8dd4b0ed1731c7964f41087fda92f03d40/dishka-1.10.1.tar.gz", hash = "sha256:51fb624b9acc948b90f57128460061d1f3a1780121fe1c7d14c565e8bbff2083", size = 282008, upload-time = "2026-04-25T12:07:57.587Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/2c/08/dd3259a319ba45c48d975caf237c830c7873a203288cb4ab186cc5bef585/dishka-1.10.1-py3-none-any.whl", hash = "sha256:84f40c1115eb391ce3fb558fd7946c5bcaf6361c35b77b7a185b7697a5720ec7", size = 120062, upload-time = "2026-04-25T12:07:59.153Z" },
+]
+
+[[package]]
 name = "dnspython"
 version = "2.9.2"
 source = { registry = "https://pypi.org/simple" }
@@ -2623,6 +2632,9 @@ cloud-tasks = [
 cloudrun = [
     { name = "google-cloud-run" },
 ]
+dishka = [
+    { name = "dishka" },
+]
 kafka = [
     { name = "aiokafka" },
 ]
@@ -2708,6 +2720,7 @@ dev = [
     { name = "anyio" },
     { name = "bump-my-version" },
     { name = "coverage" },
+    { name = "dishka" },
     { name = "google-cloud-spanner" },
     { name = "hiredis" },
     { name = "jinja2" },
@@ -2784,6 +2797,7 @@ test-adapters = [
 test-core = [
     { name = "anyio" },
     { name = "coverage" },
+    { name = "dishka" },
     { name = "litestar", extra = ["attrs", "pydantic", "standard"] },
     { name = "pydantic" },
     { name = "pytest" },
@@ -2799,6 +2813,7 @@ tests = [
     { name = "aio-pika" },
     { name = "anyio" },
     { name = "coverage" },
+    { name = "dishka" },
     { name = "google-cloud-spanner" },
     { name = "hiredis" },
     { name = "libvalkey" },
@@ -2831,6 +2846,7 @@ requires-dist = [
     { name = "aio-pika", marker = "extra == 'rabbitmq'", specifier = ">=10.0.1" },
     { name = "aiobotocore", marker = "extra == 'sqs'", specifier = ">=3.8.0" },
     { name = "aiokafka", marker = "extra == 'kafka'", specifier = ">=0.14.0" },
+    { name = "dishka", marker = "extra == 'dishka'", specifier = ">=1.10.1,<2" },
     { name = "google-cloud-pubsub", marker = "extra == 'pubsub'", specifier = ">=2.39.0" },
     { name = "google-cloud-run", marker = "extra == 'cloudrun'", specifier = ">=0.10.0" },
     { name = "google-cloud-tasks", marker = "extra == 'cloud-tasks'", specifier = ">=2.23.0" },
@@ -2844,7 +2860,7 @@ requires-dist = [
     { name = "typing-extensions", specifier = ">=4.0.0" },
     { name = "valkey", marker = "extra == 'valkey'", specifier = ">=6.0.0" },
 ]
-provides-extras = ["advanced-alchemy", "cloud-tasks", "cloudrun", "kafka", "pubsub", "rabbitmq", "sqs", "otel", "prometheus", "redis", "sqlspec", "valkey"]
+provides-extras = ["advanced-alchemy", "cloud-tasks", "cloudrun", "dishka", "kafka", "pubsub", "rabbitmq", "sqs", "otel", "prometheus", "redis", "sqlspec", "valkey"]
 
 [package.metadata.requires-dev]
 benchmark-backends = [
@@ -2900,6 +2916,7 @@ dev = [
     { name = "anyio" },
     { name = "bump-my-version" },
     { name = "coverage", extras = ["toml"] },
+    { name = "dishka", specifier = ">=1.10.1,<2" },
     { name = "google-cloud-spanner", specifier = ">=3.47.0" },
     { name = "hiredis" },
     { name = "jinja2", specifier = ">=3.1.0" },
@@ -2974,6 +2991,7 @@ test-adapters = [
 test-core = [
     { name = "anyio" },
     { name = "coverage", extras = ["toml"] },
+    { name = "dishka", specifier = ">=1.10.1,<2" },
     { name = "litestar", extras = ["standard", "attrs", "pydantic"] },
     { name = "pydantic", specifier = ">=2.0.0" },
     { name = "pytest" },
@@ -2989,6 +3007,7 @@ tests = [
     { name = "aio-pika", specifier = ">=10.0.1" },
     { name = "anyio" },
     { name = "coverage", extras = ["toml"] },
+    { name = "dishka", specifier = ">=1.10.1,<2" },
     { name = "google-cloud-spanner", specifier = ">=3.47.0" },
     { name = "hiredis" },
     { name = "libvalkey", specifier = ">=4.0.1" },
