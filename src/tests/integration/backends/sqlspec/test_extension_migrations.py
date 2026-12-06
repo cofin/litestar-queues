@@ -1,5 +1,6 @@
 """Extension-migration tests for the SQLSpec queue backend."""
 
+import asyncio
 import contextlib
 import importlib
 import sqlite3
@@ -448,10 +449,8 @@ async def test_sqlserver_native_migration_schema_and_queue_cycle(
         backend_config=SQLSpecBackendConfig(sqlspec_config=config, queue_table_name=table, worker_wakeups=None)
     )
     try:
+        await asyncio.to_thread(svc.ensure_login, schema, svc.password)
         with manager.provide_session(admin_config) as driver:
-            driver.execute_script(f"CREATE LOGIN [{schema}] WITH PASSWORD = '{svc.password}'")
-            driver.execute_script(f"CREATE USER [{schema}] FOR LOGIN [{schema}]")
-            driver.execute_script(f"ALTER ROLE db_owner ADD MEMBER [{schema}]")
             driver.execute_script(f"CREATE SCHEMA [{schema}]")
             driver.commit()
         await run_queue_migrations(config, queue_table_name=table, migration_mode="versioned")

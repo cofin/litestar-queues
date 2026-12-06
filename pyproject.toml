@@ -197,7 +197,7 @@ test-adapters = [
   "psutil",
   "pyarrow",
   "aio-pika>=10.0.1",
-  "pytest-databases>=0.20.0b3",
+  "pytest-databases>=0.20.0",
   "redis>=8.1.0",
   "sqlalchemy>=2.0.41",
   "sqlspec[adbc,aiosqlite,oracledb,aiomysql,psycopg,asyncpg,duckdb,psqlpy,asyncmy,arrow-odbc,cockroachdb,pymysql,spanner,litestar,mysql-connector,pymssql,mssql-python]>=0.72.2",
