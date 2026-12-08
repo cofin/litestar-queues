@@ -2,6 +2,22 @@
 
 Notable changes to Litestar Queues are recorded here. Entries focus on user-visible behavior, public API changes, and operational fixes.
 
+## 0.16.1 - 2026-12-08
+
+**Changed:**
+
+- Reuse `dishka.integrations.base.default_parse_dependency` in `DishkaTaskDependencyProvider` so standard and deprecated Dishka parameter markers match Dishka's own handlers ([#208](https://github.com/cofin/litestar-queues/pull/208)).
+- Defer `QueueService._task_payload_signature()` construction inside `QueueService._resolve_identity()` to the `unique_by="arguments"` path ([#208](https://github.com/cofin/litestar-queues/pull/208)).
+- Bump GitHub Actions workflow dependencies (`astral-sh/setup-uv` and `amannn/action-semantic-pull-request`) ([#198](https://github.com/cofin/litestar-queues/pull/198)).
+
+**Fixed:**
+
+- Keep a `ChannelsBackend` wrapped by a registered `ChannelsPlugin` owned by Litestar in `QueuePlugin`, preventing duplicate `on_startup()` / `on_shutdown()` calls and validating plugin shutdown order for wrapped backends under `placement="asgi"` ([#208](https://github.com/cofin/litestar-queues/pull/208)).
+- Reject unwrapped `MemoryChannelsBackend` instances passed to `QueueEventsConfig.channels` under `placement="server"` ([#208](https://github.com/cofin/litestar-queues/pull/208)).
+- Publish `observability_runtime` to `app.state` only after `QueueService.open()` completes, and harden `QueuePlugin._close_lifespan_resources()` to clear plugin references upfront, cancel `_worker_task` if `Worker.stop()` raises, close `QueueService`, and reset the default service only when it still matches the closing instance ([#208](https://github.com/cofin/litestar-queues/pull/208)).
+- Resolve quoted inner forward references (such as `FromDishka["Service"]` and `FromDishka[list["Service"]]`) and class-callable `__init__` globals in `DishkaTaskDependencyProvider` while skipping `Literal[...]` string values ([#208](https://github.com/cofin/litestar-queues/pull/208)).
+- Preserve explicit positional `QueueService.enqueue()` arguments over `task_dependency_resolver` and `task_dependency_provider` keys in `Task.execute_record()`, keep `_task_context` authoritative over positional collisions, and reject explicit `enqueue()` kwargs only for parameters declared by `dependency_parameter_names(task)` ([#208](https://github.com/cofin/litestar-queues/pull/208)).
+
 ## 0.16.0 - 2026-12-06
 
 **Added:**
