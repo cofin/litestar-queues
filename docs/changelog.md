@@ -2,6 +2,16 @@
 
 Notable changes to Litestar Queues are recorded here. Entries focus on user-visible behavior, public API changes, and operational fixes.
 
+## 0.16.2 - 2026-12-08
+
+**Changed:**
+
+- Require `litestar>=2.25.0` and annotate the Cloud Tasks delivery payload in `build_cloud_tasks_route()` with `JSONBody[CloudTasksDelivery]`.
+
+**Fixed:**
+
+- Remove Litestar 2.25 implicit-parameter deprecation warnings in the background-response documentation (`FromQuery`) and server-worker test app (`FromPath`), and update `QueuePlugin` CLI plugin checks to use concrete `CLIPlugin` instead of `CLIPluginProtocol`.
+
 ## 0.16.1 - 2026-12-08
 
 **Changed:**

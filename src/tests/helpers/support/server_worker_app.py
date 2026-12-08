@@ -4,10 +4,11 @@ import json
 import os
 from pathlib import Path
 from typing import Any
-from uuid import UUID  # noqa: TC003 - Litestar resolves handler annotations at runtime.
+from uuid import UUID
 
 from litestar import Litestar, get, post
 from litestar.di import NamedDependency  # noqa: TC002 - Litestar resolves handler annotations at runtime.
+from litestar.params import FromPath
 
 from litestar_queues import QueueConfig, QueuePlugin, QueueService, WorkerConfig, task
 
@@ -53,13 +54,13 @@ async def health() -> "dict[str, int]":
 
 
 @post("/enqueue/{token:str}")
-async def enqueue(token: str, queue_service: "NamedDependency[QueueService]") -> "dict[str, str]":
+async def enqueue(token: FromPath[str], queue_service: "NamedDependency[QueueService]") -> "dict[str, str]":
     result = await queue_service.enqueue(record_process, token)
     return {"task_id": str(result.id)}
 
 
 @get("/tasks/{task_id:uuid}")
-async def task_status(task_id: "UUID", queue_service: "NamedDependency[QueueService]") -> "dict[str, Any]":
+async def task_status(task_id: FromPath[UUID], queue_service: "NamedDependency[QueueService]") -> "dict[str, Any]":
     record = await queue_service.get_task(task_id)
     if record is None:
         return {"status": None, "result": None}

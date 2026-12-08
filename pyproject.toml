@@ -20,7 +20,7 @@ classifiers = [
   "Topic :: Software Development",
   "Typing :: Typed",
 ]
-dependencies = ["litestar>=2.24.0", "typing_extensions>=4.0.0"]
+dependencies = ["litestar>=2.25.0", "typing_extensions>=4.0.0"]
 description = "Task queues, workers, schedules, and backend integrations for Litestar"
 keywords = [
   "advanced-alchemy",
@@ -40,7 +40,7 @@ license = { text = "MIT" }
 name = "litestar-queues"
 readme = "README.md"
 requires-python = ">=3.11"
-version = "0.16.1"
+version = "0.16.2"
 
 [project.urls]
 Changelog = "https://cofin.github.io/litestar-queues/changelog"
@@ -105,7 +105,7 @@ allow-direct-references = true
 allow_dirty = true
 commit = false
 commit_args = "--no-verify"
-current_version = "0.16.1"
+current_version = "0.16.2"
 ignore_missing_files = false
 ignore_missing_version = false
 message = "chore(release): bump to v{new_version}"

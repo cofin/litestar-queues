@@ -634,6 +634,25 @@ async def test_prometheus_auto_enables_with_litestar_prometheus_middleware() -> 
     assert ObservabilityConfig(enable_prometheus=False).should_enable_prometheus(wired) is False
 
 
+async def test_prometheus_auto_enables_with_bare_asgi_prometheus_middleware() -> "None":
+    """Bare ``ASGIMiddleware`` Prometheus middleware instances should also be detected."""
+    pytest.importorskip("prometheus_client")
+
+    from litestar import Litestar
+    from litestar.middleware import ASGIMiddleware
+
+    from litestar_queues.observability import ObservabilityConfig
+
+    class PrometheusMiddleware(ASGIMiddleware):
+        async def handle(self, scope: "Any", receive: "Any", send: "Any", next_app: "Any") -> "None":
+            await next_app(scope, receive, send)
+
+    config = ObservabilityConfig()
+    wired = Litestar(route_handlers=[], middleware=[PrometheusMiddleware()])
+
+    assert config.should_enable_prometheus(wired) is True
+
+
 async def test_runtimes_sharing_a_registry_reuse_collectors() -> "None":
     """A service and a worker in one process must not collide on registration."""
     prometheus_client = pytest.importorskip("prometheus_client")
