@@ -609,10 +609,10 @@ def _has_prometheus_middleware(app: "Litestar") -> "bool":
     """Detect Litestar's Prometheus wiring on the application.
 
     Litestar ships no Prometheus *plugin*: ``PrometheusConfig.middleware`` produces
-    a ``DefineMiddleware`` and ``PrometheusController`` is a route handler, so the
-    plugin registry is empty. Matching on the class name keeps
-    ``litestar.plugins.prometheus`` unimported, which matters because importing it
-    raises when ``prometheus_client`` is absent.
+    a ``DefineMiddleware`` (or an ``ASGIMiddleware`` instance) and
+    ``PrometheusController`` is a route handler, so the plugin registry is empty.
+    Matching on the class name keeps ``litestar.plugins.prometheus`` unimported,
+    which matters because importing it raises when ``prometheus_client`` is absent.
 
     Returns:
         Whether the app registers Litestar's Prometheus middleware.

@@ -1,6 +1,6 @@
 # Installation & Extras
 
-`litestar-queues` supports **Python 3.11 through 3.15** and requires `litestar>=2.24.0`.
+`litestar-queues` supports **Python 3.11 through 3.15** and requires `litestar>=2.25.0`.
 
 ## Core Package
 

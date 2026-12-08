@@ -83,7 +83,7 @@ class QueuePlugin(InitPlugin, CLIPlugin):
     """Litestar plugin for queue service dependency registration and lifecycle.
 
     Inheriting the concrete `litestar.plugins.CLIPlugin` is what makes
-    Litestar register `server_lifespan()`; satisfying `CLIPluginProtocol`
+    Litestar register `server_lifespan()`; implementing `on_cli_init()`
     structurally is not enough.
     """
 

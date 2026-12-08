@@ -25,6 +25,7 @@ When an HTTP route handler triggers background work, you can either enqueue the 
 ```python
 from datetime import timedelta
 from litestar import Response, post
+from litestar.params import FromQuery
 from litestar_queues import QueuedBackgroundTask, task
 
 
@@ -34,7 +35,7 @@ async def send_welcome(email: str) -> None:
 
 
 @post("/signup")
-async def signup(email: str) -> Response[dict[str, str]]:
+async def signup(email: FromQuery[str]) -> Response[dict[str, str]]:
     return Response(
         content={"email": email, "status": "registered"},
         background=QueuedBackgroundTask(
