@@ -550,11 +550,9 @@ class QueueService:
             The effective key (or ``None``) and JSON-safe diagnostic metadata that
             never contains raw argument material.
         """
-        payload_signature = self._task_payload_signature(task_obj)
-        if payload_signature is not None:
-            injected_names = kwargs.keys() & (
-                task_obj.signature.parameters.keys() - payload_signature.parameters.keys()
-            )
+        declared_names = self._declared_dependency_names(task_obj)
+        if declared_names:
+            injected_names = kwargs.keys() & declared_names
             if injected_names:
                 msg = f"Task {task_obj.name!r} receives {', '.join(sorted(injected_names))} from its attempt context."
                 raise TypeError(msg)
@@ -568,6 +566,7 @@ class QueueService:
         if unique_by == "task":
             derived = task_identity(task_obj.name)
         else:
+            payload_signature = self._task_payload_signature(task_obj, declared_names=declared_names)
             derived = arguments_identity(
                 task_obj.name,
                 payload_signature if payload_signature is not None else task_obj.signature,
@@ -1007,11 +1006,17 @@ class QueueService:
         await self._close_dependency_scope(scope, record, None)
         return result
 
-    def _task_payload_signature(self, task: "Task[Any, Any]") -> "Signature | None":
+    def _declared_dependency_names(self, task: "Task[Any, Any]") -> "frozenset[str]":
         names_for_task = getattr(self._config.task_dependency_provider, "dependency_parameter_names", None)
         if not callable(names_for_task):
-            return None
+            return frozenset()
         names = cast("Callable[[Task[Any, Any]], Collection[str]]", names_for_task)(task)
+        return frozenset(names) & task.signature.parameters.keys() if names else frozenset()
+
+    def _task_payload_signature(
+        self, task: "Task[Any, Any]", *, declared_names: "frozenset[str] | None" = None
+    ) -> "Signature | None":
+        names = self._declared_dependency_names(task) if declared_names is None else declared_names
         if not names:
             return None
         signature = task.signature

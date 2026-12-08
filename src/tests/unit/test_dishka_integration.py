@@ -2,7 +2,7 @@ import asyncio
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from functools import partial
-from typing import TYPE_CHECKING, Annotated, NewType
+from typing import TYPE_CHECKING, Annotated, Literal, NewType
 
 import pytest
 from dishka import AsyncContainer, FromComponent, FromDishka, Provider, Scope, make_async_container, provide
@@ -78,6 +78,14 @@ class _QualifiedResources(Provider):
     @provide(scope=Scope.REQUEST)
     def plain_url(self) -> str:
         return "postgres://primary"
+
+    @provide(scope=Scope.REQUEST)
+    def attempts_batch(self) -> list[_Attempt]:
+        return [_Attempt()]
+
+    @provide(scope=Scope.REQUEST)
+    def mode(self) -> Literal["fast"]:
+        return "fast"
 
 
 async def _partial_target(prefix: str, value: str, *, attempt: "FromDishka[_Attempt]") -> str:
@@ -377,8 +385,13 @@ async def test_dishka_resolves_newtype_nested_partial_and_sync_tasks() -> None:
         *,
         url: FromDishka[_ReadOnlyUrl],
         plain_url: FromDishka[str],
+        forward_attempt: FromDishka["_Attempt"],
+        forward_batch: FromDishka[list["_Attempt"]],
+        mode: FromDishka[Literal["fast"]],
     ) -> list[str]:
-        return [str(payload), url, plain_url]
+        assert isinstance(forward_attempt, _Attempt)
+        assert len(forward_batch) == 1 and isinstance(forward_batch[0], _Attempt)
+        return [str(payload), url, plain_url, mode]
 
     nested_partial = task("dishka.partial")(partial(partial(_partial_target, "a"), "b"))
 
@@ -398,14 +411,21 @@ async def test_dishka_resolves_newtype_nested_partial_and_sync_tasks() -> None:
         partial_res = await service.enqueue(nested_partial)
         sync_res = await service.enqueue(sync_task, "done")
         assert annotated_res.status == "completed", annotated_res.error
-        assert annotated_res.result == ["ok", "postgres://readonly", "postgres://primary"]
+        assert annotated_res.result == ["ok", "postgres://readonly", "postgres://primary", "fast"]
         assert partial_res.status == "completed", partial_res.error
         assert partial_res.result == "a:b"
         assert sync_res.status == "completed", sync_res.error
         assert sync_res.result == "sync:done"
     assert get_current_task_container() is None
     assert get_current_app_container() is None
-    assert resources.events == ["open attempt", "close attempt", "open attempt", "close attempt"]
+    assert resources.events == [
+        "open attempt",
+        "close attempt",
+        "open attempt",
+        "close attempt",
+        "open attempt",
+        "close attempt",
+    ]
 
 
 async def test_dishka_configuration_guards_and_lazy_lifespan_binding() -> None:
@@ -421,6 +441,10 @@ async def test_dishka_configuration_guards_and_lazy_lifespan_binding() -> None:
 
     @task("dishka.unresolved")
     async def unresolved(*, missing: "FromDishka[NonExistentType]") -> None:  # type: ignore[name-defined]  # noqa: F821
+        del missing
+
+    @task("dishka.unresolved-inner")
+    async def unresolved_inner(*, missing: FromDishka["NonExistentType"]) -> None:  # type: ignore[name-defined]  # noqa: F821
         del missing
 
     config = QueueConfig(
@@ -451,6 +475,9 @@ async def test_dishka_configuration_guards_and_lazy_lifespan_binding() -> None:
 
             with pytest.raises(QueueConfigurationError, match="Could not resolve Dishka dependency annotation"):
                 await service.enqueue(unresolved)
+
+            with pytest.raises(QueueConfigurationError, match="Could not resolve Dishka dependency annotation"):
+                await service.enqueue(unresolved_inner)
     finally:
         await container.close()
         await other.close()
@@ -484,22 +511,37 @@ async def test_explicit_enqueue_kwargs_take_precedence_over_provider_and_resolve
         assert isinstance(kwargs.pop("_task_context"), TaskExecutionContext)
         return [injected, sender, kwargs]
 
+    @task("precedence.positional")
+    async def positional(sender: str = "fallback", _task_context: "TaskExecutionContext | None" = None) -> list[object]:
+        assert isinstance(_task_context, TaskExecutionContext)
+        return [sender, True]
+
+    @task("precedence.dishka-context")
+    async def dishka_context(*, injected: str, _task_context: "TaskExecutionContext | None" = None) -> list[object]:
+        assert isinstance(_task_context, TaskExecutionContext)
+        return [injected, True]
+
+    async def plain_resolver(
+        _task: "Task[..., object]", _record: "QueuedTaskRecord", _context: "TaskExecutionContext"
+    ) -> "dict[str, object]":
+        return {"sender": "resolver@example.com", "_task_context": "hijacked"}
+
     plain_config = QueueConfig(
         queue_backend="memory",
         execution_backend="immediate",
         worker=WorkerConfig(placement="external"),
-        task_dependency_resolver=lambda _t, _r, _c: _async_dict({
-            "sender": "resolver@example.com",
-            "_task_context": "hijacked",
-        }),
+        task_dependency_resolver=plain_resolver,
     )
     async with QueueService(plain_config) as service:
         overridden = await service.enqueue(plain, sender="explicit@example.com")
         defaulted = await service.enqueue(plain)
+        pos_overridden = await service.enqueue(positional, "positional@example.com", "hijacked-context")
         assert overridden.status == "completed", overridden.error
         assert overridden.result == ["explicit@example.com", {}]
         assert defaulted.status == "completed", defaulted.error
         assert defaulted.result == ["resolver@example.com", {}]
+        assert pos_overridden.status == "completed", pos_overridden.error
+        assert pos_overridden.result == ["positional@example.com", True]
 
     hybrid_config = QueueConfig(
         queue_backend="memory",
@@ -509,8 +551,11 @@ async def test_explicit_enqueue_kwargs_take_precedence_over_provider_and_resolve
     )
     async with QueueService(hybrid_config) as service:
         result = await service.enqueue(hybrid, sender="explicit@example.com", extra="explicit-extra")
+        context_result = await service.enqueue(dishka_context, _task_context="hijacked")
         assert result.status == "completed", result.error
         assert result.result == ["from-provider", "explicit@example.com", {"extra": "explicit-extra"}]
+        assert context_result.status == "completed", context_result.error
+        assert context_result.result == ["from-provider", True]
 
 
 async def test_plugin_lifespan_cleans_up_service_when_startup_fails(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -580,7 +625,3 @@ async def test_plugin_lifespan_cleans_up_service_when_startup_fails(monkeypatch:
     assert events == ["open", "close"]
     with pytest.raises(RuntimeError, match="asgi"):
         schedule_plugin.get_running_service()
-
-
-async def _async_dict(values: "dict[str, object]") -> "dict[str, object]":
-    return values

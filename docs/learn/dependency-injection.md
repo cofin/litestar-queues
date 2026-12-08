@@ -64,7 +64,7 @@ Both `task_dependency_provider` and `task_dependency_resolver` can yield a share
 
 1. **Standard Signatures**: When a task function does not declare a `**kwargs` (`VAR_KEYWORD`) parameter, `litestar-queues` filters the yielded mapping to inject only keys matching parameters declared in the task's `inspect.Signature` that were not already supplied explicitly at `enqueue()` time.
 2. **Variadic Signatures (`**kwargs`)**: When a task declares `**kwargs`, all non-overlapping keys from the provider or resolver mapping are forwarded.
-3. **Explicit Enqueue Precedence**: Arguments passed explicitly to `await queue_service.enqueue(task_fn, ...)` take precedence over keys yielded by a provider or resolver, except for parameters declared attempt-injected via `dependency_parameter_names(task)` (such as `FromDishka` parameters), which are excluded from stored payloads and raise `TypeError` if passed to `enqueue()`.
+3. **Explicit Enqueue Precedence**: Arguments passed explicitly to `await queue_service.enqueue(task_fn, ...)` take precedence over keys yielded by a provider or resolver. Parameters declared attempt-injected via `dependency_parameter_names(task)` (such as `FromDishka` parameters) stay excluded from stored payloads and raise `TypeError` if passed to `enqueue()`.
 
 ## Lifecycle & Teardown Guarantees
 

@@ -205,7 +205,7 @@ def test_task_dependency_docs_cover_both_hooks() -> None:
     """The dependency injection guide covers both task dependency hooks and their lifecycle rules."""
     page = (DOCS / "learn" / "dependency-injection.md").read_text(encoding="utf-8")
 
-    for marker in (
+    expected_markers = (
         "task_dependency_provider",
         "task_dependency_resolver",
         "QueueConfigurationError",
@@ -214,8 +214,9 @@ def test_task_dependency_docs_cover_both_hooks() -> None:
         "DishkaTaskDependencyProvider",
         "QueueServiceProvider",
         "container_factory",
-    ):
-        assert marker in page
+    )
+    missing = [marker for marker in expected_markers if marker not in page]
+    assert missing == []
     assert "signature_namespace" not in page
 
 

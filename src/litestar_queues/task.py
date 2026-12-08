@@ -661,6 +661,9 @@ class Task(Generic[P, T]):
         if payload_signature is not None:
             call = self._bind_injected_call(payload_signature, record.args, kwargs, injected, context_value)
             return await self._invoke(call.args, call.kwargs, sync_executor=sync_executor)
+        if record.args and (injected or context_value is not None):
+            call = self._bind_injected_call(self.signature, record.args, kwargs, injected, context_value)
+            return await self._invoke(call.args, call.kwargs, sync_executor=sync_executor)
         for name, value in injected.items():
             kwargs.setdefault(name, value)
         if context_value is not None:

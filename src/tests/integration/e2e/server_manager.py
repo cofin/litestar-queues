@@ -1,5 +1,6 @@
 """Process lifecycle for the shipped HTMX realtime examples."""
 
+import contextlib
 import os
 import signal
 import socket
@@ -47,7 +48,12 @@ _PS_FIELD_COUNT = 3
 def _descendant_process_groups(root_pid: int) -> set[int]:
     """Return POSIX process group IDs for ``root_pid`` and all of its descendants."""
     groups = {root_pid}
-    result = subprocess.run(["ps", "-eo", "pid=,ppid=,pgid="], capture_output=True, text=True, check=False, timeout=5.0)
+    try:
+        result = subprocess.run(
+            ["ps", "-eo", "pid=,ppid=,pgid="], capture_output=True, text=True, check=False, timeout=5.0
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return groups
     if result.returncode != 0:
         return groups
     children: dict[int, list[tuple[int, int]]] = {}
@@ -76,34 +82,47 @@ def _terminate_process_groups(pgids: set[int], *, timeout: float) -> None:
     """Terminate and wait for every remaining POSIX process group in ``pgids``."""
     own_pgid = os.getpgrp()
     remaining = {pgid for pgid in pgids if pgid > 0 and pgid != own_pgid}
-    for pgid in list(remaining):
-        try:
-            os.killpg(pgid, signal.SIGTERM)
-        except (ProcessLookupError, PermissionError):
-            remaining.discard(pgid)
-    deadline = time.monotonic() + timeout
-    while remaining and time.monotonic() < deadline:
+    for sig, wait_timeout in ((signal.SIGTERM, timeout), (signal.SIGKILL, 2.0)):
         for pgid in list(remaining):
             try:
-                os.killpg(pgid, 0)
+                os.killpg(pgid, sig)
             except (ProcessLookupError, PermissionError):
                 remaining.discard(pgid)
-        if remaining:
-            time.sleep(0.05)
-    for pgid in list(remaining):
+        deadline = time.monotonic() + wait_timeout
+        while remaining and time.monotonic() < deadline:
+            for pgid in list(remaining):
+                try:
+                    os.killpg(pgid, 0)
+                except (ProcessLookupError, PermissionError):
+                    remaining.discard(pgid)
+            if remaining:
+                time.sleep(0.05)
+
+
+def _stop_process(process: subprocess.Popen[str] | None, capture_thread: Thread | None) -> None:
+    """Terminate a spawned subprocess, its detached POSIX descendant groups, and log thread."""
+    if process is None:
+        return
+    descendant_groups = _descendant_process_groups(process.pid) if os.name != "nt" else set()
+    if process.poll() is None:
+        if os.name == "nt":
+            process.terminate()
+        else:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGTERM)
         try:
-            os.killpg(pgid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            remaining.discard(pgid)
-    kill_deadline = time.monotonic() + 2.0
-    while remaining and time.monotonic() < kill_deadline:
-        for pgid in list(remaining):
-            try:
-                os.killpg(pgid, 0)
-            except (ProcessLookupError, PermissionError):
-                remaining.discard(pgid)
-        if remaining:
-            time.sleep(0.05)
+            process.wait(timeout=10.0)
+        except subprocess.TimeoutExpired:
+            if os.name == "nt":
+                process.kill()
+            else:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+            process.wait(timeout=5.0)
+    if descendant_groups:
+        _terminate_process_groups(descendant_groups, timeout=5.0)
+    if capture_thread is not None:
+        capture_thread.join(timeout=2.0)
 
 
 class ExampleServer:
@@ -190,31 +209,9 @@ class ExampleServer:
 
     def stop(self) -> None:
         """Terminate the Litestar process and its process group."""
-        process = self._process
-        self._process = None
-        if process is None:
-            return
-
-        descendant_groups = _descendant_process_groups(process.pid) if os.name != "nt" else set()
-        if process.poll() is None:
-            if os.name == "nt":
-                process.terminate()
-            else:
-                os.killpg(process.pid, signal.SIGTERM)
-            try:
-                process.wait(timeout=10.0)
-            except subprocess.TimeoutExpired:
-                if os.name == "nt":
-                    process.kill()
-                else:
-                    os.killpg(process.pid, signal.SIGKILL)
-                process.wait(timeout=5.0)
-        if descendant_groups:
-            _terminate_process_groups(descendant_groups, timeout=5.0)
-
-        if self._capture_thread is not None:
-            self._capture_thread.join(timeout=2.0)
-            self._capture_thread = None
+        process, self._process = self._process, None
+        capture_thread, self._capture_thread = self._capture_thread, None
+        _stop_process(process, capture_thread)
 
     def _environment(self) -> dict[str, str]:
         env = os.environ.copy()
@@ -316,29 +313,9 @@ class QueueWorker:
 
     def stop(self) -> None:
         """Terminate the worker process and its process group."""
-        process = self._process
-        self._process = None
-        if process is None:
-            return
-        descendant_groups = _descendant_process_groups(process.pid) if os.name != "nt" else set()
-        if process.poll() is None:
-            if os.name == "nt":
-                process.terminate()
-            else:
-                os.killpg(process.pid, signal.SIGTERM)
-            try:
-                process.wait(timeout=10.0)
-            except subprocess.TimeoutExpired:
-                if os.name == "nt":
-                    process.kill()
-                else:
-                    os.killpg(process.pid, signal.SIGKILL)
-                process.wait(timeout=5.0)
-        if descendant_groups:
-            _terminate_process_groups(descendant_groups, timeout=5.0)
-        if self._capture_thread is not None:
-            self._capture_thread.join(timeout=2.0)
-            self._capture_thread = None
+        process, self._process = self._process, None
+        capture_thread, self._capture_thread = self._capture_thread, None
+        _stop_process(process, capture_thread)
 
     def _capture_output(self) -> None:
         process = self._process
