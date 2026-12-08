@@ -6,7 +6,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial
 from types import ModuleType
-from typing import TYPE_CHECKING, Annotated, Any, get_args, get_origin, get_type_hints
+from typing import TYPE_CHECKING, Any, ForwardRef, Literal, get_args, get_origin, get_type_hints
 from weakref import WeakKeyDictionary
 
 from litestar_queues.events import QueueEventProducer
@@ -14,7 +14,8 @@ from litestar_queues.exceptions import MissingDependencyError, QueueConfiguratio
 from litestar_queues.service import QueueService
 
 try:
-    from dishka import DependencyKey, FromComponent, Provider, Scope
+    from dishka import DependencyKey, Provider, Scope
+    from dishka.integrations.base import default_parse_dependency
 except ImportError as exc:  # pragma: no cover - exercised only when dishka extra is absent
     _DISHKA_PACKAGE = "dishka"
     raise MissingDependencyError(_DISHKA_PACKAGE) from exc
@@ -43,7 +44,6 @@ class _AttemptContainers:
     child: "AsyncContainer | None"
 
 
-_component_marker_type = type(FromComponent())
 _current_containers: "ContextVar[_AttemptContainers | None]" = ContextVar(
     "litestar_queues_dishka_containers", default=None
 )
@@ -174,10 +174,28 @@ class DishkaTaskDependencyProvider:
                 if annotation_scope is None:
                     globalns = self._task_globals(task.function)
                     annotation_scope = ModuleType(__name__)
-                hint = self._resolve_string_hint(task.name, name, hint, annotation_scope, globalns)
+                hint = self._resolve_hint(
+                    task.name,
+                    name,
+                    hint,
+                    annotation_scope,
+                    globalns,
+                    required="FromDishka" in hint or "FromComponent" in hint,
+                )
                 if hint is None:
                     continue
-            dependency = self._parse_dependency_key(task.name, name, parameter, hint)
+            dependency = default_parse_dependency(parameter, hint)
+            if dependency is None:
+                continue
+            if parameter.kind not in {inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY}:
+                msg = f"Dishka dependency {name!r} on task {task.name!r} must accept a keyword argument."
+                raise QueueConfigurationError(msg)
+            if self._contains_forward_ref(dependency.type_hint):
+                if annotation_scope is None:
+                    globalns = self._task_globals(task.function)
+                    annotation_scope = ModuleType(__name__)
+                resolved_hint = self._resolve_hint(task.name, name, hint, annotation_scope, globalns, required=True)
+                dependency = default_parse_dependency(parameter, resolved_hint)
             if dependency is not None:
                 dependencies[name] = dependency
 
@@ -190,44 +208,43 @@ class DishkaTaskDependencyProvider:
         target: "Any" = inspect.unwrap(function)
         while isinstance(target, partial):
             target = inspect.unwrap(target.func)
-        if not inspect.isroutine(target):
+        if inspect.isclass(target):
+            target = inspect.unwrap(target.__init__)
+        elif not inspect.isroutine(target):
             target = inspect.unwrap(target.__call__)
         return getattr(target, "__globals__", None)
 
     @staticmethod
-    def _resolve_string_hint(
+    def _contains_forward_ref(value: "Any") -> "bool":
+        if get_origin(value) is Literal:
+            return False
+        if isinstance(value, (ForwardRef, str)):
+            return True
+        if isinstance(value, (list, tuple)):
+            return any(DishkaTaskDependencyProvider._contains_forward_ref(item) for item in value)
+        return any(DishkaTaskDependencyProvider._contains_forward_ref(arg) for arg in get_args(value))
+
+    @staticmethod
+    def _resolve_hint(
         task_name: "str",
         param_name: "str",
-        hint: "str",
+        hint: "Any",
         annotation_scope: "ModuleType",
         globalns: "dict[str, Any] | None",
+        *,
+        required: "bool",
     ) -> "Any":
         annotation_scope.__annotations__ = {param_name: hint}
         try:
             return get_type_hints(annotation_scope, globalns=globalns, include_extras=True)[param_name]
         except (NameError, AttributeError) as exc:
-            if "FromDishka" in hint or "FromComponent" in hint:
+            if required:
                 msg = (
                     f"Could not resolve Dishka dependency annotation for parameter {param_name!r} "
                     f"on task {task_name!r}: {exc}"
                 )
                 raise QueueConfigurationError(msg) from exc
             return None
-
-    @staticmethod
-    def _parse_dependency_key(
-        task_name: "str", name: "str", parameter: "inspect.Parameter", hint: "Any"
-    ) -> "DependencyKey | None":
-        if get_origin(hint) is not Annotated:
-            return None
-        hint_type, *metadata = get_args(hint)
-        marker = next((item for item in metadata if isinstance(item, _component_marker_type)), None)
-        if marker is None:
-            return None
-        if parameter.kind not in {inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY}:
-            msg = f"Dishka dependency {name!r} on task {task_name!r} must accept a keyword argument."
-            raise QueueConfigurationError(msg)
-        return DependencyKey(hint_type, marker.component)
 
 
 class QueueServiceProvider(Provider):

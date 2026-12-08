@@ -208,11 +208,7 @@ async def test_explicit_bare_channels_backend_is_started_and_stopped_by_the_plug
             assert publisher.sink.manages_lifecycle is True
 
             result = await client.app.state["queue_service"].enqueue(bare_backend_publisher)
-            for _ in range(500):
-                await result.refresh()
-                if result.status == "completed":
-                    break
-                await asyncio.sleep(0.01)
+            await result.wait(timeout=5.0, poll_interval=0.01)
             assert result.status == "completed"
             history = await backend.get_history(QueueChannels.queue("default"))
 
@@ -220,6 +216,133 @@ async def test_explicit_bare_channels_backend_is_started_and_stopped_by_the_plug
     assert "publish_after_shutdown" not in order
     assert order == ["channels_shutdown"]
     assert any(b"task.progress" in payload for payload in history)
+
+
+async def test_explicit_backend_owned_by_registered_channels_plugin_is_not_double_started() -> "None":
+    """A bare backend wrapped by a registered ChannelsPlugin stays owned by Litestar."""
+    starts = 0
+    shutdowns = 0
+
+    class _CountingMemoryChannelsBackend(MemoryChannelsBackend):
+        async def on_startup(self) -> "None":
+            nonlocal starts
+            starts += 1
+            await super().on_startup()
+
+        async def on_shutdown(self) -> "None":
+            nonlocal shutdowns
+            shutdowns += 1
+            await super().on_shutdown()
+
+    @task("tests.shared_backend_publisher")
+    async def shared_backend_publisher() -> "str":
+        await publish_task_progress(percent=100)
+        return "ok"
+
+    backend = _CountingMemoryChannelsBackend(history=100)
+    channels = ChannelsPlugin(backend=backend, arbitrary_channels_allowed=True)
+    plugin = QueuePlugin(
+        QueueConfig(
+            queue_backend="memory",
+            worker=WorkerConfig(placement="asgi", poll_interval=0.01),
+            events=QueueEventsConfig(channels=backend, delivery=EventDeliveryConfig(buffer=None)),
+        )
+    )
+    app = Litestar(plugins=[channels, plugin])
+
+    async with AsyncTestClient(app=app) as client:
+        publisher = client.app.state["queue_event_publisher"]
+        assert isinstance(publisher.sink, ChannelsQueueEventSink)
+        assert publisher.sink.manages_lifecycle is False
+        assert starts == 1
+
+        async with channels.start_subscription([QueueChannels.queue("default")]) as subscriber:
+            result = await client.app.state["queue_service"].enqueue(shared_backend_publisher)
+            await result.wait(timeout=5.0, poll_interval=0.01)
+            assert result.status == "completed"
+            events_iter = subscriber.iter_events()
+            received: "list[bytes]" = []
+            while not any(b"task.progress" in item for item in received):
+                received.append(await asyncio.wait_for(anext(events_iter), timeout=2.0))
+            assert any(b"task.progress" in item for item in received)
+
+    assert starts == 1
+    assert shutdowns == 1
+
+
+async def test_explicit_backend_owned_by_later_channels_plugin_fails_fast_under_asgi() -> "None":
+    """Misordered ChannelsPlugin wrapping an explicit events.channels backend is rejected at startup."""
+    backend = MemoryChannelsBackend(history=10)
+    channels = ChannelsPlugin(backend=backend, arbitrary_channels_allowed=True)
+    plugin = QueuePlugin(
+        QueueConfig(
+            queue_backend="memory",
+            worker=WorkerConfig(placement="asgi", poll_interval=0.01),
+            events=QueueEventsConfig(channels=backend, delivery=EventDeliveryConfig(buffer=None)),
+        )
+    )
+    app = Litestar(plugins=[plugin, channels])
+
+    with pytest.raises((QueueConfigurationError, ExceptionGroup)) as exc_info:
+        async with app.lifespan():
+            pass
+    if isinstance(exc_info.value, ExceptionGroup):
+        assert any(
+            isinstance(err, QueueConfigurationError) and "registered before QueuePlugin" in str(err)
+            for err in exc_info.value.exceptions
+        )
+    else:
+        assert "registered before QueuePlugin" in str(exc_info.value)
+
+
+def test_server_placement_rejects_bare_memory_channels_backend(monkeypatch: "pytest.MonkeyPatch") -> "None":
+    """A bare MemoryChannelsBackend cannot cross the server worker process boundary."""
+    monkeypatch.setenv("LITESTAR_APP", "example:app")
+    plugin = QueuePlugin(
+        QueueConfig(
+            queue_backend="ephemeral",
+            execution_backend="local",
+            worker=WorkerConfig(placement="server"),
+            events=QueueEventsConfig(channels=MemoryChannelsBackend(), delivery=EventDeliveryConfig(buffer=None)),
+        )
+    )
+    app = Litestar(plugins=[plugin])
+
+    with pytest.raises(QueueConfigurationError, match="MemoryChannelsBackend"), plugin.server_lifespan(app):
+        pass
+
+
+async def test_lifespan_teardown_closes_service_when_worker_stop_fails(monkeypatch: "pytest.MonkeyPatch") -> "None":
+    """A worker.stop() failure still closes QueueService and clears plugin references."""
+    closed: "list[str]" = []
+    original_close = QueueService.close
+
+    async def recording_close(self: QueueService) -> "None":
+        closed.append("service.close")
+        await original_close(self)
+
+    async def failing_stop(self: Worker, *, force: "bool" = False) -> "bool":
+        del self, force
+        msg = "worker stop failed"
+        raise RuntimeError(msg)
+
+    plugin = QueuePlugin(QueueConfig(queue_backend="memory", worker=WorkerConfig(placement="asgi", poll_interval=0.01)))
+    app = Litestar(plugins=[plugin])
+    monkeypatch.setattr(QueueService, "close", recording_close)
+
+    with pytest.raises((RuntimeError, ExceptionGroup)) as exc_info:
+        async with app.lifespan():
+            monkeypatch.setattr(Worker, "stop", failing_stop)
+    if isinstance(exc_info.value, ExceptionGroup):
+        assert any(
+            isinstance(err, RuntimeError) and "worker stop failed" in str(err) for err in exc_info.value.exceptions
+        )
+    else:
+        assert "worker stop failed" in str(exc_info.value)
+
+    assert closed == ["service.close"]
+    with pytest.raises(RuntimeError, match="asgi"):
+        plugin.get_running_service()
 
 
 def test_importing_litestar_queues_does_not_load_click() -> "None":

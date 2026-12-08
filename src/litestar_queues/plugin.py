@@ -28,7 +28,7 @@ if TYPE_CHECKING:
     from litestar.datastructures import State
 
     from litestar_queues.backends import BaseQueueBackend
-    from litestar_queues.events import QueueEventPublisher, QueueEventsConfig
+    from litestar_queues.events import QueueEventPublisher
     from litestar_queues.events.typing import ChannelsLike
 
 __all__ = ("QueuePlugin",)
@@ -63,20 +63,6 @@ def _find_registered_channels_plugin(plugins: "Iterable[object]") -> "ChannelsLi
     return next((plugin for plugin in plugins if isinstance(plugin, ChannelsPlugin)), None)
 
 
-def _is_unregistered_explicit_channels(events: "QueueEventsConfig | None", plugins: "Iterable[object]") -> "bool":
-    """Return whether ``events.channels`` is a target Litestar will never start.
-
-    A bare backend is never a Litestar plugin, and a ``ChannelsPlugin`` missing
-    from ``app.plugins`` gets no lifespan, so the queue plugin must open and
-    close either one itself.
-
-    Returns:
-        ``True`` when the queue plugin owns the explicit Channels lifecycle.
-    """
-    explicit = events.channels if events is not None else None
-    return explicit is not None and not any(plugin is explicit for plugin in plugins)
-
-
 def _process_local_channels_backend(channels: "object | None") -> "str | None":
     """Return the backend class name when it cannot cross a process boundary.
 
@@ -86,8 +72,10 @@ def _process_local_channels_backend(channels: "object | None") -> "str | None":
     Returns:
         The offending backend class name, or ``None`` when events can be shared.
     """
-    backend = getattr(channels, "_backend", None)
-    name = type(backend).__name__ if backend is not None else None
+    if channels is None:
+        return None
+    backend = getattr(channels, "_backend", channels)
+    name = type(backend).__name__
     return name if name in _PROCESS_LOCAL_CHANNELS_BACKENDS else None
 
 
@@ -220,9 +208,10 @@ class QueuePlugin(InitPlugin, CLIPlugin):
             and event_config.channels is None
         ):
             self._auto_channels_backend = _find_registered_channels_plugin(app_config.plugins)
+        explicit_channels = event_config.channels if event_config is not None else None
         self._event_publisher = self._config.get_event_publisher(
             channels_backend=self._auto_channels_backend,
-            manage_channels_lifecycle=_is_unregistered_explicit_channels(event_config, app_config.plugins),
+            manage_channels_lifecycle=self._is_unregistered_explicit_channels(explicit_channels, app_config.plugins),
         )
         app_config.dependencies.update(self._config.dependencies)
         app_config.signature_namespace.update(self._config.signature_namespace)
@@ -283,6 +272,13 @@ class QueuePlugin(InitPlugin, CLIPlugin):
         app_config.lifespan.append(self._lifespan)
         return app_config
 
+    @staticmethod
+    def _is_unregistered_explicit_channels(explicit: "ChannelsLike | None", plugins: "Iterable[object]") -> "bool":
+        return explicit is not None and not any(
+            plugin is explicit or (isinstance(plugin, ChannelsPlugin) and getattr(plugin, "_backend", None) is explicit)
+            for plugin in plugins
+        )
+
     def _effective_channels_backend(self) -> "ChannelsLike | None":
         if self._config.events is not None and self._config.events.channels is not None:
             return self._config.events.channels
@@ -317,7 +313,7 @@ class QueuePlugin(InitPlugin, CLIPlugin):
             registered: "object | None" = app.plugins.get(ChannelsPlugin)
         except KeyError:
             registered = _find_registered_channels_plugin(app.plugins)
-        if registered is None or registered is not target:
+        if registered is None or (registered is not target and getattr(registered, "_backend", None) is not target):
             return
         if getattr(registered, "_pub_queue", _UNKNOWN) is not None:
             return
@@ -452,9 +448,6 @@ class QueuePlugin(InitPlugin, CLIPlugin):
             observability_runtime = create_observability_runtime(
                 observability_config, app=app, namespace=self._config.names
             )
-        if observability_runtime is not None:
-            app.state[self._config.observability_runtime_state_key] = observability_runtime
-
         service = QueueService(
             self._config,
             queue_backend=self._queue_backend,
@@ -462,21 +455,37 @@ class QueuePlugin(InitPlugin, CLIPlugin):
             observability_runtime=observability_runtime,
         )
         await service.open()
+        if observability_runtime is not None:
+            app.state[self._config.observability_runtime_state_key] = observability_runtime
         self._service = service
         self._bind_standalone_lifespan_state(app, service)
         return service
 
     async def _close_lifespan_resources(self) -> "None":
-        if self._worker is not None:
-            await self._worker.stop()
-        if self._worker_task is not None:
+        worker, self._worker = self._worker, None
+        worker_task, self._worker_task = self._worker_task, None
+        service, self._service = self._service, None
+        errors: "list[BaseException]" = []
+        if worker is not None:
+            try:
+                await worker.stop()
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+                if worker_task is not None and not worker_task.done():
+                    worker_task.cancel()
+        if worker_task is not None:
             with contextlib.suppress(asyncio.CancelledError, Exception):
-                await self._worker_task
-            self._worker_task = None
-        if self._service is not None:
-            set_default_service(None)
-            await self._service.close()
-            self._service = None
+                await worker_task
+        if service is not None:
+            if get_default_service() is service:
+                set_default_service(None)
+            try:
+                await service.close()
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+        if errors:
+            first_fatal = next((err for err in errors if not isinstance(err, Exception)), None)
+            raise first_fatal if first_fatal is not None else errors[0]
 
     @asynccontextmanager
     async def _lifespan(self, app: "Litestar") -> "AsyncIterator[None]":
