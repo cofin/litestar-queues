@@ -24,7 +24,7 @@ Workers claim due `pending` and `scheduled` records from the storage backend, ma
 
 When running dedicated worker, consumer, or maintenance processes via `litestar --app my_app:app queues run` (implemented in `litestar_queues.cli`), `WorkerConfig.run_app_lifespan` (default `True`) enters `QueuePlugin.standalone_app_lifespan` before opening the worker.
 
-Entering the application lifespan ensures that shared resources initialized in Litestar `lifespan` context managers or `on_startup` hooks (such as database pools, HTTP clients, and telemetry exporters) are available to tasks in standalone `external` workers just as they are in `asgi` placement. Set `run_app_lifespan=False` only when tasks manage all external connections through `task_dependency_provider`.
+Entering the application lifespan makes shared startup resources (database pools, HTTP clients, and telemetry exporters) available to standalone `external` workers, matching `asgi` placement. Set `run_app_lifespan=False` only when tasks manage all external connections through `task_dependency_provider`.
 
 ## Concurrency & Per-Queue Caps
 
@@ -52,6 +52,15 @@ Heartbeat timestamps are automatic: while a task is `running`, `WorkerHeartbeatM
 3. **Stale Recovery Sweep**: When `stale_after` is configured (for example `stale_after=60.0`), the worker sweeps for `running` records whose `heartbeat_at` is older than `stale_after` every `stale_check_interval` seconds (`60.0`).
    - Tasks with remaining retry budget (`retry_count < max_retries`) and `requeue_on_stale=True` increment `retry_count`, apply `QueueConfig.stale_requeue_priority` (`"preserve"`, an `int` ceiling clamp, or a callable), and return to `pending`/`scheduled`.
    - Tasks that have exhausted retries transition to `failed` as a stale failure, emit `task.stale_failed`, and invoke `@task(..., on_stale_failure=...)` if registered.
+
+### Dedicated-Thread Heartbeats
+
+Set `WorkerConfig(threaded_heartbeat=True)` when CPU-heavy or blocking work can starve the asyncio event loop and cause missed heartbeats. Both `Worker` and single-record consumers (`consume_one` / `run_task`) open a synchronous `ThreadedHeartbeater` via `BaseQueueBackend.open_threaded_heartbeater()` on a dedicated daemon thread.
+
+--8<-- "tools/docs/includes/diagram-threaded-heartbeat.html"
+
+- **Supported Storage Backends**: `InMemoryQueueBackend`, `EphemeralQueueBackend`, and `SQLSpecQueueBackend`. Other backends (`RedisQueueBackend`, `ValkeyQueueBackend`, `SQLAlchemyBackend`) raise `QueueConfigurationError` at startup when `threaded_heartbeat=True` is set.
+- **SQLSpec Pool Configuration**: Synchronous SQLSpec adapters can reuse their main pool or set `SQLSpecBackendConfig.heartbeat_pool_config`. Asynchronous SQLSpec adapters require `heartbeat_pool_config` (raising `QueueConfigurationError` when omitted). An async `heartbeat_pool_config` runs on a dedicated thread-owned event loop and `SQLSpec` manager, while a sync `heartbeat_pool_config` calls `SQLSpec.provide_session` directly on the heartbeat thread.
 
 ## In-Worker Periodic Terminal Cleanup
 

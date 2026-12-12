@@ -7,7 +7,15 @@ private modules stay free to move.
 """
 
 import ast
+import sys
+import types
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    import pytest
 
 PACKAGE_ROOT = Path("src/litestar_queues")
 TESTS_ROOT = Path("src/tests")
@@ -78,15 +86,83 @@ def test_nothing_outside_the_package_imports_a_private_typing_module() -> "None"
 def test_importing_a_facade_never_loads_an_optional_adapter() -> "None":
     """The top-level facade is stdlib-only, so it cannot pull in an extra."""
     import subprocess
-    import sys
 
     code = (
         "import sys\n"
         "import litestar_queues.typing\n"
         "loaded = sorted(m for m in sys.modules if m.split('.')[0] in "
-        "{'sqlspec', 'google', 'redis', 'valkey', 'advanced_alchemy'})\n"
+        "{'sqlspec', 'google', 'redis', 'valkey', 'advanced_alchemy', 'litestar_asyncapi'})\n"
         "assert not loaded, loaded\n"
     )
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, check=False, timeout=20)
 
     assert result.returncode == 0, result.stderr.decode()
+
+
+def test_asyncapi_message_is_identity_when_optional_package_missing(monkeypatch: "pytest.MonkeyPatch") -> "None":
+    """When litestar_asyncapi is absent, asyncapi_message returns the target untouched."""
+    from litestar_queues.typing import ASYNCAPI_INSTALLED, asyncapi_message
+
+    assert isinstance(ASYNCAPI_INSTALLED, bool)
+    monkeypatch.setitem(sys.modules, "litestar_asyncapi", None)
+
+    def _target() -> str:
+        return "ok"
+
+    decorated = asyncapi_message(action="send", name="QueueEvent", content_type="application/json")(_target)
+    assert decorated is _target
+    assert decorated() == "ok"
+
+
+def test_asyncapi_message_falls_back_to_identity_when_attribute_missing(monkeypatch: "pytest.MonkeyPatch") -> "None":
+    """A stub module without a callable asyncapi_message attribute falls back to identity."""
+    from litestar_queues.typing import asyncapi_message
+
+    stub = types.ModuleType("litestar_asyncapi")
+    monkeypatch.setitem(sys.modules, "litestar_asyncapi", stub)
+
+    def _target() -> str:
+        return "ok"
+
+    decorated = asyncapi_message(action="send")(_target)
+    assert decorated is _target
+
+
+def test_asyncapi_message_delegates_lazily_when_installed(monkeypatch: "pytest.MonkeyPatch") -> "None":
+    """When litestar_asyncapi is importable, arguments and target are forwarded."""
+    from litestar_queues.typing import asyncapi_message
+
+    recorded: "list[tuple[tuple[Any, ...], dict[str, Any], Any]]" = []
+    stub = types.ModuleType("litestar_asyncapi")
+
+    def _fake_asyncapi_message(*args: Any, **kwargs: Any) -> "Callable[[Any], Any]":
+        def _decorator(target: Any) -> Any:
+            recorded.append((args, kwargs, target))
+            target.asyncapi_meta = kwargs
+            return target
+
+        return _decorator
+
+    setattr(stub, "asyncapi_message", _fake_asyncapi_message)
+    monkeypatch.setitem(sys.modules, "litestar_asyncapi", stub)
+
+    def _target() -> str:
+        return "ok"
+
+    decorated = asyncapi_message(
+        "positional", action="send", payload=dict, name="QueueEvent", content_type="text/event-stream"
+    )(_target)
+    assert decorated is _target
+    assert getattr(_target, "asyncapi_meta", None) == {
+        "action": "send",
+        "payload": dict,
+        "name": "QueueEvent",
+        "content_type": "text/event-stream",
+    }
+    assert recorded == [
+        (
+            ("positional",),
+            {"action": "send", "payload": dict, "name": "QueueEvent", "content_type": "text/event-stream"},
+            _target,
+        )
+    ]

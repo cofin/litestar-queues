@@ -223,3 +223,30 @@ async def test_the_horizon_and_budget_do_not_apply_to_a_polled_queue() -> "None"
         result = await service.enqueue(probe, timeout=100000.0, scheduled_at=datetime.now(UTC) + timedelta(days=365))
 
     assert result.id is not None
+
+
+@pytest.mark.parametrize("timeout", [True, 0, -1.0, float("nan"), float("inf")])
+async def test_invalid_timeout_is_still_rejected_when_overflow_is_configured(
+    shared_storage: "str", cloud_tasks_config: "Callable[..., CloudTasksExecutionConfig]", timeout: "Any"
+) -> "None":
+    from litestar_queues.execution.cloudrun import CloudRunExecutionConfig
+    from litestar_queues.execution.cloudtasks import CloudTasksExecutionBackend
+    from tests.unit.execution.cloudtasks._fakes import FakeCloudTasksClient
+
+    @task("cloudtasks.limits.overflow_bad_timeout")
+    async def probe() -> "None":
+        return None
+
+    cloudtasks_cfg = cloud_tasks_config(overflow_execution_backend="cloudrun", overflow_profiles=("heavy",))
+    cloudrun_cfg = CloudRunExecutionConfig(project_id="example-project", job_name="worker-job")
+    async with QueueService(
+        QueueConfig(
+            queue_backend=shared_storage,
+            execution_backend=cloudtasks_cfg,
+            execution_backends=(cloudrun_cfg,),
+            worker=WorkerConfig(placement="external"),
+        ),
+        execution_backend=CloudTasksExecutionBackend(execution_config=cloudtasks_cfg, client=FakeCloudTasksClient()),
+    ) as service:
+        with pytest.raises(QueueConfigurationError):
+            await service.enqueue(probe, timeout=timeout, execution_profile="heavy")

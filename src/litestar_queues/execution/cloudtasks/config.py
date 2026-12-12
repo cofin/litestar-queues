@@ -1,6 +1,7 @@
 """Configuration for Google Cloud Tasks managed HTTP execution dispatch."""
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, ClassVar, cast
@@ -111,6 +112,15 @@ class CloudTasksExecutionConfig:
     guards: "tuple[Guard, ...]" = ()
     """Application guards applied to the consumer route."""
 
+    opt: "dict[str, Any] | None" = None
+    """Litestar route-handler metadata merged over default CSRF and auth exclusions; ``None`` adds no extra metadata."""
+
+    overflow_execution_backend: "str | None" = None
+    """Registered execution backend name that receives tasks exceeding Cloud Tasks limits."""
+
+    overflow_profiles: "tuple[str, ...]" = ()
+    """Execution profile names always routed to ``overflow_execution_backend``."""
+
     def __post_init__(self) -> "None":
         """Validate the delivery target, budgets, and route protection.
 
@@ -125,6 +135,7 @@ class CloudTasksExecutionConfig:
         self._validate_delivery_target()
         self._validate_budgets()
         self._validate_route_protection()
+        self._validate_overflow()
         if self.audience is None:
             self.audience = self.service_url.rstrip("/")
 
@@ -218,12 +229,18 @@ class CloudTasksExecutionConfig:
             raise QueueConfigurationError(msg)
 
     def _validate_route_protection(self) -> "None":
-        """Reject a delivery route with no protection at all.
+        """Reject invalid route metadata or a delivery route with no protection at all.
 
         Raises:
-            QueueConfigurationError: If neither platform auth, OIDC verification,
-                nor guards apply when the route is mounted.
+            QueueConfigurationError: If ``opt`` is not a string-keyed mapping, or
+                if neither platform auth, OIDC verification, nor guards apply
+                when the route is mounted.
         """
+        if self.opt is not None:
+            if not isinstance(self.opt, Mapping) or not all(isinstance(key, str) for key in self.opt):
+                msg = "CloudTasksExecutionConfig.opt must be a mapping with string keys when provided."
+                raise QueueConfigurationError(msg)
+            self.opt = dict(self.opt)
         if not self.mount_route:
             return
         if not self.trust_platform_auth and not self.verify_oidc and not self.guards:
@@ -233,6 +250,34 @@ class CloudTasksExecutionConfig:
                 "authenticated caller, pass guards, or set mount_route=False on producer-only services."
             )
             raise QueueConfigurationError(msg)
+
+    def _validate_overflow(self) -> "None":
+        """Reject invalid overflow routing target or profile selectors.
+
+        Raises:
+            QueueConfigurationError: If ``overflow_execution_backend`` is blank or
+                points to ``'cloudtasks'``, or if ``overflow_profiles`` contains
+                invalid or blank entries.
+        """
+        if self.overflow_execution_backend is not None:
+            if not isinstance(self.overflow_execution_backend, str) or not self.overflow_execution_backend.strip():
+                msg = "CloudTasksExecutionConfig.overflow_execution_backend must be a non-empty backend name."
+                raise QueueConfigurationError(msg)
+            if self.overflow_execution_backend == CLOUD_TASKS_BACKEND_NAME:
+                msg = "CloudTasksExecutionConfig.overflow_execution_backend cannot reference 'cloudtasks' itself."
+                raise QueueConfigurationError(msg)
+
+        overflow_profiles: "object" = self.overflow_profiles
+        if isinstance(overflow_profiles, (str, bytes)) or not isinstance(overflow_profiles, (tuple, list)):
+            msg = "CloudTasksExecutionConfig.overflow_profiles must be a tuple of non-empty profile names."
+            raise QueueConfigurationError(msg)
+        normalized_profiles: list[str] = []
+        for profile in overflow_profiles:
+            if not isinstance(profile, str) or not profile.strip():
+                msg = "CloudTasksExecutionConfig.overflow_profiles entries must be non-empty strings."
+                raise QueueConfigurationError(msg)
+            normalized_profiles.append(profile)
+        self.overflow_profiles = tuple(normalized_profiles)
 
     @property
     def target_url(self) -> "str":

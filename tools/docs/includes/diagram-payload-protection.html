@@ -1,0 +1,40 @@
+<div class="lq-diagram lq-diagram--payload-protection">
+  <svg viewBox="0 0 920 205" role="img" aria-labelledby="lq-pp-title lq-pp-desc">
+    <title id="lq-pp-title">At-Rest Payload Protection Boundary</title>
+    <desc id="lq-pp-desc">QueueService hashes plaintext arguments for unique_by="arguments", seals a copy with TaskPayloadProtector before persistence so get_task and list_tasks stay sealed, and unseals once on claim before worker execution.</desc>
+
+    <rect x="16" y="26" width="194" height="152" rx="12" fill="var(--lq-card)" stroke="var(--lq-blue)" stroke-width="2" />
+    <text x="113" y="56" text-anchor="middle" fill="var(--lq-text)" font-size="13" font-weight="700">1. Enqueue &amp; Hash</text>
+    <text x="113" y="78" text-anchor="middle" fill="var(--lq-blue)" font-size="10.5" font-family="monospace">unique_by="arguments"</text>
+    <text x="113" y="106" text-anchor="middle" fill="var(--lq-muted)" font-size="10.5">Hashes plaintext kwargs</text>
+    <text x="113" y="126" text-anchor="middle" fill="var(--lq-muted)" font-size="10.5">Copies caller dict first</text>
+    <text x="113" y="148" text-anchor="middle" fill="var(--lq-muted)" font-size="10.5">Caller dict untouched</text>
+
+    <line class="lq-diagram-flow" x1="210" y1="102" x2="246" y2="102" stroke="var(--lq-violet)" stroke-width="2.5" />
+
+    <rect x="246" y="26" width="194" height="152" rx="12" fill="var(--lq-card)" stroke="var(--lq-violet)" stroke-width="2" />
+    <text x="343" y="56" text-anchor="middle" fill="var(--lq-text)" font-size="13" font-weight="700">2. Seal at Enqueue</text>
+    <text x="343" y="78" text-anchor="middle" fill="var(--lq-violet)" font-size="10.5" font-family="monospace">protector.seal()</text>
+    <text x="343" y="106" text-anchor="middle" fill="var(--lq-muted)" font-size="10.5">Sync or async callable</text>
+    <text x="343" y="126" text-anchor="middle" fill="var(--lq-muted)" font-size="10.5">Returns JSON-safe dict</text>
+    <text x="343" y="148" text-anchor="middle" fill="var(--lq-muted)" font-size="10.5">Runs once per enqueue</text>
+
+    <line class="lq-diagram-flow" x1="440" y1="102" x2="476" y2="102" stroke="var(--lq-amber)" stroke-width="2.5" />
+
+    <rect x="476" y="26" width="194" height="152" rx="12" fill="var(--lq-card)" stroke="var(--lq-amber)" stroke-width="2" />
+    <text x="573" y="56" text-anchor="middle" fill="var(--lq-text)" font-size="13" font-weight="700">3. Sealed at Rest</text>
+    <text x="573" y="78" text-anchor="middle" fill="var(--lq-amber)" font-size="10.5" font-family="monospace">Storage Backend</text>
+    <text x="573" y="106" text-anchor="middle" fill="var(--lq-muted)" font-size="10.5">Stores only sealed kwargs</text>
+    <text x="573" y="126" text-anchor="middle" fill="var(--lq-muted)" font-size="10.5">get_task() stays sealed</text>
+    <text x="573" y="148" text-anchor="middle" fill="var(--lq-muted)" font-size="10.5">list_tasks() stays sealed</text>
+
+    <line class="lq-diagram-flow" x1="670" y1="102" x2="706" y2="102" stroke="var(--lq-emerald)" stroke-width="2.5" />
+
+    <rect x="706" y="26" width="198" height="152" rx="12" fill="var(--lq-card)" stroke="var(--lq-emerald)" stroke-width="2" />
+    <text x="805" y="56" text-anchor="middle" fill="var(--lq-text)" font-size="13" font-weight="700">4. Unseal on Claim</text>
+    <text x="805" y="78" text-anchor="middle" fill="var(--lq-emerald)" font-size="10.5" font-family="monospace">protector.unseal()</text>
+    <text x="805" y="106" text-anchor="middle" fill="var(--lq-muted)" font-size="10.5">claim_task() / claim_tasks()</text>
+    <text x="805" y="126" text-anchor="middle" fill="var(--lq-muted)" font-size="10.5">Kept across assign_worker()</text>
+    <text x="805" y="148" text-anchor="middle" fill="var(--lq-muted)" font-size="10.5">Task receives plaintext</text>
+  </svg>
+</div>

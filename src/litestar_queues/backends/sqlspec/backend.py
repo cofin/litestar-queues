@@ -1,8 +1,10 @@
 """SQLSpec queue backend."""
 
 import asyncio
+import copy
+import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, nullcontext, suppress
 from datetime import UTC, datetime, timedelta
 from importlib import import_module
 from inspect import isawaitable, iscoroutinefunction
@@ -29,6 +31,7 @@ from litestar_queues.backends.base import (
     stale_requeue_error,
     stale_requeue_priority,
 )
+from litestar_queues.backends.sqlspec._typing import validate_advisory_lock_adapter, validate_maintenance_coordination
 from litestar_queues.backends.sqlspec.config import (
     DEFAULT_CONTROL_CHANNEL,
     DEFAULT_WAKEUP_CHANNEL,
@@ -36,7 +39,12 @@ from litestar_queues.backends.sqlspec.config import (
 )
 from litestar_queues.backends.sqlspec.event_log import SQLSpecQueueEventLog, create_event_log_store
 from litestar_queues.backends.sqlspec.extension import QUEUE_EXTENSION_NAME
-from litestar_queues.backends.sqlspec.maintenance import SQLSpecMaintenanceStore, create_maintenance_store
+from litestar_queues.backends.sqlspec.maintenance import (
+    SQLSpecMaintenanceStore,
+    _AdvisoryLockEntry,
+    advisory_lock_keys,
+    create_maintenance_store,
+)
 from litestar_queues.backends.sqlspec.migrations.reconcile import (
     reconcile_events_queue_async,
     reconcile_events_queue_sync,
@@ -71,6 +79,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Generator, Iterator, Mapping, Sequence
     from types import ModuleType
 
+    from litestar_queues.backends.base import ThreadedHeartbeater
     from litestar_queues.backends.sqlspec._typing import (
         SQLSpecConfig,
         SQLSpecDriver,
@@ -135,6 +144,9 @@ class SQLSpecQueueBackend(BaseQueueBackend):
     """SQLSpec-backed queue backend."""
 
     __slots__ = (
+        "_advisory_cleanup_tasks",
+        "_advisory_lock_guard",
+        "_advisory_locks",
         "_column_map",
         "_control_channel",
         "_control_pending_read",
@@ -149,7 +161,9 @@ class SQLSpecQueueBackend(BaseQueueBackend):
         "_heartbeat_pool_config",
         "_heartbeat_pool_enabled",
         "_heartbeat_pool_registered",
+        "_heartbeat_store",
         "_heartbeat_sync_executor",
+        "_maintenance_coordination",
         "_maintenance_store",
         "_maintenance_table_name",
         "_manage_schema",
@@ -235,6 +249,7 @@ class SQLSpecQueueBackend(BaseQueueBackend):
         self._event_log: "SQLSpecQueueEventLog | None" = None
         self._maintenance_store: "SQLSpecMaintenanceStore | None" = None
         self._store: "SQLSpecQueueStore | None" = None
+        self._heartbeat_store: "SQLSpecQueueStore | None" = None
         self._task_reservation_store: "SQLSpecTaskReservationStore | None" = None
         self._task_reservation_table_name = (
             validate_table_name(backend_config.task_reservation_table_name)
@@ -248,9 +263,16 @@ class SQLSpecQueueBackend(BaseQueueBackend):
         self._control_channel = (
             config.names.database_channel("worker_control") if config is not None else DEFAULT_CONTROL_CHANNEL
         )
+        self._init_advisory_locking(backend_config.maintenance_coordination)
         self._sync_executor: "ThreadPoolExecutor | None" = None
         self._heartbeat_sync_executor: "ThreadPoolExecutor | None" = None
         self._opened = False
+
+    def _init_advisory_locking(self, maintenance_coordination: "object") -> "None":
+        self._maintenance_coordination = validate_maintenance_coordination(maintenance_coordination)
+        self._advisory_locks: "dict[str, _AdvisoryLockEntry]" = {}
+        self._advisory_lock_guard = asyncio.Lock()
+        self._advisory_cleanup_tasks: "set[asyncio.Task[None]]" = set()
 
     async def open(self) -> "bool":
         """Open SQLSpec resources.
@@ -262,11 +284,13 @@ class SQLSpecQueueBackend(BaseQueueBackend):
             return True
 
         self._get_or_create_sqlspec()
+        sqlspec_config = self._get_sqlspec_config()
+        if self._maintenance_coordination == "advisory_lock":
+            validate_advisory_lock_adapter(sqlspec_config, parameter_name="SQLSpecBackendConfig.sqlspec_config")
         self._resolve_queue_table_name()
         self._apply_sqlcommenter()
         self._configure_worker_wakeups()
         self._register_heartbeat_pool()
-        sqlspec_config = self._get_sqlspec_config()
         if not sqlspec_config.is_async:
             if self._sync_executor is None:
                 self._sync_executor = ThreadPoolExecutor(
@@ -331,6 +355,8 @@ class SQLSpecQueueBackend(BaseQueueBackend):
         await close_resource(self._close_notification_stream)
         await close_resource(self._close_control_stream)
         await close_resource(self._close_heartbeat_pool)
+        self._opened = False
+        await close_resource(self._release_all_advisory_locks)
         if self._owns_event_channel and self._event_channel is not None:
             event_channel = self._event_channel
             self._event_channel = None
@@ -347,7 +373,6 @@ class SQLSpecQueueBackend(BaseQueueBackend):
             heartbeat_executor = self._heartbeat_sync_executor
             self._heartbeat_sync_executor = None
             await close_resource(lambda: heartbeat_executor.shutdown(wait=True))
-        self._opened = False
         self._reset_locking_capabilities()
         self._events_queue_verified = False
         if error is not None:
@@ -1433,26 +1458,108 @@ class SQLSpecQueueBackend(BaseQueueBackend):
         if not touches:
             return result
 
-        store = self._get_store()
+        effective_config = self._effective_heartbeat_config()
+        store = self._get_store_for_config(effective_config)
         async with self._heartbeat_session() as driver:
-            await driver.begin()
-            try:
-                bulk_result = await self._touch_heartbeats_bulk(driver, store, touches)
-                result = (
-                    bulk_result
-                    if bulk_result is not None
-                    else await self._touch_heartbeats_loop(driver, store, touches)
-                )
-                await driver.commit()
-            except Exception:
-                with suppress(Exception):
-                    await driver.rollback()
-                raise
+            return await self._run_touch_heartbeats_async(driver, store, touches, sqlspec_config=effective_config)
+
+    def open_threaded_heartbeater(self) -> "ThreadedHeartbeater":
+        """Open a thread-isolated synchronous heartbeater for dedicated worker threads.
+
+        Sync SQLSpec configurations enter ``SQLSpec.provide_session`` directly on the
+        calling heartbeat thread without acquiring the main event loop's
+        ``_sync_session_lock`` or ``_sync_executor``. Async ``heartbeat_pool_config``
+        configurations isolate their pool inside a dedicated thread-owned event loop
+        and ``SQLSpec`` manager.
+
+        Returns:
+            A ``ThreadedHeartbeater`` bound to the configured heartbeat or main pool.
+
+        Raises:
+            RuntimeError: When ``open()`` has not been called on the backend.
+            QueueConfigurationError: When an async SQLSpec backend lacks
+                ``heartbeat_pool_config`` or a sync ``heartbeat_pool_config`` failed
+                registration during startup.
+        """
+        if not self._opened or self._sqlspec is None:
+            msg = "SQLSpecQueueBackend.open() must be called before using the backend."
+            raise RuntimeError(msg)
+        main_config = self._get_sqlspec_config()
+        target_config = self._heartbeat_pool_config if self._heartbeat_pool_config is not None else main_config
+        if main_config.is_async and self._heartbeat_pool_config is None:
+            msg = (
+                "SQLSpecQueueBackend requires SQLSpecBackendConfig.heartbeat_pool_config "
+                "when WorkerConfig(threaded_heartbeat=True) is enabled on an async SQLSpec adapter."
+            )
+            raise QueueConfigurationError(msg)
+        if target_config.is_async:
+            return _AsyncSQLSpecThreadedHeartbeater(backend=self, pool_config=cast("SQLSpecConfig", target_config))
+        if self._heartbeat_pool_config is not None and not self._heartbeat_pool_registered:
+            msg = "SQLSpecBackendConfig.heartbeat_pool_config failed to register during backend startup."
+            raise QueueConfigurationError(msg)
+        return _SyncSQLSpecThreadedHeartbeater(
+            backend=self,
+            pool_config=cast("SQLSpecConfig", target_config),
+            sqlspec_manager=self._get_or_create_sqlspec(),
+        )
+
+    async def _run_touch_heartbeats_async(
+        self,
+        driver: "SQLSpecDriver",
+        store: "SQLSpecQueueStore",
+        touches: "Sequence[HeartbeatTouch]",
+        *,
+        sqlspec_config: "SQLSpecConfig | None" = None,
+    ) -> "HeartbeatTouchResult":
+        await driver.begin()
+        try:
+            bulk_result = await self._touch_heartbeats_bulk(driver, store, touches)
+            result = (
+                bulk_result
+                if bulk_result is not None
+                else await self._touch_heartbeats_loop(driver, store, touches, sqlspec_config=sqlspec_config)
+            )
+            await driver.commit()
+        except Exception:
+            with suppress(Exception):
+                await driver.rollback()
+            raise
         return result
 
-    async def _touch_heartbeats_bulk(
-        self, driver: "SQLSpecDriver", store: "SQLSpecQueueStore", touches: "Sequence[HeartbeatTouch]"
-    ) -> "HeartbeatTouchResult | None":
+    def _run_touch_heartbeats_sync(
+        self,
+        driver: "Any",
+        store: "SQLSpecQueueStore",
+        touches: "Sequence[HeartbeatTouch]",
+        *,
+        sqlspec_config: "SQLSpecConfig",
+    ) -> "HeartbeatTouchResult":
+        if _adapter_name(sqlspec_config) == "adbc" and store.data_dictionary_dialect == "sqlite":
+            timeout = driver.select_one_or_none("PRAGMA busy_timeout")
+            if timeout is None or int(timeout["timeout"]) <= 0:
+                driver.select_one_or_none("PRAGMA busy_timeout = 1000")
+        if not store.skip_explicit_begin:
+            begin = getattr(driver, "begin", None)
+            if callable(begin):
+                begin()
+        try:
+            bulk_result = self._touch_heartbeats_bulk_sync(driver, store, touches)
+            result = (
+                bulk_result
+                if bulk_result is not None
+                else self._touch_heartbeats_loop_sync(driver, store, touches, sqlspec_config=sqlspec_config)
+            )
+            driver.commit()
+        except Exception:
+            if not store.skip_cleanup_rollback:
+                with suppress(Exception):
+                    driver.rollback()
+            raise
+        return result
+
+    def _prepare_bulk_touch_heartbeats(
+        self, store: "SQLSpecQueueStore", touches: "Sequence[HeartbeatTouch]"
+    ) -> "tuple[list[UUID], Any] | None":
         if not getattr(type(store), "supports_bulk_touch_heartbeats", False):
             return None
         task_ids = [touch.task_id for touch in touches]
@@ -1470,58 +1577,125 @@ class SQLSpecQueueBackend(BaseQueueBackend):
                 "metadata_json": metadata_json,
             })
 
-        statement = store.bulk_touch_heartbeats(touches=bulk_touches, heartbeat_at=self._serialize_datetime(_utc_now()))
+        statement = store.bulk_touch_heartbeats(
+            touches=bulk_touches, heartbeat_at=self._serialize_datetime(_utc_now(), store=store)
+        )
         if statement is None:
             return None
+        return task_ids, statement
 
+    def _build_single_touch_statement(
+        self, store: "SQLSpecQueueStore", touch: "HeartbeatTouch", row: "dict[str, Any] | None"
+    ) -> "Any | None":
+        if row is None:
+            return None
+        record = self._record_from_row(row, store=store)
+        if record.status != "running" or (
+            touch.expected_retry_count is not None and record.retry_count != touch.expected_retry_count
+        ):
+            return None
+        metadata_json = None
+        if touch.metadata_patch:
+            metadata = dict(record.metadata)
+            metadata.update(touch.metadata_patch)
+            metadata_json = store.serialize_json("metadata_json", metadata)
+        return store.touch_heartbeats(
+            task_id=str(touch.task_id),
+            heartbeat_at=self._serialize_datetime(_utc_now(), store=store),
+            expected_retry_count=touch.expected_retry_count,
+            metadata_json=metadata_json,
+        )
+
+    def _classify_single_touch_outcome(
+        self, execution_result: "Any", *, sqlspec_config: "SQLSpecConfig | None" = None
+    ) -> "bool | None":
+        rows_affected = self._resolve_rows_affected(execution_result, sqlspec_config=sqlspec_config)
+        if rows_affected == 1:
+            return True
+        if rows_affected == 0:
+            return False
+        return None
+
+    def _is_touch_active_on_row(
+        self, store: "SQLSpecQueueStore", touch: "HeartbeatTouch", row: "dict[str, Any] | None"
+    ) -> "bool":
+        touched_record = self._record_from_row(row, store=store) if row is not None else None
+        return bool(
+            touched_record is not None
+            and touched_record.status == "running"
+            and (touch.expected_retry_count is None or touched_record.retry_count == touch.expected_retry_count)
+        )
+
+    async def _touch_heartbeats_bulk(
+        self, driver: "SQLSpecDriver", store: "SQLSpecQueueStore", touches: "Sequence[HeartbeatTouch]"
+    ) -> "HeartbeatTouchResult | None":
+        prepared = self._prepare_bulk_touch_heartbeats(store, touches)
+        if prepared is None:
+            return None
+        task_ids, statement = prepared
         touched_rows = await driver.select(statement.sql, statement.parameters)
-        touched_task_ids = {UUID(str(row["id"])) for row in cast("list[dict[str, Any]]", touched_rows)}
-        return HeartbeatTouchResult(touched_task_ids=touched_task_ids, missed_task_ids=set(task_ids) - touched_task_ids)
+        return _bulk_touch_result_from_rows(task_ids, cast("list[dict[str, Any]]", touched_rows))
+
+    def _touch_heartbeats_bulk_sync(
+        self, driver: "Any", store: "SQLSpecQueueStore", touches: "Sequence[HeartbeatTouch]"
+    ) -> "HeartbeatTouchResult | None":
+        prepared = self._prepare_bulk_touch_heartbeats(store, touches)
+        if prepared is None:
+            return None
+        task_ids, statement = prepared
+        touched_rows = cast("list[dict[str, Any]]", driver.select(statement.sql, statement.parameters))
+        return _bulk_touch_result_from_rows(task_ids, touched_rows)
 
     async def _touch_heartbeats_loop(
-        self, driver: "SQLSpecDriver", store: "SQLSpecQueueStore", touches: "Sequence[HeartbeatTouch]"
+        self,
+        driver: "SQLSpecDriver",
+        store: "SQLSpecQueueStore",
+        touches: "Sequence[HeartbeatTouch]",
+        *,
+        sqlspec_config: "SQLSpecConfig | None" = None,
     ) -> "HeartbeatTouchResult":
         result = HeartbeatTouchResult()
         for touch in touches:
-            row = await self._select_task(driver, touch.task_id)
-            if row is None:
+            row = await self._select_one_row(driver, store.select_task(str(touch.task_id)))
+            statement = self._build_single_touch_statement(store, touch, row)
+            if statement is None:
                 result.missed_task_ids.add(touch.task_id)
                 continue
-            record = self._record_from_row(row)
-            if record.status != "running" or (
-                touch.expected_retry_count is not None and record.retry_count != touch.expected_retry_count
-            ):
-                result.missed_task_ids.add(touch.task_id)
-                continue
-            metadata_json = None
-            if touch.metadata_patch:
-                metadata = dict(record.metadata)
-                metadata.update(touch.metadata_patch)
-                metadata_json = store.serialize_json("metadata_json", metadata)
-            execution_result = await driver.execute(
-                store.touch_heartbeats(
-                    task_id=str(touch.task_id),
-                    heartbeat_at=self._serialize_datetime(_utc_now()),
-                    expected_retry_count=touch.expected_retry_count,
-                    metadata_json=metadata_json,
-                )
-            )
-            rows_affected = self._resolve_rows_affected(execution_result)
-            if rows_affected == 1:
+            execution_result = await driver.execute(statement)
+            outcome = self._classify_single_touch_outcome(execution_result, sqlspec_config=sqlspec_config)
+            if outcome is None:
+                touched_row = await self._select_one_row(driver, store.select_task(str(touch.task_id)))
+                outcome = self._is_touch_active_on_row(store, touch, touched_row)
+            if outcome:
                 result.touched_task_ids.add(touch.task_id)
-            elif rows_affected == 0:
-                result.missed_task_ids.add(touch.task_id)
             else:
-                touched_row = await self._select_task(driver, touch.task_id)
-                touched_record = self._record_from_row(touched_row) if touched_row is not None else None
-                if (
-                    touched_record is not None
-                    and touched_record.status == "running"
-                    and (touch.expected_retry_count is None or touched_record.retry_count == touch.expected_retry_count)
-                ):
-                    result.touched_task_ids.add(touch.task_id)
-                else:
-                    result.missed_task_ids.add(touch.task_id)
+                result.missed_task_ids.add(touch.task_id)
+        return result
+
+    def _touch_heartbeats_loop_sync(
+        self,
+        driver: "Any",
+        store: "SQLSpecQueueStore",
+        touches: "Sequence[HeartbeatTouch]",
+        *,
+        sqlspec_config: "SQLSpecConfig",
+    ) -> "HeartbeatTouchResult":
+        result = HeartbeatTouchResult()
+        for touch in touches:
+            row = _select_task_sync(driver, store, touch.task_id)
+            statement = self._build_single_touch_statement(store, touch, row)
+            if statement is None:
+                result.missed_task_ids.add(touch.task_id)
+                continue
+            execution_result = driver.execute(statement)
+            outcome = self._classify_single_touch_outcome(execution_result, sqlspec_config=sqlspec_config)
+            if outcome is None:
+                touched_row = _select_task_sync(driver, store, touch.task_id)
+                outcome = self._is_touch_active_on_row(store, touch, touched_row)
+            if outcome:
+                result.touched_task_ids.add(touch.task_id)
+            else:
+                result.missed_task_ids.add(touch.task_id)
         return result
 
     async def null_heartbeats(self, task_ids: "list[UUID]", *, expected_retry_count: "int | None" = None) -> "None":
@@ -2026,18 +2200,21 @@ class SQLSpecQueueBackend(BaseQueueBackend):
         return deleted
 
     async def acquire_maintenance(self, name: "str", token: "str", *, ttl: "timedelta") -> "bool":
-        """Acquire maintenance ownership via an adapter-portable compare-and-set.
+        """Acquire maintenance ownership via an adapter-portable compare-and-set or advisory lock.
 
         Updates the named row to this token when its stored ownership has expired;
         if a live row is present the update matches nothing and the row's token
         differs, so ownership is denied. When no row exists a fresh one is
         inserted, and a uniqueness race is treated as ownership denial. The
         select-after-update read makes correctness independent of the adapter's
-        ``rows_affected`` reliability.
+        ``rows_affected`` reliability. When ``maintenance_coordination`` is
+        ``'advisory_lock'``, delegates to PostgreSQL session advisory locks.
 
         Returns:
             True when maintenance ownership is held under ``token``.
         """
+        if self._maintenance_coordination == "advisory_lock":
+            return await self._acquire_advisory_maintenance(name, token, ttl=ttl)
         store = self._get_maintenance_store()
         now = _utc_now()
         now_param = self._serialize_datetime(now)
@@ -2074,6 +2251,8 @@ class SQLSpecQueueBackend(BaseQueueBackend):
             True when ownership held under ``token`` was deleted and no successor
             replaced it before the transaction's postcondition check.
         """
+        if self._maintenance_coordination == "advisory_lock":
+            return await self._release_advisory_maintenance(name, token)
         store = self._get_maintenance_store()
         released = False
         async with self._session() as driver:
@@ -2245,7 +2424,7 @@ class SQLSpecQueueBackend(BaseQueueBackend):
         stores = [
             queue_store,
             *([event_log_store] if event_log_store is not None else ()),
-            self._get_maintenance_store(),
+            *([self._get_maintenance_store()] if self._maintenance_coordination == "table" else ()),
             self._get_task_reservation_store(),
         ]
         driver_stores: "list[SQLSpecQueueStore]" = []
@@ -2484,9 +2663,34 @@ class SQLSpecQueueBackend(BaseQueueBackend):
             validate_queue_sqlspec_config(self._sqlspec_config, parameter_name="SQLSpecBackendConfig.sqlspec_config")
         return cast("SQLSpecConfig", self._sqlspec_config)
 
-    def _resolve_rows_affected(self, result: "Any") -> "int":
+    def _resolve_rows_affected(self, result: "Any", *, sqlspec_config: "SQLSpecConfig | None" = None) -> "int":
         """Return the affected-row count using the configured reliability capability."""
-        return _rows_affected(result, supports_reliable_rowcount=self._get_sqlspec_config().supports_reliable_rowcount)
+        target_config = sqlspec_config if sqlspec_config is not None else self._get_sqlspec_config()
+        return _rows_affected(result, supports_reliable_rowcount=target_config.supports_reliable_rowcount)
+
+    def _effective_heartbeat_config(self) -> "SQLSpecConfig":
+        if self._heartbeat_pool_enabled and self._heartbeat_pool_registered and self._heartbeat_pool_config is not None:
+            return cast("SQLSpecConfig", self._heartbeat_pool_config)
+        return self._get_sqlspec_config()
+
+    def _get_store_for_config(self, sqlspec_config: "SQLSpecConfig | SQLSpecStoreConfig") -> "SQLSpecQueueStore":
+        main_config = self._get_sqlspec_config()
+        if sqlspec_config is main_config:
+            return self._get_store()
+        if _adapter_name(sqlspec_config) == _adapter_name(main_config) and bool(sqlspec_config.is_async) == bool(
+            main_config.is_async
+        ):
+            return self._get_store()
+        if self._heartbeat_store is None:
+            self._heartbeat_store = create_queue_store(
+                sqlspec_config,
+                table_name=self._resolve_queue_table_name(),
+                column_map=self._column_map,
+                native_json_columns=self._native_json_columns,
+                manage_schema=self._manage_schema,
+                terminal_ttl=self._terminal_ttl,
+            )
+        return self._heartbeat_store
 
     def _reset_locking_capabilities(self) -> "None":
         if self._store is not None:
@@ -2564,6 +2768,155 @@ class SQLSpecQueueBackend(BaseQueueBackend):
         return bool(
             self.config is not None and self.config.events is not None and self.config.events.history is not None
         )
+
+    async def _open_advisory_session(self) -> "tuple[SQLSpecDriver, AsyncExitStack]":
+        if not self._opened or self._sqlspec is None:
+            msg = "SQLSpecQueueBackend.open() must be called before using the backend."
+            raise RuntimeError(msg)
+        sqlspec_config = self._get_sqlspec_config()
+        store = self._get_store()
+        stack = AsyncExitStack()
+        try:
+            driver = await stack.enter_async_context(
+                _bridge_session(
+                    cast("SQLSpecManager", self._get_or_create_sqlspec()),
+                    sqlspec_config,
+                    skip_explicit_begin=store.skip_explicit_begin,
+                    skip_cleanup_rollback=store.skip_cleanup_rollback,
+                    executor=None,
+                    thread_name_prefix=(
+                        self.config.names.resource("sqlspec", "advisory-lock")
+                        if self.config is not None
+                        else "litestar-queues-sqlspec-advisory-lock"
+                    ),
+                )
+            )
+        except BaseException:
+            with suppress(Exception):
+                await stack.aclose()
+            raise
+        return driver, stack
+
+    async def _unlock_and_close_advisory_entry(
+        self, entry: "_AdvisoryLockEntry", *, suppress_errors: "bool" = False
+    ) -> "None":
+        if entry.timer_handle is not None:
+            entry.timer_handle.cancel()
+            entry.timer_handle = None
+        unlock_error: BaseException | None = None
+        try:
+            await self._select_one_row(
+                entry.driver,
+                "SELECT pg_advisory_unlock(:classid, :objid) AS released",
+                {"classid": entry.classid, "objid": entry.objid},
+            )
+            await _commit_single_statement(entry.driver)
+        except BaseException as exc:
+            if suppress_errors and isinstance(exc, Exception):
+                self._logger.warning("Failed to release PostgreSQL advisory lock %r.", entry.name, exc_info=True)
+            else:
+                unlock_error = exc
+        finally:
+            try:
+                await entry.exit_stack.aclose()
+            except BaseException as close_exc:
+                if suppress_errors and isinstance(close_exc, Exception):
+                    self._logger.warning("Failed to close advisory lock session for %r.", entry.name, exc_info=True)
+                elif unlock_error is None:
+                    unlock_error = close_exc
+        if unlock_error is not None:
+            raise unlock_error
+
+    async def _prune_expired_advisory_locks(self) -> "None":
+        now = time.monotonic()
+        expired_names = [name for name, entry in self._advisory_locks.items() if now >= entry.expires_at]
+        for name in expired_names:
+            entry = self._advisory_locks.pop(name)
+            await self._unlock_and_close_advisory_entry(entry, suppress_errors=True)
+
+    def _schedule_advisory_expiry(self, name: "str", token: "str") -> "None":
+        if not self._opened:
+            return
+        task = asyncio.create_task(self._expire_advisory_lock(name, token))
+        self._advisory_cleanup_tasks.add(task)
+        task.add_done_callback(self._advisory_cleanup_tasks.discard)
+
+    async def _expire_advisory_lock(self, name: "str", token: "str") -> "None":
+        async with self._advisory_lock_guard:
+            entry = self._advisory_locks.get(name)
+            if entry is None or entry.token != token:
+                return
+            remaining = entry.expires_at - time.monotonic()
+            if remaining > 0:
+                if self._opened:
+                    loop = asyncio.get_running_loop()
+                    entry.timer_handle = loop.call_later(remaining, self._schedule_advisory_expiry, name, token)
+                return
+            self._advisory_locks.pop(name, None)
+            await self._unlock_and_close_advisory_entry(entry, suppress_errors=True)
+
+    async def _acquire_advisory_maintenance(self, name: "str", token: "str", *, ttl: "timedelta") -> "bool":
+        async with self._advisory_lock_guard:
+            await self._prune_expired_advisory_locks()
+            if name in self._advisory_locks:
+                return False
+            namespace = self.config.names.root if self.config is not None else "litestar_queues"
+            classid, objid = advisory_lock_keys(namespace, name)
+            driver, stack = await self._open_advisory_session()
+            try:
+                row = await self._select_one_row(
+                    driver,
+                    "SELECT pg_try_advisory_lock(:classid, :objid) AS acquired",
+                    {"classid": classid, "objid": objid},
+                )
+                await _commit_single_statement(driver)
+            except BaseException:
+                with suppress(Exception):
+                    await stack.aclose()
+                raise
+            if not bool(row and row.get("acquired")):
+                await stack.aclose()
+                return False
+            delay = max(0.0, ttl.total_seconds())
+            expires_at = time.monotonic() + delay
+            loop = asyncio.get_running_loop()
+            entry = _AdvisoryLockEntry(
+                name=name,
+                token=token,
+                classid=classid,
+                objid=objid,
+                expires_at=expires_at,
+                driver=driver,
+                exit_stack=stack,
+            )
+            entry.timer_handle = loop.call_later(delay, self._schedule_advisory_expiry, name, token)
+            self._advisory_locks[name] = entry
+            return True
+
+    async def _release_advisory_maintenance(self, name: "str", token: "str") -> "bool":
+        async with self._advisory_lock_guard:
+            await self._prune_expired_advisory_locks()
+            entry = self._advisory_locks.get(name)
+            if entry is None or entry.token != token:
+                return False
+            self._advisory_locks.pop(name, None)
+            await self._unlock_and_close_advisory_entry(entry)
+            return True
+
+    async def _release_all_advisory_locks(self) -> "None":
+        for entry in self._advisory_locks.values():
+            if entry.timer_handle is not None:
+                entry.timer_handle.cancel()
+                entry.timer_handle = None
+        pending_tasks = list(self._advisory_cleanup_tasks)
+        if pending_tasks:
+            await asyncio.gather(*pending_tasks, return_exceptions=True)
+        self._advisory_cleanup_tasks.clear()
+        async with self._advisory_lock_guard:
+            entries = list(self._advisory_locks.values())
+            self._advisory_locks.clear()
+            for entry in entries:
+                await self._unlock_and_close_advisory_entry(entry, suppress_errors=True)
 
     @asynccontextmanager
     async def _session(self) -> "AsyncIterator[SQLSpecDriver]":
@@ -2865,20 +3218,24 @@ class SQLSpecQueueBackend(BaseQueueBackend):
             await driver.execute_many(store.insert_tasks_template(), values)
 
     @overload
-    def _serialize_datetime(self, value: "datetime") -> "datetime | str": ...
+    def _serialize_datetime(
+        self, value: "datetime", *, store: "SQLSpecQueueStore | None" = None
+    ) -> "datetime | str": ...
 
     @overload
-    def _serialize_datetime(self, value: "None") -> "None": ...
+    def _serialize_datetime(self, value: "None", *, store: "SQLSpecQueueStore | None" = None) -> "None": ...
 
-    def _serialize_datetime(self, value: "datetime | None") -> "datetime | str | None":
+    def _serialize_datetime(
+        self, value: "datetime | None", *, store: "SQLSpecQueueStore | None" = None
+    ) -> "datetime | str | None":
         serialized = _serialize_datetime(value)
-        store = self._get_store()
-        if serialized is not None and store.bind_datetime_as_text:
-            formatter = getattr(store, "serialize_datetime_text", None)
+        target_store = store if store is not None else self._get_store()
+        if serialized is not None and target_store.bind_datetime_as_text:
+            formatter = getattr(target_store, "serialize_datetime_text", None)
             if callable(formatter):
                 return cast("str", formatter(serialized))
             return serialized.isoformat()
-        if serialized is not None and store.bind_datetime_as_naive_utc:
+        if serialized is not None and target_store.bind_datetime_as_naive_utc:
             return serialized.replace(tzinfo=None)
         return serialized
 
@@ -2912,12 +3269,14 @@ class SQLSpecQueueBackend(BaseQueueBackend):
             "task_name": record.task_name,
         }
 
-    def _record_from_row(self, row: "dict[str, Any]") -> "QueuedTaskRecord":
-        store = self._get_store()
-        args = _coerce_record_args(store.deserialize_json("args_json", row["args_json"]))
-        kwargs = _coerce_record_mapping("kwargs_json", store.deserialize_json("kwargs_json", row["kwargs_json"]))
+    def _record_from_row(
+        self, row: "dict[str, Any]", *, store: "SQLSpecQueueStore | None" = None
+    ) -> "QueuedTaskRecord":
+        target_store = store if store is not None else self._get_store()
+        args = _coerce_record_args(target_store.deserialize_json("args_json", row["args_json"]))
+        kwargs = _coerce_record_mapping("kwargs_json", target_store.deserialize_json("kwargs_json", row["kwargs_json"]))
         metadata = _coerce_record_mapping(
-            "metadata_json", store.deserialize_json("metadata_json", row["metadata_json"])
+            "metadata_json", target_store.deserialize_json("metadata_json", row["metadata_json"])
         )
         return QueuedTaskRecord(
             id=UUID(str(row["id"])),
@@ -2941,11 +3300,151 @@ class SQLSpecQueueBackend(BaseQueueBackend):
             completed_at=_deserialize_datetime(row["completed_at"]),
             heartbeat_at=_deserialize_datetime(row["heartbeat_at"]),
             dispatch_checked_at=_deserialize_datetime(row["dispatch_checked_at"]),
-            result=store.deserialize_json("result_json", row["result_json"]),
+            result=target_store.deserialize_json("result_json", row["result_json"]),
             error=cast("str | None", row["error"]),
             key=cast("str | None", row["task_key"]),
             metadata=metadata,
         )
+
+
+def _bulk_touch_result_from_rows(
+    task_ids: "Sequence[UUID]", touched_rows: "Sequence[Mapping[str, Any]]"
+) -> "HeartbeatTouchResult":
+    touched_task_ids = {UUID(str(row["id"])) for row in touched_rows}
+    return HeartbeatTouchResult(touched_task_ids=touched_task_ids, missed_task_ids=set(task_ids) - touched_task_ids)
+
+
+def _select_task_sync(driver: "Any", store: "SQLSpecQueueStore", task_id: "UUID") -> "dict[str, Any] | None":
+    rows = cast("list[dict[str, Any]]", driver.select(store.select_task(str(task_id))))
+    return rows[0] if rows else None
+
+
+def _clone_detached_async_pool_config(pool_config: "SQLSpecConfig") -> "SQLSpecConfig":
+    """Clone an async SQLSpec config with fresh thread-local locks and no shared pool."""
+    derive_pool = getattr(pool_config, "derive_pool", None)
+    if callable(derive_pool):
+        return cast("SQLSpecConfig", derive_pool())
+    detached = copy.copy(pool_config)
+    if hasattr(detached, "connection_instance"):
+        cast("Any", detached).connection_instance = None
+    slot_names: "set[str]" = set()
+    for cls in type(detached).__mro__:
+        slots = getattr(cls, "__slots__", ())
+        if isinstance(slots, str):
+            slot_names.add(slots)
+        else:
+            slot_names.update(slots)
+    attr_names = set(getattr(detached, "__dict__", ())) | slot_names
+    for attr_name in attr_names:
+        if attr_name in {"__dict__", "__weakref__"}:
+            continue
+        with suppress(AttributeError):
+            if isinstance(getattr(detached, attr_name), asyncio.Lock):
+                setattr(detached, attr_name, asyncio.Lock())
+    return detached
+
+
+class _SyncSQLSpecThreadedHeartbeater:
+    """Thread-safe synchronous SQLSpec heartbeater executing directly on the worker heartbeat thread."""
+
+    __slots__ = ("_backend", "_closed", "_pool_config", "_sqlspec_manager")
+
+    def __init__(
+        self, backend: "SQLSpecQueueBackend", pool_config: "SQLSpecConfig", sqlspec_manager: "SQLSpecManager"
+    ) -> "None":
+        self._backend = backend
+        self._pool_config = pool_config
+        self._sqlspec_manager = sqlspec_manager
+        self._closed = False
+
+    def touch_heartbeats(self, touches: "Sequence[HeartbeatTouch]") -> "HeartbeatTouchResult":
+        """Refresh heartbeats synchronously without acquiring the main event loop's sync lock.
+
+        Returns:
+            The task IDs confirmed touched or missed by the sync SQLSpec pool.
+        """
+        if self._closed or not touches:
+            return HeartbeatTouchResult()
+        store = self._backend._get_store_for_config(self._pool_config)  # noqa: SLF001
+        with self._sqlspec_manager.provide_session(self._pool_config) as driver:
+            return self._backend._run_touch_heartbeats_sync(  # noqa: SLF001
+                driver, store, touches, sqlspec_config=self._pool_config
+            )
+
+    def close(self) -> "None":
+        """Mark the heartbeater closed without tearing down backend-owned pools."""
+        self._closed = True
+
+
+class _AsyncSQLSpecThreadedHeartbeater:
+    """Thread-affine async SQLSpec heartbeater with an isolated event loop and manager."""
+
+    __slots__ = ("_backend", "_closed", "_loop", "_pool_config", "_sqlspec")
+
+    def __init__(self, backend: "SQLSpecQueueBackend", pool_config: "SQLSpecConfig") -> "None":
+        self._backend = backend
+        self._pool_config = pool_config
+        self._closed = False
+        self._loop: "asyncio.AbstractEventLoop | None" = None
+        self._sqlspec: "SQLSpec | None" = None
+
+    def _ensure_initialized(self) -> "tuple[asyncio.AbstractEventLoop, SQLSpec, SQLSpecConfig]":
+        if self._loop is None or self._sqlspec is None:
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            try:
+                detached = _clone_detached_async_pool_config(self._pool_config)
+                sqlspec_manager = SQLSpec()
+                cast("Any", sqlspec_manager).add_config(detached)
+            except BaseException:
+                with suppress(Exception):
+                    asyncio.set_event_loop(None)
+                if not loop.is_closed():
+                    loop.close()
+                raise
+            self._loop = loop
+            self._sqlspec = sqlspec_manager
+            self._pool_config = detached
+        return self._loop, self._sqlspec, self._pool_config
+
+    def touch_heartbeats(self, touches: "Sequence[HeartbeatTouch]") -> "HeartbeatTouchResult":
+        """Refresh heartbeats synchronously on this thread's isolated event loop.
+
+        Returns:
+            The task IDs confirmed touched or missed by the heartbeat pool.
+        """
+        if self._closed or not touches:
+            return HeartbeatTouchResult()
+        loop, sqlspec_manager, detached_config = self._ensure_initialized()
+        return loop.run_until_complete(self._touch_heartbeats_async(sqlspec_manager, detached_config, touches))
+
+    async def _touch_heartbeats_async(
+        self, sqlspec_manager: "SQLSpec", detached_config: "SQLSpecConfig", touches: "Sequence[HeartbeatTouch]"
+    ) -> "HeartbeatTouchResult":
+        store = self._backend._get_store_for_config(detached_config)  # noqa: SLF001
+        async with cast("SQLSpecManager", sqlspec_manager).provide_session(detached_config) as driver:
+            return await self._backend._run_touch_heartbeats_async(  # noqa: SLF001
+                cast("SQLSpecDriver", driver), store, touches, sqlspec_config=detached_config
+            )
+
+    def close(self) -> "None":
+        """Close the isolated SQLSpec pools and event loop owned by this thread."""
+        self._closed = True
+        loop = self._loop
+        sqlspec_manager = self._sqlspec
+        self._loop = None
+        self._sqlspec = None
+        if loop is None:
+            return
+        try:
+            if sqlspec_manager is not None and not loop.is_closed():
+                with suppress(Exception):
+                    loop.run_until_complete(sqlspec_manager.close_all_pools())
+        finally:
+            with suppress(Exception):
+                asyncio.set_event_loop(None)
+            if not loop.is_closed():
+                loop.close()
 
 
 class _ManagedAsyncDriver:

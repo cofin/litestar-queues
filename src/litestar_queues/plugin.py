@@ -88,6 +88,7 @@ class QueuePlugin(InitPlugin, CLIPlugin):
     """
 
     __slots__ = (
+        "_auto_bound_dependency_provider",
         "_auto_channels_backend",
         "_config",
         "_event_publisher",
@@ -109,6 +110,7 @@ class QueuePlugin(InitPlugin, CLIPlugin):
         )
         self._queue_backend: "BaseQueueBackend | None" = None
         self._event_publisher: "QueueEventPublisher | None" = None
+        self._auto_bound_dependency_provider: "object | None" = None
         self._auto_channels_backend: "ChannelsLike | None" = None
         self._worker: "Worker | None" = None
         self._worker_task: "asyncio.Task[None] | None" = None
@@ -427,8 +429,22 @@ class QueuePlugin(InitPlugin, CLIPlugin):
             finally:
                 server_worker.close()
 
+    def _bind_dependency_provider(self, app: "Litestar") -> "None":
+        provider = self._config.task_dependency_provider
+        bind_app_state = getattr(provider, "bind_app_state", None)
+        if callable(bind_app_state) and bind_app_state(app.state):
+            self._auto_bound_dependency_provider = provider
+
+    def _unbind_dependency_provider(self) -> "None":
+        provider, self._auto_bound_dependency_provider = self._auto_bound_dependency_provider, None
+        if provider is not None:
+            unbind_app_state = getattr(provider, "unbind_app_state", None)
+            if callable(unbind_app_state):
+                unbind_app_state()
+
     def _bind_standalone_lifespan_state(self, app: "Litestar", service: "QueueService") -> "QueueService | None":
         previous_default = get_default_service()
+        self._bind_dependency_provider(app)
         app.state[self._config.service_state_key] = service
         app.state[self._config.event_publisher_state_key] = (
             service.get_event_publisher() if hasattr(service, "get_event_publisher") else self._event_publisher
@@ -454,7 +470,12 @@ class QueuePlugin(InitPlugin, CLIPlugin):
             event_publisher=self._event_publisher,
             observability_runtime=observability_runtime,
         )
-        await service.open()
+        self._bind_dependency_provider(app)
+        try:
+            await service.open()
+        except BaseException:
+            self._unbind_dependency_provider()
+            raise
         if observability_runtime is not None:
             app.state[self._config.observability_runtime_state_key] = observability_runtime
         self._service = service
@@ -483,6 +504,7 @@ class QueuePlugin(InitPlugin, CLIPlugin):
                 await service.close()
             except BaseException as exc:  # noqa: BLE001
                 errors.append(exc)
+        self._unbind_dependency_provider()
         if errors:
             first_fatal = next((err for err in errors if not isinstance(err, Exception)), None)
             raise first_fatal if first_fatal is not None else errors[0]
@@ -496,6 +518,7 @@ class QueuePlugin(InitPlugin, CLIPlugin):
                 yield
             finally:
                 set_default_service(previous_default)
+                self._unbind_dependency_provider()
             return
         placement = self._config.worker.placement
         if placement == "server":
@@ -513,7 +536,10 @@ class QueuePlugin(InitPlugin, CLIPlugin):
                 backend.schedules_on_enqueue for backend in service.get_execution_backends().values()
             )
             if owns_schedules and self._config.initialize_schedules:
-                await service.initialize_schedules()
+                if placement == "external":
+                    await service.initialize_schedules(include_resident_only=False)
+                else:
+                    await service.initialize_schedules()
             if placement == "asgi":
                 self._worker = Worker(service, self._config.worker)
                 self._worker_task = asyncio.create_task(self._worker.start())

@@ -20,6 +20,15 @@ By default (`path="/queues/events"`, or `/{namespace}/events` when a custom `Que
 | `"worker"` | `WS /queues/events/workers/{worker_id:str}` | `GET /queues/events/sse/workers/{worker_id:str}` | Canonical worker lifecycle channel |
 | `"custom"` | `WS /queues/events/channels/{scope_key:str}` | `GET /queues/events/sse/channels/{scope_key:str}` | Adopter-defined custom scope key channel |
 
+## SSE Response Typing & Optional AsyncAPI Metadata
+
+Every SSE stream route handler (`task_sse`, `queue_sse`, `worker_sse`, `global_sse`, `custom_sse`) carries an explicit `-> ServerSentEvent` return annotation alongside `media_type="text/event-stream"`, allowing Litestar schema inspection to identify the SSE response type directly.
+
+`litestar_queues.typing` also exports `ASYNCAPI_INSTALLED` and `asyncapi_message` without eagerly importing `litestar_asyncapi`:
+
+- **When `litestar-asyncapi` is installed**: All five WebSocket routes (`content_type="application/json"`) and all five SSE routes (`content_type="text/event-stream"`) carry `QueueEvent` send metadata (`action="send"`, `name="QueueEvent"`).
+- **When `litestar-asyncapi` is absent**: `asyncapi_message` acts as a no-op decorator and leaves handlers unchanged without adding a runtime dependency.
+
 ## Stream Authorization & Guards
 
 Protect stream endpoints against unauthorized subscriptions using `guards` and `channel_authorizer` on `EventStreamConfig`:
@@ -32,7 +41,7 @@ Protect stream endpoints against unauthorized subscriptions using `guards` and `
 
 Long-lived SSE and WebSocket connections traverse reverse proxies and serverless platforms (such as Google Cloud Run's 60-minute request ceiling) that forcibly reset idle or expired connections:
 
-- **Planned Rollover (`max_stream_duration: float | None = None`)**: When set (for example `max_stream_duration=3000.0` for a 50-minute ceiling under a 60-minute proxy timeout), the stream endpoint cleanly closes the connection after `max_stream_duration` seconds so browser `EventSource` or WebSocket clients reconnect smoothly before an abrupt proxy `504` reset.
+- **Planned Rollover (`max_stream_duration: float | None = None`)**: Set a ceiling such as `max_stream_duration=3000.0` (50 minutes under a 60-minute proxy timeout). The endpoint closes the connection cleanly before the proxy cuts it off, so `EventSource` and WebSocket clients reconnect without an abrupt `504` reset.
 - **SSE Reconnect Hint (`retry_ms: int | None = None`)**: When set (for example `retry_ms=3000`), SSE responses emit an initial `retry: 3000` frame instructing the browser `EventSource` to wait 3 seconds before reconnecting, and echo each event's `event_id` in the SSE `id:` field so reconnecting clients send `Last-Event-ID`.
 - **Keepalive Pings (`heartbeat_interval: float = 25.0`)**: Emits periodic `"ping"` frames every 25 seconds so intermediate load balancers do not drop quiet subscriptions.
 - **Shielded Disconnect Teardown**: On client disconnect or cancellation, stream handlers shield `ChannelsPlugin` unsubscription (`anyio.move_on_after(5.0, shield=True)`) so subscriber queues never leak under abrupt client disconnects.
@@ -71,7 +80,7 @@ Browser stream frames serialize `QueueEvent` fields in camelCase JSON for direct
 ## Multi-Process Channels Topology
 
 - **Single-Process (`placement="asgi"` with `MemoryChannelsBackend`)**: In single-process development or demos, an in-memory `ChannelsPlugin(backend=MemoryChannelsBackend())` delivers worker events directly to browser streams in the same process.
-- **Multi-Process / External Workers (`placement="server"` or `"external"`)**: When workers run in separate OS processes or containers from web workers, configure `ChannelsPlugin` with a shared cross-process backend (such as `RedisChannelsStreamBackend` or `RedisChannelsPubSubBackend`) on both the web application and worker configuration so events published by workers reach browser clients connected to any web worker.
+- **Multi-Process / External Workers (`placement="server"` or `"external"`)**: When workers run in separate OS processes or containers from web workers, configure `ChannelsPlugin` with a cross-process backend such as `RedisChannelsStreamBackend` or `RedisChannelsPubSubBackend`. Sharing that backend across both web and worker configurations delivers worker events to any connected browser client.
 
 ## Complete Runnable HTMX + Vite Examples
 

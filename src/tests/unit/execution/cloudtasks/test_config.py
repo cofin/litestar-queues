@@ -8,6 +8,7 @@ persisted and before a Google client is built.
 """
 
 from datetime import timedelta
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -59,6 +60,7 @@ def test_baseline_configuration_is_accepted() -> "None":
     assert config.response_margin == 30.0
     assert config.default_task_timeout == 1740.0
     assert config.api_timeout == 10.0
+    assert config.opt is None
 
 
 def test_default_route_path_resolves_from_queue_namespace_without_mutating_config() -> "None":
@@ -250,3 +252,49 @@ def test_the_schedule_horizon_matches_googles_fixed_limit() -> "None":
     from litestar_queues.execution.cloudtasks import CLOUD_TASKS_MAX_SCHEDULE_HORIZON
 
     assert timedelta(days=30) == CLOUD_TASKS_MAX_SCHEDULE_HORIZON
+
+
+def test_overflow_configuration_is_accepted_and_preserved_by_resolve() -> "None":
+    from litestar_queues.namespace import QueueNamespace
+
+    config = _config(overflow_execution_backend="cloudrun", overflow_profiles=["gpu", "long"])
+    resolved = config.resolve(QueueNamespace("myapp"))
+
+    assert config.overflow_execution_backend == "cloudrun"
+    assert config.overflow_profiles == ("gpu", "long")
+    assert resolved.overflow_execution_backend == "cloudrun"
+    assert resolved.overflow_profiles == ("gpu", "long")
+
+
+@pytest.mark.parametrize("overflow_backend", ["", "   ", "\t\n", "cloudtasks", 123])
+def test_invalid_overflow_execution_backend_is_rejected(overflow_backend: "Any") -> "None":
+    with pytest.raises(QueueConfigurationError):
+        _config(overflow_execution_backend=overflow_backend)
+
+
+@pytest.mark.parametrize("overflow_profiles", ["gpu", ("",), ("  ",), ("gpu", ""), (123,)])
+def test_invalid_overflow_profiles_are_rejected(overflow_profiles: "Any") -> "None":
+    with pytest.raises(QueueConfigurationError):
+        _config(overflow_profiles=overflow_profiles)
+
+
+def test_opt_is_normalized_and_preserved_by_resolve() -> "None":
+    from litestar_queues.namespace import QueueNamespace
+
+    source = {"auth": "public"}
+    config_from_dict = _config(opt=source)
+    source["mutated"] = "ignored"
+    config_from_proxy = _config(opt=MappingProxyType({"auth": "public"}))
+    resolved = config_from_dict.resolve(QueueNamespace("myapp"))
+
+    assert config_from_dict.opt == {"auth": "public"}
+    assert config_from_proxy.opt == {"auth": "public"}
+    assert resolved.opt == {"auth": "public"}
+    assert resolved.opt is not config_from_dict.opt
+
+
+@pytest.mark.parametrize("bad_opt", ["public", 123, ["auth"], {1: "public"}])
+@pytest.mark.parametrize("mount_route", [True, False])
+def test_invalid_opt_is_rejected(bad_opt: "Any", mount_route: "bool") -> "None":
+    with pytest.raises(QueueConfigurationError, match="opt"):
+        _config(opt=bad_opt, mount_route=mount_route)

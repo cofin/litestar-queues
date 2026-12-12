@@ -2,6 +2,17 @@
 
 Notable changes to Litestar Queues are recorded here. Entries focus on user-visible behavior, public API changes, and operational fixes.
 
+## 0.17.0 - 2026-12-12
+
+**Added:**
+
+- AsyncAPI metadata support for live event streams via lazy `ASYNCAPI_INSTALLED` and `asyncapi_message` helpers on `litestar_queues.typing` decorating all five WebSocket and five SSE stream handlers, along with explicit `ServerSentEvent` return annotations on SSE handlers ([#214](https://github.com/cofin/litestar-queues/issues/214)). See [Realtime Streams (SSE & WebSocket)](events/streams.md).
+- PostgreSQL advisory-lock maintenance coordination via `SQLSpecBackendConfig.maintenance_coordination="advisory_lock"` (`asyncpg`, `psycopg`, `psqlpy`), skipping `queue_maintenance` DDL across `create_schema()` and schema migrations ([#215](https://github.com/cofin/litestar-queues/issues/215)). See [SQLSpec Backend](backends/sqlspec.md).
+- Cloud Tasks overflow routing via `CloudTasksExecutionConfig.overflow_execution_backend` and `overflow_profiles`, plus Cloud Run deferred scheduling via `CloudRunExecutionConfig.deferred_scheduler="cloudtasks"` and `CloudTasksExecutionBackend.schedule_deferred_wakeup` ([#216](https://github.com/cofin/litestar-queues/issues/216)). See [Google Cloud Tasks](execution/cloud-tasks.md) and [Google Cloud Run Jobs](execution/cloud-run.md).
+- Permanent failure callbacks via `Task.on_final_failure` (`FinalFailureHandler`), dedicated-thread heartbeats via `WorkerConfig.threaded_heartbeat`, `BaseQueueBackend.open_threaded_heartbeater`, and `SQLSpecBackendConfig.heartbeat_pool_config`, resident-only recurring schedules via `ScheduleConfig.resident_only`, and at-rest payload sealing via `TaskPayloadProtector` and `QueueConfig.payload_protector` ([#217](https://github.com/cofin/litestar-queues/issues/217)). See [Failures, Retries & Cancellation](learn/failures-and-cancellation.md), [Recurring Schedules](learn/schedules.md), [Workers & Placements](learn/workers.md), and [Plugin & Service Configuration](learn/configuration.md).
+- Automatic Dishka container binding on `QueuePlugin` startup and shutdown via `DishkaTaskDependencyProvider.bind_app_state` and `unbind_app_state` so apps configured with `setup_dishka(container, app)` can pass `DishkaTaskDependencyProvider()` without manual post-init binding. See [Task Dependency Injection](learn/dependency-injection.md#dishka).
+- `CloudTasksExecutionConfig.opt` and `QueueMaintenanceConfig.opt` accepting optional Litestar route-handler metadata merged over default `{"exclude_from_csrf": True, "exclude_from_auth": True}`. See [Google Cloud Tasks](execution/cloud-tasks.md) and [Bounded Queue Maintenance](execution/maintenance.md).
+
 ## 0.16.2 - 2026-12-08
 
 **Changed:**

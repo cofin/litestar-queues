@@ -25,6 +25,7 @@ from litestar.response import ServerSentEvent
 
 from litestar_queues.events.channels import QueueChannels
 from litestar_queues.events.models import QueueEvent, QueueEventScope
+from litestar_queues.typing import asyncapi_message
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -391,7 +392,7 @@ def _build_stream_router(
             scope=scope,
         )
 
-    async def _sse(connection: Any, scope: "QueueEventScope", key: str | None, channel: str) -> Any:
+    async def _sse(connection: Any, scope: "QueueEventScope", key: str | None, channel: str) -> ServerSentEvent:
         stream_metrics = _resolve_stream_metrics(connection, config)
         await _authorize(connection, scope, key, websocket=False, stream_metrics=stream_metrics)
         backend = configured_channels_backend
@@ -589,6 +590,7 @@ def _append_task_handler(handlers: list[Any], scopes: Container[str], relay: Any
     if "task" not in scopes:
         return
 
+    @asyncapi_message(action="send", payload=QueueEvent, name="QueueEvent", content_type="application/json")
     @websocket("/tasks/{task_id:str}", name=namespace.registration("event", "stream", "task"))
     async def task_stream(socket: "WebSocket", task_id: FromPath[str]) -> None:
         await relay(socket, "task", task_id, QueueChannels.task(task_id, namespace=namespace))
@@ -602,11 +604,14 @@ def _append_sse_task_handler(
     if "task" not in scopes:
         return
 
+    @asyncapi_message(action="send", payload=QueueEvent, name="QueueEvent", content_type="text/event-stream")
     @get(
         "/sse/tasks/{task_id:str}", name=namespace.registration("event", "sse", "task"), media_type="text/event-stream"
     )
-    async def task_sse(request: Request, task_id: FromPath[str]) -> Any:
-        return await relay(request, "task", task_id, QueueChannels.task(task_id, namespace=namespace))
+    async def task_sse(request: Request, task_id: FromPath[str]) -> ServerSentEvent:
+        return cast(
+            "ServerSentEvent", await relay(request, "task", task_id, QueueChannels.task(task_id, namespace=namespace))
+        )
 
     handlers.append(task_sse)
 
@@ -615,6 +620,7 @@ def _append_queue_handler(handlers: list[Any], scopes: Container[str], relay: An
     if "queue" not in scopes:
         return
 
+    @asyncapi_message(action="send", payload=QueueEvent, name="QueueEvent", content_type="application/json")
     @websocket("/queues/{queue:str}", name=namespace.registration("event", "stream", "queue"))
     async def queue_stream(socket: "WebSocket", queue: FromPath[str]) -> None:
         await relay(socket, "queue", queue, QueueChannels.queue(queue, namespace=namespace))
@@ -628,11 +634,14 @@ def _append_sse_queue_handler(
     if "queue" not in scopes:
         return
 
+    @asyncapi_message(action="send", payload=QueueEvent, name="QueueEvent", content_type="text/event-stream")
     @get(
         "/sse/queues/{queue:str}", name=namespace.registration("event", "sse", "queue"), media_type="text/event-stream"
     )
-    async def queue_sse(request: Request, queue: FromPath[str]) -> Any:
-        return await relay(request, "queue", queue, QueueChannels.queue(queue, namespace=namespace))
+    async def queue_sse(request: Request, queue: FromPath[str]) -> ServerSentEvent:
+        return cast(
+            "ServerSentEvent", await relay(request, "queue", queue, QueueChannels.queue(queue, namespace=namespace))
+        )
 
     handlers.append(queue_sse)
 
@@ -643,6 +652,7 @@ def _append_worker_handler(
     if "worker" not in scopes:
         return
 
+    @asyncapi_message(action="send", payload=QueueEvent, name="QueueEvent", content_type="application/json")
     @websocket("/workers/{worker_id:str}", name=namespace.registration("event", "stream", "worker"))
     async def worker_stream(socket: "WebSocket", worker_id: FromPath[str]) -> None:
         await relay(socket, "worker", worker_id, QueueChannels.worker(worker_id, namespace=namespace))
@@ -656,13 +666,17 @@ def _append_sse_worker_handler(
     if "worker" not in scopes:
         return
 
+    @asyncapi_message(action="send", payload=QueueEvent, name="QueueEvent", content_type="text/event-stream")
     @get(
         "/sse/workers/{worker_id:str}",
         name=namespace.registration("event", "sse", "worker"),
         media_type="text/event-stream",
     )
-    async def worker_sse(request: Request, worker_id: FromPath[str]) -> Any:
-        return await relay(request, "worker", worker_id, QueueChannels.worker(worker_id, namespace=namespace))
+    async def worker_sse(request: Request, worker_id: FromPath[str]) -> ServerSentEvent:
+        return cast(
+            "ServerSentEvent",
+            await relay(request, "worker", worker_id, QueueChannels.worker(worker_id, namespace=namespace)),
+        )
 
     handlers.append(worker_sse)
 
@@ -673,6 +687,7 @@ def _append_global_handler(
     if "global" not in scopes:
         return
 
+    @asyncapi_message(action="send", payload=QueueEvent, name="QueueEvent", content_type="application/json")
     @websocket("/global", name=namespace.registration("event", "stream", "global"))
     async def global_stream(socket: "WebSocket") -> None:
         await relay(socket, "global", None, QueueChannels.global_channel(namespace=namespace))
@@ -686,9 +701,12 @@ def _append_sse_global_handler(
     if "global" not in scopes:
         return
 
+    @asyncapi_message(action="send", payload=QueueEvent, name="QueueEvent", content_type="text/event-stream")
     @get("/sse/global", name=namespace.registration("event", "sse", "global"), media_type="text/event-stream")
-    async def global_sse(request: Request) -> Any:
-        return await relay(request, "global", None, QueueChannels.global_channel(namespace=namespace))
+    async def global_sse(request: Request) -> ServerSentEvent:
+        return cast(
+            "ServerSentEvent", await relay(request, "global", None, QueueChannels.global_channel(namespace=namespace))
+        )
 
     handlers.append(global_sse)
 
@@ -699,6 +717,7 @@ def _append_custom_handler(
     if "custom" not in scopes:
         return
 
+    @asyncapi_message(action="send", payload=QueueEvent, name="QueueEvent", content_type="application/json")
     @websocket("/custom/{scope_key:str}", name=namespace.registration("event", "stream", "custom"))
     async def custom_stream(socket: "WebSocket", scope_key: FromPath[str]) -> None:
         await relay(socket, "custom", scope_key, QueueChannels.custom(scope_key, namespace=namespace))
@@ -712,12 +731,16 @@ def _append_sse_custom_handler(
     if "custom" not in scopes:
         return
 
+    @asyncapi_message(action="send", payload=QueueEvent, name="QueueEvent", content_type="text/event-stream")
     @get(
         "/sse/custom/{scope_key:str}",
         name=namespace.registration("event", "sse", "custom"),
         media_type="text/event-stream",
     )
-    async def custom_sse(request: Request, scope_key: FromPath[str]) -> Any:
-        return await relay(request, "custom", scope_key, QueueChannels.custom(scope_key, namespace=namespace))
+    async def custom_sse(request: Request, scope_key: FromPath[str]) -> ServerSentEvent:
+        return cast(
+            "ServerSentEvent",
+            await relay(request, "custom", scope_key, QueueChannels.custom(scope_key, namespace=namespace)),
+        )
 
     handlers.append(custom_sse)

@@ -2,7 +2,8 @@
 
 import json
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, cast
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
@@ -125,6 +126,8 @@ class _StubService:
         self.reconcile_calls: "list[int | None]" = []
         self.recover_calls: "list[tuple[timedelta, int | None]]" = []
         self.schedules_calls: "list[int | None]" = []
+        self.has_schedules_calls: "list[bool]" = []
+        self.reassert_resident_flags: "list[bool]" = []
         self.expired_count = 0
         self.expire_error: "Exception | None" = None
         self.reconcile_result = 0
@@ -152,7 +155,8 @@ class _StubService:
     def get_event_log(self) -> "_StubEventLog | None":
         return self._event_log
 
-    def has_registered_schedules(self) -> "bool":
+    def has_registered_schedules(self, *, include_resident_only: "bool" = True) -> "bool":
+        self.has_schedules_calls.append(include_resident_only)
         return self._has_schedules
 
     async def expire_overdue_tasks(self, *, limit: "int | None" = None) -> "list[object]":
@@ -181,8 +185,11 @@ class _StubService:
             raise self.recover_error
         return self.recover_result
 
-    async def reassert_schedules(self, *, limit: "int | None" = None) -> "ScheduleAssertionResult":
+    async def reassert_schedules(
+        self, *, limit: "int | None" = None, include_resident_only: "bool" = True
+    ) -> "ScheduleAssertionResult":
         self.schedules_calls.append(limit)
+        self.reassert_resident_flags.append(include_resident_only)
         if self.clock is not None:
             self.clock.value += self.schedules_advance
         if self.schedules_error is not None:
@@ -215,6 +222,7 @@ def test_config_defaults_disable_retention_phases() -> "None":
     assert config.stale_after is None
     assert config.terminal_retention is None
     assert config.event_retention_rules == ()
+    assert config.opt is None
     assert config.coordination_timeout > config.time_budget
 
 
@@ -665,3 +673,102 @@ async def test_maintenance_http_route_executes_six_phase_pass_and_returns_summar
             assert scheduled is not None
     finally:
         clear_task_registry()
+
+
+async def test_maintenance_service_excludes_resident_only_schedules() -> "None":
+    from litestar_queues import QueueConfig, QueueService, WorkerConfig, task
+    from litestar_queues.task import clear_task_registry
+
+    clear_task_registry()
+    try:
+
+        @task("tests.maintenance.resident_only", interval=60, resident_only=True)
+        async def resident_only_job() -> "None":
+            return None
+
+        @task("tests.maintenance.shared_schedule", interval=60, resident_only=False)
+        async def shared_job() -> "None":
+            return None
+
+        config = QueueConfig(
+            queue_backend="memory", execution_backend="local", worker=WorkerConfig(placement="external")
+        )
+        async with QueueService(config) as service:
+            summary = await QueueMaintenanceService(service, QueueMaintenanceConfig()).run()
+            schedules_phase = next(phase for phase in summary.phases if phase.phase == "schedules")
+            assert schedules_phase.status == "completed"
+            assert schedules_phase.changed == 1
+            backend = service.get_queue_backend()
+            assert await backend.get_task_by_key("scheduled:tests.maintenance.shared_schedule") is not None
+            assert await backend.get_task_by_key("scheduled:tests.maintenance.resident_only") is None
+    finally:
+        clear_task_registry()
+
+
+async def test_maintenance_service_skips_schedules_phase_when_only_resident_schedules_exist() -> "None":
+    from litestar_queues import QueueConfig, QueueService, WorkerConfig, task
+    from litestar_queues.task import clear_task_registry
+
+    clear_task_registry()
+    try:
+
+        @task("tests.maintenance.only_resident", interval=60, resident_only=True)
+        async def only_resident_job() -> "None":
+            return None
+
+        stub = _StubService(backend=_StubBackend(), has_schedules=True)
+        await _run(stub, QueueMaintenanceConfig(), phases=["schedules"])
+        assert stub.has_schedules_calls == [False]
+        assert stub.reassert_resident_flags == [False]
+
+        config = QueueConfig(
+            queue_backend="memory", execution_backend="local", worker=WorkerConfig(placement="external")
+        )
+        async with QueueService(config) as service:
+            summary = await QueueMaintenanceService(service, QueueMaintenanceConfig()).run()
+            schedules_phase = next(phase for phase in summary.phases if phase.phase == "schedules")
+            assert schedules_phase.status == "skipped"
+            assert schedules_phase.changed == 0
+            assert (
+                await service.get_queue_backend().get_task_by_key("scheduled:tests.maintenance.only_resident") is None
+            )
+    finally:
+        clear_task_registry()
+
+
+def test_maintenance_config_opt_is_copied_and_preserved_by_resolve() -> "None":
+    from litestar_queues.namespace import QueueNamespace
+
+    source = {"auth": "public"}
+    config_from_dict = QueueMaintenanceConfig(opt=source)
+    source["mutated"] = "ignored"
+    config_from_proxy = QueueMaintenanceConfig(opt=cast("Any", MappingProxyType({"auth": "public"})))
+    resolved = config_from_dict.resolve(QueueNamespace("myapp"))
+
+    assert config_from_dict.opt == {"auth": "public"}
+    assert config_from_proxy.opt == {"auth": "public"}
+    assert resolved.opt == {"auth": "public"}
+    assert resolved.opt is not config_from_dict.opt
+
+
+@pytest.mark.parametrize("bad_opt", ["public", 123, ["auth"], {1: "public"}])
+@pytest.mark.parametrize("mount_route", [True, False])
+def test_maintenance_config_rejects_invalid_opt(bad_opt: "Any", mount_route: "bool") -> "None":
+    with pytest.raises(QueueConfigurationError, match="opt"):
+        QueueMaintenanceConfig(opt=bad_opt, mount_route=mount_route, trust_platform_auth=mount_route)
+
+
+def test_build_maintenance_route_merges_and_overrides_opt() -> "None":
+    from litestar_queues import QueueConfig, WorkerConfig
+
+    config = QueueConfig(
+        queue_backend="memory",
+        worker=WorkerConfig(placement="external"),
+        maintenance=QueueMaintenanceConfig(
+            mount_route=True, trust_platform_auth=True, opt={"exclude_from_auth": False, "custom": "value"}
+        ),
+    )
+    route = build_maintenance_route(config)
+    assert route.opt.get("exclude_from_csrf") is True
+    assert route.opt.get("exclude_from_auth") is False
+    assert route.opt.get("custom") == "value"

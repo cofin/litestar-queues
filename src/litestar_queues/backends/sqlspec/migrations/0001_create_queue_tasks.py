@@ -34,10 +34,12 @@ async def up(context: "MigrationContext | None" = None) -> "list[str]":
     """Return SQL statements that provision every queue-owned table."""
     queue_store = _load_queue_store(context)
     event_log_store = _load_event_log_store(context)
+    maintenance_store = _load_maintenance_store(context)
     statements = queue_store.create_statements()
     if event_log_store is not None:
         statements.extend(event_log_store.create_statements())
-    statements.extend(_load_maintenance_store(context).create_statements())
+    if maintenance_store is not None:
+        statements.extend(maintenance_store.create_statements())
     statements.extend(_load_reservation_store(context).create_statements())
     return statements
 
@@ -46,8 +48,10 @@ async def down(context: "MigrationContext | None" = None) -> "list[str]":
     """Return SQL statements that drop every queue-owned table."""
     queue_store = _load_queue_store(context)
     event_log_store = _load_event_log_store(context)
+    maintenance_store = _load_maintenance_store(context)
     statements = _load_reservation_store(context).drop_statements()
-    statements.extend(_load_maintenance_store(context).drop_statements())
+    if maintenance_store is not None:
+        statements.extend(maintenance_store.drop_statements())
     if event_log_store is not None:
         statements.extend(event_log_store.drop_statements())
     statements.extend(queue_store.drop_statements())
@@ -84,8 +88,10 @@ def _load_event_log_store(context: "MigrationContext | None") -> "SQLSpecQueueEv
     )
 
 
-def _load_maintenance_store(context: "MigrationContext | None") -> "SQLSpecMaintenanceStore":
+def _load_maintenance_store(context: "MigrationContext | None") -> "SQLSpecMaintenanceStore | None":
     config, queue_settings, queue_table_name = _migration_settings(context)
+    if queue_settings.get("maintenance_coordination") == "advisory_lock":
+        return None
     configured = queue_settings.get("maintenance_table_name")
     maintenance_table_name = str(configured) if configured is not None else None
     return create_maintenance_store(

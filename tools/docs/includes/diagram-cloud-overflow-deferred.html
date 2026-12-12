@@ -1,0 +1,108 @@
+<div class="lq-diagram lq-diagram--cloud-overflow">
+  <style>
+    .lq-diagram--cloud-overflow .lq-co-panel {
+      display: none;
+    }
+    #lq-co-overflow:checked ~ .lq-diagram-tabs label[for="lq-co-overflow"],
+    #lq-co-wakeup:checked ~ .lq-diagram-tabs label[for="lq-co-wakeup"] {
+      border-color: var(--lq-blue);
+      background: rgba(37, 99, 235, 0.12);
+      color: var(--lq-blue);
+    }
+    #lq-co-overflow:checked ~ .lq-co-panels .lq-co-panel--overflow,
+    #lq-co-wakeup:checked ~ .lq-co-panels .lq-co-panel--wakeup {
+      display: block;
+    }
+  </style>
+
+  <input type="radio" name="lq-cloud-overflow-tab" id="lq-co-overflow" checked />
+  <input type="radio" name="lq-cloud-overflow-tab" id="lq-co-wakeup" />
+
+  <div class="lq-diagram-tabs" role="tablist" aria-label="Cloud Tasks and Cloud Run Routing Modes">
+    <label for="lq-co-overflow">Overflow to Cloud Run</label>
+    <label for="lq-co-wakeup">Deferred Cloud Run Wakeup</label>
+  </div>
+
+  <div class="lq-co-panels">
+    <div class="lq-co-panel lq-co-panel--overflow">
+      <svg viewBox="0 0 920 220" role="img" aria-labelledby="lq-co-ov-title lq-co-ov-desc">
+        <title id="lq-co-ov-title">Cloud Tasks Overflow Routing to Cloud Run Jobs</title>
+        <desc id="lq-co-ov-desc">QueueService checks effective timeout and execution profile at enqueue time, routing short tasks to Cloud Tasks and long or overflow-profile tasks to Cloud Run Jobs.</desc>
+
+        <rect x="16" y="34" width="210" height="152" rx="12" fill="var(--lq-card)" stroke="var(--lq-blue)" stroke-width="2" />
+        <text x="121" y="64" text-anchor="middle" fill="var(--lq-text)" font-size="13.5" font-weight="700">QueueService.enqueue()</text>
+        <text x="121" y="88" text-anchor="middle" fill="var(--lq-blue)" font-size="11" font-family="monospace">default: cloudtasks</text>
+        <text x="121" y="114" text-anchor="middle" fill="var(--lq-muted)" font-size="10.5">Checks timeout + margin</text>
+        <text x="121" y="134" text-anchor="middle" fill="var(--lq-muted)" font-size="10.5">and overflow_profiles</text>
+        <text x="121" y="156" text-anchor="middle" fill="var(--lq-emerald)" font-size="10.5">Preserves full timeout</text>
+
+        <line class="lq-diagram-flow" x1="226" y1="80" x2="310" y2="62" stroke="var(--lq-blue)" stroke-width="2.5" />
+        <line class="lq-diagram-flow" x1="226" y1="140" x2="310" y2="158" stroke="var(--lq-violet)" stroke-width="2.5" />
+
+        <rect x="310" y="16" width="270" height="86" rx="12" fill="var(--lq-card)" stroke="var(--lq-blue)" stroke-width="2" />
+        <text x="445" y="42" text-anchor="middle" fill="var(--lq-text)" font-size="13" font-weight="700">Fits Dispatch Deadline</text>
+        <text x="445" y="62" text-anchor="middle" fill="var(--lq-blue)" font-size="11" font-family="monospace">execution_backend="cloudtasks"</text>
+        <text x="445" y="84" text-anchor="middle" fill="var(--lq-muted)" font-size="10.5">HTTP push with ID-only v1 payload</text>
+
+        <rect x="310" y="118" width="270" height="86" rx="12" fill="var(--lq-card)" stroke="var(--lq-violet)" stroke-width="2" />
+        <text x="445" y="144" text-anchor="middle" fill="var(--lq-text)" font-size="13" font-weight="700">Exceeds Deadline or Profile</text>
+        <text x="445" y="164" text-anchor="middle" fill="var(--lq-violet)" font-size="11" font-family="monospace">overflow_execution_backend</text>
+        <text x="445" y="186" text-anchor="middle" fill="var(--lq-muted)" font-size="10.5">Skips Cloud Tasks deadline and horizon caps</text>
+
+        <line class="lq-diagram-flow" x1="580" y1="60" x2="658" y2="60" stroke="var(--lq-emerald)" stroke-width="2.5" />
+        <line class="lq-diagram-flow" x1="580" y1="160" x2="658" y2="160" stroke="var(--lq-emerald)" stroke-width="2.5" />
+
+        <rect x="658" y="16" width="246" height="86" rx="12" fill="var(--lq-card)" stroke="var(--lq-emerald)" stroke-width="2" />
+        <text x="781" y="42" text-anchor="middle" fill="var(--lq-text)" font-size="13" font-weight="700">Cloud Run Service</text>
+        <text x="781" y="62" text-anchor="middle" fill="var(--lq-emerald)" font-size="11" font-family="monospace">consume_one(task_id)</text>
+        <text x="781" y="84" text-anchor="middle" fill="var(--lq-muted)" font-size="10.5">Fast HTTP delivery (&lt;= 30 min)</text>
+
+        <rect x="658" y="118" width="246" height="86" rx="12" fill="var(--lq-card)" stroke="var(--lq-emerald)" stroke-width="2" />
+        <text x="781" y="144" text-anchor="middle" fill="var(--lq-text)" font-size="13" font-weight="700">Cloud Run Job</text>
+        <text x="781" y="164" text-anchor="middle" fill="var(--lq-emerald)" font-size="11" font-family="monospace">litestar queues run-task</text>
+        <text x="781" y="186" text-anchor="middle" fill="var(--lq-muted)" font-size="10.5">Dedicated job container (multi-hour)</text>
+      </svg>
+    </div>
+
+    <div class="lq-co-panel lq-co-panel--wakeup">
+      <svg viewBox="0 0 920 205" role="img" aria-labelledby="lq-co-wk-title lq-co-wk-desc">
+        <title id="lq-co-wk-title">Deferred Cloud Run Scheduling via Cloud Tasks Wakeup</title>
+        <desc id="lq-co-wk-desc">CloudRunExecutionBackend schedules an ID-only Cloud Tasks wakeup at scheduled_at; when the wakeup fires, the delivery route hands off to CloudRunExecutionBackend.dispatch().</desc>
+
+        <rect x="16" y="28" width="202" height="148" rx="12" fill="var(--lq-card)" stroke="var(--lq-violet)" stroke-width="2" />
+        <text x="117" y="58" text-anchor="middle" fill="var(--lq-text)" font-size="13" font-weight="700">Delayed Enqueue</text>
+        <text x="117" y="80" text-anchor="middle" fill="var(--lq-violet)" font-size="11" font-family="monospace">deferred_scheduler</text>
+        <text x="117" y="106" text-anchor="middle" fill="var(--lq-muted)" font-size="10.5">scheduled_at within 30d</text>
+        <text x="117" y="126" text-anchor="middle" fill="var(--lq-muted)" font-size="10.5">&gt; 30d waits for repair()</text>
+        <text x="117" y="148" text-anchor="middle" fill="var(--lq-muted)" font-size="10.5">Keeps backend="cloudrun"</text>
+
+        <line class="lq-diagram-flow" x1="218" y1="102" x2="256" y2="102" stroke="var(--lq-blue)" stroke-width="2.5" />
+
+        <rect x="256" y="28" width="202" height="148" rx="12" fill="var(--lq-card)" stroke="var(--lq-blue)" stroke-width="2" />
+        <text x="357" y="58" text-anchor="middle" fill="var(--lq-text)" font-size="13" font-weight="700">Cloud Tasks Timer</text>
+        <text x="357" y="80" text-anchor="middle" fill="var(--lq-blue)" font-size="11" font-family="monospace">schedule_deferred_wakeup</text>
+        <text x="357" y="106" text-anchor="middle" fill="var(--lq-muted)" font-size="10.5">{"version": 1, "task_id"}</text>
+        <text x="357" y="126" text-anchor="middle" fill="var(--lq-muted)" font-size="10.5">schedule_time = scheduled_at</text>
+        <text x="357" y="148" text-anchor="middle" fill="var(--lq-muted)" font-size="10.5">cancel_task() deletes wakeup</text>
+
+        <line class="lq-diagram-flow" x1="458" y1="102" x2="496" y2="102" stroke="var(--lq-amber)" stroke-width="2.5" />
+
+        <rect x="496" y="28" width="202" height="148" rx="12" fill="var(--lq-card)" stroke="var(--lq-amber)" stroke-width="2" />
+        <text x="597" y="58" text-anchor="middle" fill="var(--lq-text)" font-size="13" font-weight="700">Cloud Tasks Route</text>
+        <text x="597" y="80" text-anchor="middle" fill="var(--lq-amber)" font-size="11" font-family="monospace">/_litestar-queues/cloud-tasks</text>
+        <text x="597" y="106" text-anchor="middle" fill="var(--lq-muted)" font-size="10.5">Sees backend == "cloudrun"</text>
+        <text x="597" y="126" text-anchor="middle" fill="var(--lq-muted)" font-size="10.5">Clears wakeup execution_ref</text>
+        <text x="597" y="148" text-anchor="middle" fill="var(--lq-muted)" font-size="10.5">Hands off to dispatch()</text>
+
+        <line class="lq-diagram-flow" x1="698" y1="102" x2="736" y2="102" stroke="var(--lq-emerald)" stroke-width="2.5" />
+
+        <rect x="736" y="28" width="168" height="148" rx="12" fill="var(--lq-card)" stroke="var(--lq-emerald)" stroke-width="2" />
+        <text x="820" y="58" text-anchor="middle" fill="var(--lq-text)" font-size="13" font-weight="700">Cloud Run Job</text>
+        <text x="820" y="80" text-anchor="middle" fill="var(--lq-emerald)" font-size="11" font-family="monospace">run_job()</text>
+        <text x="820" y="106" text-anchor="middle" fill="var(--lq-muted)" font-size="10.5">Launches job at due time</text>
+        <text x="820" y="126" text-anchor="middle" fill="var(--lq-muted)" font-size="10.5">Returns 204 on handoff</text>
+        <text x="820" y="148" text-anchor="middle" fill="var(--lq-muted)" font-size="10.5">Returns 503 on transient fail</text>
+      </svg>
+    </div>
+  </div>
+</div>

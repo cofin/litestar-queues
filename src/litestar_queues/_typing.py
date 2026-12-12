@@ -7,12 +7,13 @@ Application and public helper code should import these names from
 from importlib import import_module
 from importlib.util import find_spec
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any, Self, TypeVar, cast
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
 
 __all__ = (
+    "ASYNCAPI_INSTALLED",
     "OPENTELEMETRY_INSTALLED",
     "PROMETHEUS_INSTALLED",
     "OtelMeter",
@@ -24,6 +25,7 @@ __all__ = (
     "PrometheusCounter",
     "PrometheusGauge",
     "PrometheusHistogram",
+    "asyncapi_message",
     "otel_context",
     "otel_metrics",
     "otel_propagate",
@@ -31,8 +33,32 @@ __all__ = (
     "prometheus_default_registry",
 )
 
+ASYNCAPI_INSTALLED = find_spec("litestar_asyncapi") is not None
 OPENTELEMETRY_INSTALLED = find_spec("opentelemetry") is not None
 PROMETHEUS_INSTALLED = find_spec("prometheus_client") is not None
+
+_AsyncAPITargetT = TypeVar("_AsyncAPITargetT")
+
+
+def _identity_decorator(obj: "_AsyncAPITargetT") -> "_AsyncAPITargetT":
+    return obj
+
+
+def asyncapi_message(*args: "Any", **kwargs: "Any") -> "Callable[[_AsyncAPITargetT], _AsyncAPITargetT]":
+    """Attach optional ``litestar-asyncapi`` message metadata to a route handler.
+
+    Returns a no-op identity decorator when ``litestar_asyncapi`` is not
+    installed, and delegates lazily to ``litestar_asyncapi.asyncapi_message``
+    when available.
+    """
+    try:
+        module = import_module("litestar_asyncapi")
+    except ImportError:
+        return _identity_decorator
+    decorator_factory = getattr(module, "asyncapi_message", None)
+    if not callable(decorator_factory):
+        return _identity_decorator
+    return cast("Callable[[_AsyncAPITargetT], _AsyncAPITargetT]", decorator_factory(*args, **kwargs))
 
 
 class _FallbackSpan:

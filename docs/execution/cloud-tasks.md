@@ -64,7 +64,7 @@ gcloud run deploy worker-service \
 
 ## Route Mounting & OIDC Authentication
 
-When `CloudTasksExecutionConfig.mount_route=True` (the default), `QueuePlugin` registers the delivery endpoint at `/_litestar-queues/cloud-tasks` (or `/_<namespace>/cloud-tasks` when a custom `QueueNamespace` is configured) with `opt={"exclude_from_auth": True, "exclude_from_csrf": True}` so application-wide session or CSRF middleware does not intercept Cloud Tasks deliveries.
+When `CloudTasksExecutionConfig.mount_route=True` (the default), `QueuePlugin` registers the delivery endpoint at `/_litestar-queues/cloud-tasks` (or `/_<namespace>/cloud-tasks` when a custom `QueueNamespace` is configured) with `opt={"exclude_from_auth": True, "exclude_from_csrf": True}` so application-wide session or CSRF middleware does not intercept Cloud Tasks deliveries. Pass `opt: dict[str, Any] | None = None` on `CloudTasksExecutionConfig` to merge additional Litestar route-handler metadata over those defaults (for example, passing custom auth policy metadata on the Cloud Tasks delivery route).
 
 To prevent unauthenticated delivery spoofing, `CloudTasksExecutionConfig` requires at least one route protection layer when `mount_route=True`:
 
@@ -100,13 +100,26 @@ $$\text{task.timeout} + \text{response\_margin} \le \text{dispatch\_deadline} < 
 
 ## Cost Model & Scale-to-Zero Trade-Offs (2026)
 
-Each successful task execution performs two operations in Cloud Tasks (one create and one HTTP delivery), billed after the monthly free tier while letting the Cloud Run consumer service scale to zero idle instances (`--min-instances=0 --cpu-throttling`). Note that scaling the Cloud Run worker tier to zero removes idle compute charges for the worker container, not the always-on cost of the backing database (such as Cloud SQL or Memorystore) unless paired with a serverless database tier.
+Each successful task execution performs two operations in Cloud Tasks (one create and one HTTP delivery), billed after the monthly free tier while letting the Cloud Run consumer service scale to zero idle instances (`--min-instances=0 --cpu-throttling`). Scaling the Cloud Run worker tier to zero removes idle compute charges for the worker container. Always-on database charges (such as Cloud SQL or Memorystore) still apply unless paired with a serverless database tier.
 
 ## Hybrid Routing with Cloud Run Jobs
 
-Because Cloud Tasks caps `dispatch_deadline` at 30 minutes (`1800` seconds), combine `CloudTasksExecutionConfig` and `CloudRunExecutionConfig` in `QueueConfig.execution_backends` to run fast tasks over HTTP push and multi-hour jobs on Cloud Run Jobs:
+Because Cloud Tasks caps `dispatch_deadline` at 30 minutes (`1800` seconds), combine `CloudTasksExecutionConfig` and `CloudRunExecutionConfig` in `QueueConfig.execution_backends`. Fast tasks run over HTTP push, while multi-hour or specialized jobs run on Cloud Run Jobs.
+
+--8<-- "tools/docs/includes/diagram-cloud-overflow-deferred.html"
 
 ```python
+cloud_tasks_config = CloudTasksExecutionConfig(
+    project_id="my-gcp-project",
+    location="us-central1",
+    queue_id="primary-tasks",
+    service_url="https://worker-service-uc.a.run.app",
+    service_account_email="cloud-tasks-invoker@my-gcp-project.iam.gserviceaccount.com",
+    trust_platform_auth=True,
+    overflow_execution_backend="cloudrun",
+    overflow_profiles=("gpu",),
+)
+
 config = QueueConfig(
     queue_backend=backend_config,
     execution_backend=cloud_tasks_config,
@@ -114,6 +127,13 @@ config = QueueConfig(
     worker=WorkerConfig(placement="external"),
 )
 ```
+
+When `overflow_execution_backend` is set to a backend registered in `QueueConfig.execution_backends`, `QueueService.enqueue()` routes a Cloud Tasks task to that backend automatically whenever either condition holds:
+
+- **Timeout overflow**: `effective_timeout + response_margin > dispatch_deadline`, where `effective_timeout` is the enqueue-time `timeout` override or `task.timeout`.
+- **Profile match**: `execution_profile` matches `CloudTasksExecutionConfig.overflow_profiles` or any profile declared on the overflow target backend (such as `CloudRunExecutionConfig.profiles`).
+
+Overflowed records preserve their resolved `timeout` in task metadata and bypass Cloud Tasks `dispatch_deadline` and 30-day schedule horizon limits because Cloud Tasks does not deliver them. Invalid timeouts still fail configuration validation with `QueueConfigurationError`.
 
 ## Delivery Repair & Remote Cancellation
 

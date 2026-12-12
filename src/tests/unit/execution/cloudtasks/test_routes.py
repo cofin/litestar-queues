@@ -313,6 +313,38 @@ def test_build_cloud_tasks_route_excludes_csrf_and_auth_middleware(
     assert handler.opt.get("exclude_from_auth") is True
 
 
+@pytest.mark.parametrize(
+    ("custom_opt", "expected_opt"),
+    [
+        ({"auth": "public"}, {"exclude_from_csrf": True, "exclude_from_auth": True, "auth": "public"}),
+        (
+            {"exclude_from_auth": False, "auth": "required"},
+            {"exclude_from_csrf": True, "exclude_from_auth": False, "auth": "required"},
+        ),
+        (
+            {"exclude_from_csrf": False, "exclude_from_auth": False},
+            {"exclude_from_csrf": False, "exclude_from_auth": False},
+        ),
+    ],
+)
+def test_build_cloud_tasks_route_merges_and_overrides_opt(
+    cloud_tasks_config: "Callable[..., CloudTasksExecutionConfig]",
+    custom_opt: "dict[str, Any]",
+    expected_opt: "dict[str, Any]",
+) -> "None":
+    """User-supplied ``opt`` metadata merges over default CSRF and auth exclusions."""
+    from litestar_queues.execution.cloudtasks.routes import build_cloud_tasks_route
+
+    execution = cloud_tasks_config(opt=custom_opt)
+    handler = build_cloud_tasks_route(
+        QueueConfig(queue_backend="redis", execution_backend=execution, worker=WorkerConfig(placement="external"))
+    )
+
+    for key, value in expected_opt.items():
+        assert handler.opt.get(key) is value if isinstance(value, bool) else handler.opt.get(key) == value
+    assert execution.opt == custom_opt
+
+
 async def test_the_producer_and_the_route_agree_on_the_protocol_version(delivery: "Callable[..., Any]") -> "None":
     """One constant, read by the side that writes the body and the side that reads it."""
     from litestar.serialization import decode_json
@@ -888,3 +920,183 @@ async def test_a_redelivery_for_a_stale_running_record_with_backoff_schedules_ne
     assert stored.retry_count == 1
     assert len(live.tasks.create_calls) == deliveries_before + 1
     assert stored.execution_ref == live.tasks.create_calls[-1].name
+
+
+async def _open_cloudrun_wakeup_delivery(
+    stack: "AsyncExitStack",
+    shared_store: "str",
+    cloudtasks_cfg: "CloudTasksExecutionConfig",
+    jobs_client: "Any",
+    tasks_client: "FakeCloudTasksClient",
+) -> "Delivery":
+    from litestar_queues.execution.cloudrun import CloudRunExecutionBackend, CloudRunExecutionConfig
+    from litestar_queues.execution.cloudtasks import CloudTasksExecutionBackend
+
+    cloudrun_cfg = CloudRunExecutionConfig(
+        project_id="example-project", job_name="worker-job", deferred_scheduler="cloudtasks"
+    )
+    plugin = QueuePlugin(
+        QueueConfig(
+            queue_backend=shared_store,
+            execution_backend=cloudtasks_cfg,
+            execution_backends=(cloudrun_cfg,),
+            worker=WorkerConfig(placement="external"),
+            maintenance=QueueMaintenanceConfig(),
+        )
+    )
+    app = Litestar(plugins=[plugin])
+    http = await stack.enter_async_context(AsyncTestClient(app=app))
+    service = plugin.get_service()
+    service._execution_backends["cloudtasks"] = CloudTasksExecutionBackend(
+        execution_config=cloudtasks_cfg, client=tasks_client
+    )
+    service._execution_backends["cloudrun"] = CloudRunExecutionBackend(
+        execution_config=cloudrun_cfg, jobs_client=jobs_client
+    )
+    return Delivery(http, tasks_client, plugin, cloudtasks_cfg.route_path)
+
+
+async def test_cloudrun_wakeup_delivery_clears_wakeup_ref_and_dispatches_cloudrun(
+    shared_store: "str", cloud_tasks_config: "Callable[..., CloudTasksExecutionConfig]"
+) -> "None":
+    from tests.unit.execution.cloudtasks._fakes import FakeCloudTasksClient
+
+    class _FakeOperation:
+        def __init__(self, ref: "str") -> "None":
+            self.metadata = {"name": ref}
+
+    class _FakeJobsClient:
+        def __init__(self) -> "None":
+            self.requests: "list[dict[str, Any]]" = []
+
+        async def run_job(self, *, request: "dict[str, Any]") -> "_FakeOperation":
+            self.requests.append(request)
+            return _FakeOperation("projects/example-project/locations/us-central1/jobs/worker-job/executions/exec-1")
+
+    jobs_client = _FakeJobsClient()
+    tasks_client = FakeCloudTasksClient()
+    async with AsyncExitStack() as stack:
+        live = await _open_cloudrun_wakeup_delivery(
+            stack, shared_store, cloud_tasks_config(), jobs_client, tasks_client
+        )
+        storage = live.service.get_queue_backend()
+        record = await storage.enqueue(
+            SUCCEEDS, execution_backend="cloudrun", scheduled_at=datetime.now(UTC) - timedelta(seconds=1)
+        )
+        wakeup_ref = f"{cloud_tasks_config().queue_path}/tasks/lq-{record.id.hex}-r0-abc"
+        await storage.reserve_scheduled_execution_ref(
+            record.id, "cloudrun", wakeup_ref, expected_retry_count=0, expected_execution_ref=None
+        )
+
+        response = await live.deliver(record.id)
+
+        assert response.status_code == HTTP_NO_CONTENT
+        assert len(jobs_client.requests) == 1
+        stored = await live.record(record.id)
+        assert stored is not None
+        assert (
+            stored.execution_ref == "projects/example-project/locations/us-central1/jobs/worker-job/executions/exec-1"
+        )
+
+
+@pytest.mark.parametrize(
+    ("status", "execution_ref"),
+    [
+        ("scheduled", "external_dispatch:9999999999:token"),
+        ("scheduled", "projects/example-project/locations/us-central1/jobs/worker-job/executions/exec-existing"),
+        ("running", "projects/example-project/locations/us-central1/jobs/worker-job/executions/exec-running"),
+        ("completed", "projects/example-project/locations/us-central1/jobs/worker-job/executions/exec-done"),
+        ("cancelled", None),
+    ],
+)
+async def test_cloudrun_wakeup_duplicate_or_active_delivery_acknowledges_without_clearing_ref(
+    shared_store: "str",
+    cloud_tasks_config: "Callable[..., CloudTasksExecutionConfig]",
+    status: "str",
+    execution_ref: "str | None",
+) -> "None":
+    from tests.unit.execution.cloudtasks._fakes import FakeCloudTasksClient
+
+    class _ForbiddenJobsClient:
+        async def run_job(self, *, request: "dict[str, Any]") -> "Any":
+            del request
+            pytest.fail("Duplicate or active Cloud Run wakeup must not dispatch a second job.")
+
+    tasks_client = FakeCloudTasksClient()
+    async with AsyncExitStack() as stack:
+        live = await _open_cloudrun_wakeup_delivery(
+            stack, shared_store, cloud_tasks_config(), _ForbiddenJobsClient(), tasks_client
+        )
+        storage = live.service.get_queue_backend()
+        record = await storage.enqueue(
+            SUCCEEDS, execution_backend="cloudrun", scheduled_at=datetime.now(UTC) + timedelta(minutes=10)
+        )
+        if status == "running":
+            await storage.claim_task(record.id)
+        elif status == "completed":
+            await storage.claim_task(record.id)
+            await storage.complete_task(record.id, result={"ok": True})
+        elif status == "cancelled":
+            await storage.cancel_task(record.id)
+        if execution_ref is not None:
+            await storage.set_execution_ref(record.id, "cloudrun", execution_ref)
+
+        response = await live.deliver(record.id)
+
+        assert response.status_code == HTTP_NO_CONTENT
+        stored = await live.record(record.id)
+        assert stored is not None
+        assert stored.execution_ref == execution_ref
+
+
+async def test_cloudrun_wakeup_transient_dispatch_failure_returns_503_and_retries(
+    shared_store: "str", cloud_tasks_config: "Callable[..., CloudTasksExecutionConfig]"
+) -> "None":
+    from tests.unit.execution.cloudtasks._fakes import FakeCloudTasksClient, ServiceUnavailable
+
+    class _FakeOperation:
+        def __init__(self, ref: "str") -> "None":
+            self.metadata = {"name": ref}
+
+    class _FlakyJobsClient:
+        def __init__(self) -> "None":
+            self.calls = 0
+
+        async def run_job(self, *, request: "dict[str, Any]") -> "_FakeOperation":
+            del request
+            self.calls += 1
+            if self.calls == 1:
+                msg = "transient cloudrun outage"
+                raise ServiceUnavailable(msg)
+            return _FakeOperation(
+                "projects/example-project/locations/us-central1/jobs/worker-job/executions/exec-retry"
+            )
+
+    jobs_client = _FlakyJobsClient()
+    tasks_client = FakeCloudTasksClient()
+    async with AsyncExitStack() as stack:
+        live = await _open_cloudrun_wakeup_delivery(
+            stack, shared_store, cloud_tasks_config(), jobs_client, tasks_client
+        )
+        storage = live.service.get_queue_backend()
+        record = await storage.enqueue(
+            SUCCEEDS, execution_backend="cloudrun", scheduled_at=datetime.now(UTC) - timedelta(seconds=1)
+        )
+        wakeup_ref = f"{cloud_tasks_config().queue_path}/tasks/lq-{record.id.hex}-r0-retry"
+        await storage.reserve_scheduled_execution_ref(
+            record.id, "cloudrun", wakeup_ref, expected_retry_count=0, expected_execution_ref=None
+        )
+
+        first = await live.deliver(record.id)
+        after_first = await live.record(record.id)
+        assert first.status_code == HTTP_UNAVAILABLE
+        assert after_first is not None and after_first.execution_ref is None
+
+        second = await live.deliver(record.id)
+        after_second = await live.record(record.id)
+        assert second.status_code == HTTP_NO_CONTENT
+        assert after_second is not None
+        assert (
+            after_second.execution_ref
+            == "projects/example-project/locations/us-central1/jobs/worker-job/executions/exec-retry"
+        )

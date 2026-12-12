@@ -15,12 +15,15 @@ from litestar_queues.backends.sqlspec import SQLSpecBackendConfig, SQLSpecQueueB
 from litestar_queues.backends.sqlspec import extension as sqlspec_extension
 from litestar_queues.backends.sqlspec import typing as sqlspec_typing
 from litestar_queues.backends.sqlspec.extension import (
+    DEFAULT_MAINTENANCE_COORDINATION_MODE,
     DEFAULT_MIGRATION_MODE,
     QUEUE_EXTENSION_NAME,
+    VALID_MAINTENANCE_COORDINATION_MODES,
     VALID_MIGRATION_MODES,
     configure_events_migration_extension,
     configure_queue_migration_extension,
     queue_migration_directory,
+    validate_maintenance_coordination,
     validate_migration_mode,
 )
 from litestar_queues.exceptions import QueueConfigurationError
@@ -871,3 +874,136 @@ async def test_sqlspec_manager_single_config_resolution_rejects_replica_and_tena
     backend = SQLSpecQueueBackend(backend_config=backend_config)
     with pytest.raises(QueueConfigurationError, match=expected_match):
         await backend.open()
+
+
+def _stub_adapter_config(adapter: str, *, inner_config: Any = None) -> Any:
+    if inner_config is not None:
+        return SimpleNamespace(_config=inner_config)
+    cls = type(
+        f"Stub{adapter.title().replace('_', '')}Config",
+        (),
+        {"__module__": f"sqlspec.adapters.{adapter}.config", "extension_config": {}},
+    )
+    instance = cls()
+    instance.extension_config = {}
+    instance.add_extension_migrations = lambda *_args, **_kwargs: None
+    instance.remove_extension_migrations = lambda *_args, **_kwargs: False
+    return instance
+
+
+def test_typing_facade_exports_maintenance_coordination_mode() -> None:
+    """The SQLSpec public typing facade exports MaintenanceCoordinationMode."""
+    assert "MaintenanceCoordinationMode" in sqlspec_typing.__all__
+    assert get_args(sqlspec_typing.MaintenanceCoordinationMode) == ("table", "advisory_lock")
+    assert "DEFAULT_MAINTENANCE_COORDINATION_MODE" in sqlspec_extension.__all__
+    assert "VALID_MAINTENANCE_COORDINATION_MODES" in sqlspec_extension.__all__
+    assert "validate_maintenance_coordination" in sqlspec_extension.__all__
+    assert DEFAULT_MAINTENANCE_COORDINATION_MODE == "table"
+    assert frozenset({"table", "advisory_lock"}) == VALID_MAINTENANCE_COORDINATION_MODES
+
+
+@pytest.mark.parametrize("mode", ["table", "advisory_lock"])
+def test_validate_maintenance_coordination_accepts_valid_modes(mode: str) -> None:
+    """validate_maintenance_coordination accepts table and advisory_lock."""
+    assert validate_maintenance_coordination(mode) == mode
+    assert mode in VALID_MAINTENANCE_COORDINATION_MODES
+
+
+@pytest.mark.parametrize("bad_mode", [True, False, None, 123, "", "postgres", "lock"])
+def test_validate_maintenance_coordination_rejects_invalid_values(bad_mode: Any) -> None:
+    """validate_maintenance_coordination rejects booleans, non-strings, and unknown strings."""
+    with pytest.raises(QueueConfigurationError, match="Invalid SQLSpec maintenance_coordination"):
+        validate_maintenance_coordination(bad_mode)
+
+
+@pytest.mark.parametrize("adapter", ["asyncpg", "psycopg", "psqlpy"])
+def test_advisory_lock_accepts_supported_postgres_adapters(adapter: str) -> None:
+    """SQLSpecBackendConfig and configure_queue_migration_extension accept asyncpg, psycopg, and psqlpy."""
+    stub = _stub_adapter_config(adapter)
+    config = SQLSpecBackendConfig(sqlspec_config=stub, maintenance_coordination="advisory_lock")
+
+    assert config.maintenance_coordination == "advisory_lock"
+
+    spy = type(f"AdapterSpy_{adapter}", (_SpySQLSpecConfig,), {"adapter_name": adapter})()
+    configure_queue_migration_extension(cast("Any", spy), maintenance_coordination="table")
+    assert spy.extension_config[QUEUE_EXTENSION_NAME]["maintenance_coordination"] == "table"
+    assert "maintenance_table_name" in spy.extension_config[QUEUE_EXTENSION_NAME]
+
+    configure_queue_migration_extension(cast("Any", spy), maintenance_coordination="advisory_lock")
+    assert spy.extension_config[QUEUE_EXTENSION_NAME]["maintenance_coordination"] == "advisory_lock"
+    assert "maintenance_table_name" not in spy.extension_config[QUEUE_EXTENSION_NAME]
+
+
+@pytest.mark.parametrize(
+    "adapter",
+    [
+        "cockroach_asyncpg",
+        "cockroach_psycopg",
+        "sqlite",
+        "aiosqlite",
+        "duckdb",
+        "adbc",
+        "aiomysql",
+        "asyncmy",
+        "mysqlconnector",
+        "pymysql",
+        "oracledb",
+        "spanner",
+        "mssql_python",
+        "pymssql",
+        "arrow_odbc",
+    ],
+)
+def test_advisory_lock_rejects_non_postgres_adapters(adapter: str) -> None:
+    """Advisory-lock coordination rejects CockroachDB and all non-PostgreSQL SQLSpec adapters."""
+    stub = _stub_adapter_config(adapter)
+    with pytest.raises(QueueConfigurationError, match="asyncpg, psqlpy, psycopg"):
+        SQLSpecBackendConfig(sqlspec_config=stub, maintenance_coordination="advisory_lock")
+
+    with pytest.raises(QueueConfigurationError, match="asyncpg, psqlpy, psycopg"):
+        configure_queue_migration_extension(cast("Any", stub), maintenance_coordination="advisory_lock")
+
+
+def test_advisory_lock_accepts_wrapped_config_and_allows_deferred_sqlspec_config() -> None:
+    """Wrapped _config resolves adapter eligibility and sqlspec_config=None defers validation to open/migrations."""
+    wrapped = _stub_adapter_config("ignored", inner_config=_stub_adapter_config("psycopg"))
+    assert SQLSpecBackendConfig(sqlspec_config=wrapped, maintenance_coordination="advisory_lock")
+
+    deferred = SQLSpecBackendConfig(maintenance_coordination="advisory_lock")
+    assert deferred.maintenance_coordination == "advisory_lock"
+
+    manager = SQLSpec()
+    manager.add_config(AiosqliteConfig(connection_config={"database": ":memory:"}))
+    bad_deferred = SQLSpecBackendConfig(sqlspec=manager, maintenance_coordination="advisory_lock")
+    with pytest.raises(QueueConfigurationError, match="asyncpg, psqlpy, psycopg"):
+        bad_deferred.configure_migrations(QueueConfig(queue_backend=bad_deferred))
+
+
+def test_advisory_lock_configure_migrations_persists_extension_setting() -> None:
+    """configure_migrations validates and writes maintenance_coordination='advisory_lock' for PostgreSQL configs."""
+    if _AsyncpgConfig is None:
+        pytest.skip("asyncpg adapter is not installed")
+    pg_config = _AsyncpgConfig(connection_config={"dsn": "postgresql://localhost/app"})
+    backend_config = SQLSpecBackendConfig(sqlspec_config=pg_config, maintenance_coordination="advisory_lock")
+
+    backend_config.configure_migrations(QueueConfig(queue_backend=backend_config))
+
+    settings = cast("dict[str, Any]", pg_config.extension_config[QUEUE_EXTENSION_NAME])
+    assert settings["maintenance_coordination"] == "advisory_lock"
+    assert "maintenance_table_name" not in settings
+
+
+def test_advisory_lock_accepts_asyncpg_config_subclass() -> None:
+    """Subclassing AsyncpgConfig without overriding module metadata preserves advisory_lock support."""
+    if _AsyncpgConfig is None:
+        pytest.skip("asyncpg adapter is not installed")
+
+    custom_asyncpg_cls = type("CustomAsyncpgConfig", (_AsyncpgConfig,), {})
+    custom_config = custom_asyncpg_cls(connection_config={"dsn": "postgresql://localhost/app"})
+    backend_config = SQLSpecBackendConfig(sqlspec_config=custom_config, maintenance_coordination="advisory_lock")
+    assert backend_config.maintenance_coordination == "advisory_lock"
+
+    configure_queue_migration_extension(custom_config, maintenance_coordination="advisory_lock")
+    settings = cast("dict[str, Any]", custom_config.extension_config[QUEUE_EXTENSION_NAME])
+    assert settings["maintenance_coordination"] == "advisory_lock"
+    assert "maintenance_table_name" not in settings

@@ -16,8 +16,9 @@ project's own tracker, and a runtime test that parsed them would fail for people
 who never had them.
 """
 
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
 import pytest
@@ -94,6 +95,59 @@ def test_no_argument_metadata_or_retry_state_reaches_the_transport() -> "None":
     assert SECRET_ARGUMENT not in body.decode()
     assert b"retry_count" not in body
     assert b"probe" not in body
+
+
+async def test_deferred_wakeup_delivery_keeps_strict_two_field_wire_contract() -> "None":
+    """Deferred Cloud Run wakeups scheduled via Cloud Tasks remain ID-only."""
+    from litestar_queues import QueueConfig, QueueService, WorkerConfig
+    from litestar_queues.backends.memory import InMemoryQueueBackend
+    from litestar_queues.execution.cloudrun import CloudRunExecutionConfig
+    from litestar_queues.execution.cloudtasks import CloudTasksExecutionBackend, CloudTasksExecutionConfig
+    from tests.unit.execution.cloudtasks._fakes import FakeCloudTasksClient
+
+    tasks_client = FakeCloudTasksClient()
+    cloudtasks_cfg = CloudTasksExecutionConfig(
+        project_id="example-project",
+        location="us-central1",
+        queue_id="queue-consumer",
+        service_url="https://queue-consumer-abcdef-uc.a.run.app",
+        service_account_email="queues@example-project.iam.gserviceaccount.com",
+        trust_platform_auth=True,
+    )
+    cloudrun_cfg = CloudRunExecutionConfig(
+        project_id="example-project", job_name="worker-job", deferred_scheduler="cloudtasks"
+    )
+    cloudtasks_backend = CloudTasksExecutionBackend(execution_config=cloudtasks_cfg, client=tasks_client)
+
+    async with QueueService(
+        QueueConfig(
+            queue_backend="redis",
+            execution_backend=cloudrun_cfg,
+            execution_backends=(cloudtasks_cfg,),
+            worker=WorkerConfig(placement="external"),
+        ),
+        queue_backend=InMemoryQueueBackend(),
+    ) as service:
+        service._execution_backends["cloudtasks"] = cloudtasks_backend
+        record = await service.get_queue_backend().enqueue(
+            "deferred.secret_probe",
+            execution_backend="cloudrun",
+            args=(SECRET_ARGUMENT,),
+            kwargs={"api_key": SECRET_ARGUMENT},
+            metadata={"tenant": SECRET_ARGUMENT},
+            scheduled_at=datetime.now(UTC) + timedelta(hours=2),
+        )
+        wakeup_ref = await cloudtasks_backend.schedule_deferred_wakeup(service, record)
+
+    assert wakeup_ref is not None
+    assert len(tasks_client.create_calls) == 1
+    call = tasks_client.create_calls[0]
+    assert decode_json(call.body) == {"version": 1, "task_id": str(record.id)}
+    serialized = repr(call.request)
+    assert SECRET_ARGUMENT not in serialized
+    assert "cloudrun" not in serialized
+    assert "deferred.secret_probe" not in serialized
+    assert cast("Any", call.task)["schedule_time"] == record.scheduled_at
 
 
 def test_the_delivered_id_is_the_only_thing_the_consumer_is_given() -> "None":

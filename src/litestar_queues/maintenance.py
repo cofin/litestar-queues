@@ -8,6 +8,7 @@ external-execution reconciliation, stale-running recovery, recurring-schedule
 assertion, terminal-task retention, and durable-event retention.
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from math import isfinite
@@ -144,6 +145,9 @@ class QueueMaintenanceConfig:
     oidc_audience: "str | None" = None
     """Expected Google OIDC audience when ``verify_oidc=True``."""
 
+    opt: "dict[str, Any] | None" = None
+    """Litestar route-handler metadata merged over default CSRF and auth exclusions; ``None`` adds no extra metadata."""
+
     def __post_init__(self) -> "None":
         """Validate durations, retention thresholds, limits, and route protection.
 
@@ -221,6 +225,11 @@ class QueueMaintenanceConfig:
         if self.verify_oidc and self.oidc_audience is None:
             msg = "QueueMaintenanceConfig.oidc_audience is required when verify_oidc=True."
             raise QueueConfigurationError(msg)
+        if self.opt is not None:
+            if not isinstance(self.opt, Mapping) or not all(isinstance(key, str) for key in self.opt):
+                msg = "QueueMaintenanceConfig.opt must be a mapping with string keys when provided."
+                raise QueueConfigurationError(msg)
+            object.__setattr__(self, "opt", dict(self.opt))
         if self.mount_route and not self.trust_platform_auth and not self.verify_oidc and not self.guards:
             msg = (
                 "QueueMaintenanceConfig(mount_route=True) requires route protection. "
@@ -425,7 +434,7 @@ class QueueMaintenanceService:
             return self._config.stale_after is not None
         if phase == "schedules":
             if hasattr(self._service, "has_registered_schedules"):
-                return self._service.has_registered_schedules()
+                return self._service.has_registered_schedules(include_resident_only=False)
             return False
         if phase == "terminal":
             return self._config.terminal_retention is not None
@@ -508,7 +517,9 @@ class QueueMaintenanceService:
                 stale_after=timedelta(seconds=cast("float", self._config.stale_after)), limit=self._config.stale_limit
             )
         if phase == "schedules":
-            return await self._service.reassert_schedules(limit=self._config.schedules_limit)
+            return await self._service.reassert_schedules(
+                limit=self._config.schedules_limit, include_resident_only=False
+            )
         if phase == "terminal":
             return await self._service.get_queue_backend().cleanup_terminal(
                 cutoffs["terminal"], limit=self._config.terminal_limit
@@ -578,14 +589,11 @@ def build_maintenance_route(queue_config: "QueueConfig") -> "HTTPRouteHandler":
             )
         )
     guards.extend(config.guards)
+    route_opt: "dict[str, Any]" = {"exclude_from_csrf": True, "exclude_from_auth": True}
+    if config.opt is not None:
+        route_opt.update(config.opt)
 
-    @post(
-        path=config.route_path,
-        guards=guards,
-        opt={"exclude_from_csrf": True, "exclude_from_auth": True},
-        include_in_schema=False,
-        summary="Queue maintenance",
-    )
+    @post(path=config.route_path, guards=guards, opt=route_opt, include_in_schema=False, summary="Queue maintenance")
     async def run_queue_maintenance(request: "Request[Any, Any, Any]") -> "Response[dict[str, object]]":
         """Execute one bounded maintenance pass and return its structured summary.
 

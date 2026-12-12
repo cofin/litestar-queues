@@ -46,6 +46,8 @@ API reference for execution backend contracts, serverless and broker execution c
 
 ## Google Cloud Tasks & Cloud Run Jobs
 
+`CloudTasksExecutionConfig.opt: dict[str, Any] | None = None` merges extra Litestar route-handler metadata over the default `{"exclude_from_csrf": True, "exclude_from_auth": True}` dictionary on the delivery route (for example, passing custom auth policy metadata). Set `overflow_execution_backend` and `overflow_profiles` on `CloudTasksExecutionConfig` to route tasks exceeding `dispatch_deadline` or matching configured profiles to another registered execution backend, and set `CloudRunExecutionConfig(deferred_scheduler="cloudtasks")` to schedule delayed Cloud Run wakeups within Cloud Tasks' 30-day horizon.
+
 ::: litestar_queues.execution.cloudtasks.CloudTasksExecutionConfig
     options:
       inherited_members: false
@@ -57,6 +59,7 @@ API reference for execution backend contracts, serverless and broker execution c
       members:
         - __init__
         - dispatch
+        - schedule_deferred_wakeup
         - cancel_execution
         - reconcile
         - repair
@@ -157,6 +160,8 @@ API reference for execution backend contracts, serverless and broker execution c
 ::: litestar_queues.consumer.TaskExitCode
     options:
       inherited_members: false
+
+`QueueMaintenanceConfig.opt: dict[str, Any] | None = None` merges extra Litestar route-handler metadata over the default `{"exclude_from_csrf": True, "exclude_from_auth": True}` dictionary on the mounted HTTP maintenance endpoint (`mount_route=True`).
 
 ::: litestar_queues.maintenance.QueueMaintenanceConfig
     options:

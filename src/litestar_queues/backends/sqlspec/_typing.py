@@ -13,15 +13,21 @@ if TYPE_CHECKING:
     from sqlspec.adapters.sqlite import SqliteConfig
 
 __all__ = (
+    "ADVISORY_LOCK_ADAPTERS",
+    "DEFAULT_MAINTENANCE_COORDINATION_MODE",
     "DEFAULT_MIGRATION_MODE",
+    "VALID_MAINTENANCE_COORDINATION_MODES",
     "VALID_MIGRATION_MODES",
     "DatetimeParam",
     "ExtensionMigrationMode",
+    "MaintenanceCoordinationMode",
     "SQLSpecConfig",
     "SQLSpecDriver",
     "SQLSpecManager",
     "SQLSpecSessionConfig",
     "SQLSpecStoreConfig",
+    "validate_advisory_lock_adapter",
+    "validate_maintenance_coordination",
     "validate_migration_mode",
 )
 
@@ -112,6 +118,12 @@ DatetimeParam: TypeAlias = datetime | str
 ExtensionMigrationMode: TypeAlias = Literal["versioned", "reconcile"]
 VALID_MIGRATION_MODES: "frozenset[str]" = frozenset({"versioned", "reconcile"})
 DEFAULT_MIGRATION_MODE: "ExtensionMigrationMode" = "reconcile"
+MaintenanceCoordinationMode: TypeAlias = Literal["table", "advisory_lock"]
+VALID_MAINTENANCE_COORDINATION_MODES: "frozenset[str]" = frozenset({"table", "advisory_lock"})
+DEFAULT_MAINTENANCE_COORDINATION_MODE: "MaintenanceCoordinationMode" = "table"
+ADVISORY_LOCK_ADAPTERS: "frozenset[str]" = frozenset({"asyncpg", "psycopg", "psqlpy"})
+_ADAPTERS_MODULE_PREFIX = "sqlspec.adapters."
+_MIN_ADAPTER_MODULE_PARTS = 3
 
 
 def validate_migration_mode(migration_mode: "object") -> "ExtensionMigrationMode":
@@ -125,3 +137,79 @@ def validate_migration_mode(migration_mode: "object") -> "ExtensionMigrationMode
         msg = f"Invalid SQLSpec migration_mode {migration_mode!r}; expected one of: {valid}."
         raise QueueConfigurationError(msg)
     return cast("ExtensionMigrationMode", migration_mode)
+
+
+def validate_maintenance_coordination(mode: "object") -> "MaintenanceCoordinationMode":
+    """Validate SQLSpec maintenance coordination mode and reject booleans or unknown strings."""
+    if isinstance(mode, bool) or not isinstance(mode, str) or mode not in VALID_MAINTENANCE_COORDINATION_MODES:
+        valid = ", ".join(sorted(VALID_MAINTENANCE_COORDINATION_MODES))
+        msg = f"Invalid SQLSpec maintenance_coordination {mode!r}; expected one of: {valid}."
+        raise QueueConfigurationError(msg)
+    return cast("MaintenanceCoordinationMode", mode)
+
+
+def _extract_bound_config(config_or_store: "object", target_cls: "type[object]") -> "object | None":
+    has_slot = any("_config" in getattr(cls, "__slots__", ()) for cls in target_cls.__mro__)
+    has_attr = "_config" in getattr(config_or_store, "__dict__", {}) or has_slot
+    if not has_attr:
+        return None
+    return getattr(config_or_store, "_config", None)
+
+
+def _resolve_adapter_name_from_mro(target_cls: "type[object]") -> "str | None":
+    for cls in target_cls.__mro__:
+        explicit = cls.__dict__.get("adapter_name")
+        if isinstance(explicit, str):
+            stripped = explicit.strip()
+            if stripped:
+                return stripped
+        module_name = cls.__module__
+        if module_name.startswith(_ADAPTERS_MODULE_PREFIX):
+            parts = module_name.split(".")
+            if len(parts) >= _MIN_ADAPTER_MODULE_PARTS and parts[2]:
+                return parts[2]
+    return None
+
+
+def _resolve_config_adapter_name(config: "object", *, _seen: "set[int] | None" = None) -> "str":
+    if config is None:
+        return ""
+    seen = _seen if _seen is not None else set()
+    config_id = id(config)
+    if config_id in seen:
+        return ""
+    seen.add(config_id)
+    target_cls = config if isinstance(config, type) else type(config)
+    resolved_mro = _resolve_adapter_name_from_mro(target_cls)
+    if resolved_mro is not None:
+        return resolved_mro
+    if not isinstance(config, type):
+        instance_dict = getattr(config, "__dict__", {})
+        is_mock = hasattr(config, "_mock_return_value")
+        val = instance_dict.get("adapter_name") if is_mock else getattr(config, "adapter_name", None)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+        inner_config = instance_dict.get("_config") if is_mock else _extract_bound_config(config, target_cls)
+        if inner_config is not None and inner_config is not config:
+            return _resolve_config_adapter_name(inner_config, _seen=seen)
+    return ""
+
+
+def validate_advisory_lock_adapter(
+    sqlspec_config: "object", *, parameter_name: "str" = "SQLSpecBackendConfig.sqlspec_config"
+) -> "None":
+    """Validate that ``sqlspec_config`` uses a supported PostgreSQL adapter for advisory locks.
+
+    Raises:
+        QueueConfigurationError: If the resolved adapter is not one of ``asyncpg``,
+            ``psycopg``, or ``psqlpy``.
+    """
+    adapter = _resolve_config_adapter_name(sqlspec_config)
+    if adapter not in ADVISORY_LOCK_ADAPTERS:
+        supported = ", ".join(sorted(ADVISORY_LOCK_ADAPTERS))
+        resolved = adapter or "unknown"
+        msg = (
+            f"{parameter_name} cannot use maintenance_coordination='advisory_lock' with adapter {resolved!r}; "
+            f"supported adapters: {supported}."
+        )
+        raise QueueConfigurationError(msg)

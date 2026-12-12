@@ -31,6 +31,7 @@ API reference for the authoritative queue storage contract (`BaseQueueBackend`),
         - expire_overdue
         - requeue_stale_running
         - touch_heartbeats
+        - open_threaded_heartbeater
         - cleanup_terminal
         - reset_identity
         - get_task
@@ -38,7 +39,13 @@ API reference for the authoritative queue storage contract (`BaseQueueBackend`),
         - list_tasks
         - get_statistics
 
+::: litestar_queues.backends.base.ThreadedHeartbeater
+    options:
+      inherited_members: false
+
 ## SQLSpec Backend
+
+Set `SQLSpecBackendConfig(maintenance_coordination="advisory_lock")` (default `"table"`) on PostgreSQL adapters (`asyncpg`, `psycopg`, `psqlpy`) to replace `queue_maintenance` table rows with session advisory locks and omit `queue_maintenance` DDL across `create_schema()`, schema reconciliation, and `0001_create_queue_tasks`. Other adapters (CockroachDB, SQLite, MySQL, Oracle, Spanner, DuckDB, MSSQL, ADBC, Arrow ODBC) raise `QueueConfigurationError`. Because each held advisory lock pins one pooled connection until release or TTL expiry, size pools accordingly and keep the default `"table"` coordination when running behind PgBouncer transaction pooling.
 
 ::: litestar_queues.backends.sqlspec.SQLSpecBackendConfig
     options:
@@ -57,6 +64,7 @@ API reference for the authoritative queue storage contract (`BaseQueueBackend`),
         - open
         - close
         - create_schema
+        - open_threaded_heartbeater
 
 ::: litestar_queues.backends.sqlspec.stores.base.SQLSpecQueueStore
     options:
@@ -143,6 +151,7 @@ API reference for the authoritative queue storage contract (`BaseQueueBackend`),
         - __init__
         - open
         - close
+        - open_threaded_heartbeater
 
 ::: litestar_queues.backends.memory.backend.InMemoryQueueBackend
     options:
@@ -152,3 +161,4 @@ API reference for the authoritative queue storage contract (`BaseQueueBackend`),
         - __init__
         - open
         - close
+        - open_threaded_heartbeater

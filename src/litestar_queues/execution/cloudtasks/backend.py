@@ -173,6 +173,30 @@ class CloudTasksExecutionBackend(BaseExecutionBackend):
             QueueDispatchError: An ordinary dispatch failure after commit. The
                 original task identity is retained; do not retry the enqueue.
         """
+        return await self._schedule_record(service, record, allow_any_backend=False)
+
+    async def schedule_deferred_wakeup(self, service: "QueueService", record: "QueuedTaskRecord") -> "str | None":
+        """Create a deferred Cloud Tasks wakeup delivery for another backend's record.
+
+        Preserves ``record.execution_backend`` (such as ``'cloudrun'``) while
+        validating Cloud Tasks' 30-day schedule horizon and reserving an
+        ID-only v1 delivery scheduled at ``record.scheduled_at``.
+
+        Returns:
+            The Cloud Tasks delivery resource name, or ``None`` if the record is
+            missing or no longer repairable.
+
+        Raises:
+            QueueConfigurationError: If ``record.scheduled_at`` exceeds the
+                30-day Cloud Tasks schedule horizon.
+            QueueDispatchError: If Cloud Tasks delivery creation fails after
+                commit.
+        """
+        return await self._schedule_record(service, record, allow_any_backend=True)
+
+    async def _schedule_record(
+        self, service: "QueueService", record: "QueuedTaskRecord", *, allow_any_backend: "bool"
+    ) -> "str | None":
         snapshot = replace(record)
         runtime = None
         span = None
@@ -188,7 +212,14 @@ class CloudTasksExecutionBackend(BaseExecutionBackend):
                 kind="producer",
                 attributes=_queue_observability_attributes("dispatch", current),
             )
-            return await self._schedule_delivery(service, current)
+            return await self._schedule_delivery(service, current, allow_any_backend=allow_any_backend)
+        except QueueConfigurationError as exc:
+            _mark_dispatch_span_error(runtime, span)
+            if allow_any_backend:
+                raise
+            await self._report_delivery_failure(service, snapshot, exc, operation=_SCHEDULE)
+            msg = f"Cloud Tasks delivery could not be created for task {snapshot.id}."
+            raise QueueDispatchError(msg, task_id=snapshot.id, committed=True) from exc
         except QueueDispatchError:
             _mark_dispatch_span_error(runtime, span)
             raise
@@ -205,7 +236,9 @@ class CloudTasksExecutionBackend(BaseExecutionBackend):
                     with suppress(Exception):
                         logger.warning("Cloud Tasks dispatch span finalization failed")
 
-    async def _schedule_delivery(self, service: "QueueService", current: "QueuedTaskRecord") -> "str | None":
+    async def _schedule_delivery(
+        self, service: "QueueService", current: "QueuedTaskRecord", *, allow_any_backend: "bool" = False
+    ) -> "str | None":
         """Reserve a name for the current attempt and create its delivery.
 
         Returns:
@@ -217,15 +250,17 @@ class CloudTasksExecutionBackend(BaseExecutionBackend):
                 would accept a delivery that can never run.
         """
         config = self.execution_config
-        _validate_schedulable(current)
+        _validate_schedulable(current, allow_any_backend=allow_any_backend)
 
         task_name = current.execution_ref
         if task_name is None or not _is_current_delivery_name(task_name, config, current):
-            task_name = await self._reserve_delivery_name(service, current, config)
+            task_name = await self._reserve_delivery_name(service, current, config, allow_any_backend=allow_any_backend)
             if task_name is None:
                 _record_outcome(service, current, _SCHEDULE, _DISPATCH_SKIPPED)
                 return None
-        return await self._create_delivery(service, current, config, task_name, operation=_SCHEDULE)
+        return await self._create_delivery(
+            service, current, config, task_name, operation=_SCHEDULE, allow_any_backend=allow_any_backend
+        )
 
     async def repair(self, service: "QueueService", *, limit: "int") -> "DispatchRepairResult":
         """Recreate deliveries Cloud Tasks no longer holds for still-active records.
@@ -363,7 +398,12 @@ class CloudTasksExecutionBackend(BaseExecutionBackend):
         return True
 
     async def _reserve_delivery_name(
-        self, service: "QueueService", record: "QueuedTaskRecord", config: "CloudTasksExecutionConfig"
+        self,
+        service: "QueueService",
+        record: "QueuedTaskRecord",
+        config: "CloudTasksExecutionConfig",
+        *,
+        allow_any_backend: "bool" = False,
     ) -> "str | None":
         """Assign a fresh delivery name and persist it before anything is created.
 
@@ -372,6 +412,7 @@ class CloudTasksExecutionBackend(BaseExecutionBackend):
         """
         snapshot = replace(record)
         task_name = _delivery_name(config, snapshot)
+        expected_backend = snapshot.execution_backend if allow_any_backend else _BACKEND_NAME
         stored = await service.get_queue_backend().reserve_scheduled_execution_ref(
             snapshot.id,
             snapshot.execution_backend,
@@ -382,9 +423,9 @@ class CloudTasksExecutionBackend(BaseExecutionBackend):
         if stored is None:
             return None
         stored = replace(stored)
-        if not _same_attempt(stored, snapshot, task_name):
+        if not _same_attempt(stored, snapshot, task_name, expected_backend=expected_backend):
             return None
-        _validate_schedulable(stored)
+        _validate_schedulable(stored, allow_any_backend=allow_any_backend)
         return task_name
 
     async def _create_delivery(
@@ -395,6 +436,7 @@ class CloudTasksExecutionBackend(BaseExecutionBackend):
         task_name: "str",
         *,
         operation: "_DeliveryOperation",
+        allow_any_backend: "bool" = False,
     ) -> "str | None":
         """Create the named delivery on the queue.
 
@@ -412,18 +454,23 @@ class CloudTasksExecutionBackend(BaseExecutionBackend):
                 is committed, so the caller must not retry the enqueue.
         """
         snapshot = replace(record)
+        expected_backend = snapshot.execution_backend if allow_any_backend else _BACKEND_NAME
         try:
             client = await self._get_client()
             current = await service.get_queue_backend().get_task(snapshot.id)
-            if current is None or not _same_attempt(current, snapshot, task_name):
+            if current is None or not _same_attempt(current, snapshot, task_name, expected_backend=expected_backend):
                 return None
             current = replace(current)
-            _validate_schedulable(current)
+            _validate_schedulable(current, allow_any_backend=allow_any_backend)
             await client.create_task(
                 request=_create_task_request(config, current, task_name), timeout=config.api_timeout
             )
         except Exception as exc:
-            if _is_already_exists(exc) and await self._owns_delivery(service, snapshot, task_name):
+            if allow_any_backend and isinstance(exc, QueueConfigurationError):
+                raise
+            if _is_already_exists(exc) and await self._owns_delivery(
+                service, snapshot, task_name, expected_backend=expected_backend
+            ):
                 _record_outcome(service, snapshot, operation, operation.already_present)
                 return task_name
             await self._report_delivery_failure(service, snapshot, exc, operation=operation)
@@ -432,7 +479,14 @@ class CloudTasksExecutionBackend(BaseExecutionBackend):
         _record_outcome(service, snapshot, operation, operation.created)
         return task_name
 
-    async def _owns_delivery(self, service: "QueueService", record: "QueuedTaskRecord", task_name: "str") -> "bool":
+    async def _owns_delivery(
+        self,
+        service: "QueueService",
+        record: "QueuedTaskRecord",
+        task_name: "str",
+        *,
+        expected_backend: "str" = _BACKEND_NAME,
+    ) -> "bool":
         """Check the exact still-eligible attempt after an ambiguous provider result.
 
         Returns:
@@ -440,7 +494,7 @@ class CloudTasksExecutionBackend(BaseExecutionBackend):
         """
         snapshot = replace(record)
         current = await service.get_queue_backend().get_task(snapshot.id)
-        return current is not None and _same_attempt(current, snapshot, task_name)
+        return current is not None and _same_attempt(current, snapshot, task_name, expected_backend=expected_backend)
 
     async def _report_delivery_failure(
         self,
@@ -552,10 +606,16 @@ def _mark_dispatch_span_error(runtime: "QueueObservabilityRuntimeProtocol | None
                 logger.warning("Cloud Tasks dispatch span status failed")
 
 
-def _same_attempt(current: "QueuedTaskRecord", snapshot: "QueuedTaskRecord", reference: "str | None") -> "bool":
+def _same_attempt(
+    current: "QueuedTaskRecord",
+    snapshot: "QueuedTaskRecord",
+    reference: "str | None",
+    *,
+    expected_backend: "str" = _BACKEND_NAME,
+) -> "bool":
     return (
         current.id == snapshot.id
-        and current.execution_backend == snapshot.execution_backend == _BACKEND_NAME
+        and current.execution_backend == snapshot.execution_backend == expected_backend
         and current.retry_count == snapshot.retry_count
         and current.execution_ref == reference
         and current.status in _REPAIRABLE_STATUSES
@@ -563,7 +623,7 @@ def _same_attempt(current: "QueuedTaskRecord", snapshot: "QueuedTaskRecord", ref
     )
 
 
-def _validate_schedulable(record: "QueuedTaskRecord") -> "None":
+def _validate_schedulable(record: "QueuedTaskRecord", *, allow_any_backend: "bool" = False) -> "None":
     """Refuse a record Cloud Tasks would reject or silently never run.
 
     The enqueue path already checks both of these, but a recurrence computes its
@@ -574,7 +634,7 @@ def _validate_schedulable(record: "QueuedTaskRecord") -> "None":
         QueueConfigurationError: If the record names another backend or is due
             beyond the Cloud Tasks scheduling horizon.
     """
-    if record.execution_backend != _BACKEND_NAME:
+    if not allow_any_backend and record.execution_backend != _BACKEND_NAME:
         msg = (
             f"Task {record.id} names execution_backend={record.execution_backend!r}, which no worker "
             f"polls on a Cloud Tasks queue; it would never run."

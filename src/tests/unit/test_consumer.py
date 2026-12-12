@@ -771,3 +771,199 @@ async def test_consume_one_recovers_and_fails_stale_running_record_without_retri
 
     assert exit_code == TaskExitCode.SUCCESS
     assert result.status == "failed"
+
+
+@pytest.mark.parametrize("backend_kind", ["memory", "ephemeral"])
+async def test_consume_one_threaded_heartbeat_keeps_alive_and_closes_on_heartbeat_thread(backend_kind: "str") -> "None":
+    import threading
+    import time
+    from contextlib import nullcontext
+
+    from litestar_queues import QueueConfig, QueueService, beat, task
+    from litestar_queues.backends.ephemeral import EphemeralQueueBackend
+    from litestar_queues.backends.ephemeral.server import EphemeralServerContext
+    from litestar_queues.consumer import TaskExitCode, consume_one
+    from litestar_queues.task import clear_task_registry
+
+    clear_task_registry()
+    main_thread_ident = threading.get_ident()
+    call_threads: "list[tuple[str, int]]" = []
+
+    class _TrackedHeartbeater:
+        def __init__(self, inner: "Any") -> "None":
+            self._inner = inner
+
+        def touch_heartbeats(self, touches: "Sequence[HeartbeatTouch]") -> "HeartbeatTouchResult":
+            call_threads.append(("touch", threading.get_ident()))
+            return cast("HeartbeatTouchResult", self._inner.touch_heartbeats(touches))
+
+        def close(self) -> "None":
+            call_threads.append(("close", threading.get_ident()))
+            self._inner.close()
+
+    class _TrackedMemoryBackend(InMemoryQueueBackend):
+        def open_threaded_heartbeater(self) -> "Any":
+            return _TrackedHeartbeater(super().open_threaded_heartbeater())
+
+    class _TrackedEphemeralBackend(EphemeralQueueBackend):
+        def open_threaded_heartbeater(self) -> "Any":
+            return _TrackedHeartbeater(super().open_threaded_heartbeater())
+
+    @task("tasks.consumer_threaded_alive")
+    async def consumer_threaded_alive() -> "str":
+        beat("step-1")
+        time.sleep(0.18)  # noqa: ASYNC251 - intentionally block event loop to verify threaded heartbeat.
+        return "ok"
+
+    ctx = EphemeralServerContext(nonce="test-nonce") if backend_kind == "ephemeral" else nullcontext()
+    with ctx:
+        config = QueueConfig(
+            worker=WorkerConfig(placement="external", heartbeat_interval=0.03, threaded_heartbeat=True),
+            queue_backend=backend_kind,
+            execution_backend="cloudrun",
+        )
+        backend: "Any" = _TrackedEphemeralBackend(config) if backend_kind == "ephemeral" else _TrackedMemoryBackend()
+        async with QueueService(config, queue_backend=backend) as service:
+            result = await service.enqueue(consumer_threaded_alive.using(execution_backend="cloudrun"))
+            exit_code = await consume_one(service, result.id)
+            stored = await backend.get_task(result.id)
+
+    assert exit_code == TaskExitCode.SUCCESS
+    assert stored is not None
+    assert stored.status == "completed"
+    assert stored.heartbeat_at is None
+    assert stored.metadata.get("progress_detail") == "step-1"
+    touch_calls = [item for item in call_threads if item[0] == "touch"]
+    close_calls = [item for item in call_threads if item[0] == "close"]
+    assert len(touch_calls) >= 2
+    assert len(close_calls) == 1
+    assert call_threads[-1][0] == "close"
+    thread_idents = {tid for _, tid in call_threads}
+    assert len(thread_idents) == 1
+    assert main_thread_ident not in thread_idents
+
+
+async def test_consume_one_threaded_heartbeat_returns_claim_lost() -> "None":
+    import threading
+
+    from litestar_queues import QueueConfig, QueueService, task
+    from litestar_queues.consumer import TaskExitCode, consume_one
+    from litestar_queues.events import EventDeliveryConfig, InMemoryQueueEventSink, QueueEventsConfig
+    from litestar_queues.task import clear_task_registry
+
+    clear_task_registry()
+    started = asyncio.Event()
+    first_touch = threading.Event()
+    call_threads: "list[tuple[str, int]]" = []
+
+    @task("tasks.consumer_threaded_claim_lost")
+    async def consumer_threaded_claim_lost() -> "str":
+        started.set()
+        await asyncio.sleep(2.0)
+        return "unreachable"
+
+    class _TrackedClaimLostBackend(InMemoryQueueBackend):
+        def open_threaded_heartbeater(self) -> "Any":
+            inner = super().open_threaded_heartbeater()
+
+            class _TrackedHeartbeater:
+                def touch_heartbeats(self, touches: "Sequence[HeartbeatTouch]") -> "HeartbeatTouchResult":
+                    call_threads.append(("touch", threading.get_ident()))
+                    first_touch.set()
+                    return inner.touch_heartbeats(touches)
+
+                def close(self) -> "None":
+                    call_threads.append(("close", threading.get_ident()))
+                    inner.close()
+
+            return _TrackedHeartbeater()
+
+    queue_backend = _TrackedClaimLostBackend()
+    sink = InMemoryQueueEventSink()
+    config = QueueConfig(
+        worker=WorkerConfig(placement="external", heartbeat_interval=0.02, threaded_heartbeat=True),
+        queue_backend="memory",
+        execution_backend="cloudrun",
+        events=QueueEventsConfig(delivery=EventDeliveryConfig(sinks=(sink,))),
+    )
+    async with QueueService(config, queue_backend=queue_backend) as service:
+        result = await service.enqueue(consumer_threaded_claim_lost.using(execution_backend="cloudrun"))
+        runner = asyncio.create_task(consume_one(service, result.id))
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        await asyncio.wait_for(asyncio.to_thread(first_touch.wait, 2.0), timeout=2.5)
+        stored = await queue_backend.get_task(result.id)
+        assert stored is not None
+        stored.retry_count += 1
+
+        exit_code = await asyncio.wait_for(runner, timeout=2.0)
+
+    assert exit_code == TaskExitCode.CLAIM_LOST
+    claim_lost_events = [event for event in sink.events if event.type == "task.claim_lost"]
+    assert len(claim_lost_events) == 1
+    assert claim_lost_events[0].payload.get("phase") == "heartbeat"
+    assert call_threads[-1][0] == "close"
+    assert len({tid for _, tid in call_threads}) == 1
+
+
+async def test_consume_one_threaded_heartbeat_fails_fast_on_unsupported_backend() -> "None":
+    from litestar_queues import QueueConfig, QueueService, task
+    from litestar_queues.consumer import consume_one
+    from litestar_queues.exceptions import QueueConfigurationError
+    from litestar_queues.task import clear_task_registry
+
+    clear_task_registry()
+
+    @task("tasks.consumer_threaded_unsupported")
+    async def consumer_threaded_unsupported() -> "str":
+        return "ok"
+
+    class _UnsupportedBackend(InMemoryQueueBackend):
+        def open_threaded_heartbeater(self) -> "Any":
+            msg = "unsupported threaded heartbeater"
+            raise QueueConfigurationError(msg)
+
+    backend = _UnsupportedBackend()
+    async with QueueService(
+        QueueConfig(
+            worker=WorkerConfig(placement="external", threaded_heartbeat=True),
+            queue_backend="memory",
+            execution_backend="cloudrun",
+        ),
+        queue_backend=backend,
+    ) as service:
+        result = await service.enqueue(consumer_threaded_unsupported.using(execution_backend="cloudrun"))
+        with pytest.raises(QueueConfigurationError, match="unsupported threaded heartbeater"):
+            await consume_one(service, result.id)
+
+
+@pytest.mark.parametrize(("resident_only", "expected_count"), [(True, 1), (False, 2)])
+async def test_consume_one_resident_only_schedule_reschedule_behavior(
+    resident_only: "bool", expected_count: "int"
+) -> "None":
+    from datetime import datetime, timedelta
+
+    from litestar_queues import QueueConfig, QueueService, task
+    from litestar_queues.consumer import TaskExitCode, consume_one
+    from litestar_queues.task import clear_task_registry
+
+    clear_task_registry()
+
+    @task("tasks.consumer_scheduled_resident_check", interval=60, resident_only=resident_only)
+    async def scheduled_job() -> "str":
+        return "ok"
+
+    backend = InMemoryQueueBackend()
+    async with QueueService(
+        QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory", execution_backend="cloudrun"),
+        queue_backend=backend,
+    ) as service:
+        scheduled = await service.initialize_schedules(include_resident_only=True)
+        assert len(scheduled) == 1
+        stored = await backend.get_task(scheduled[0].id)
+        assert stored is not None
+        stored.scheduled_at = datetime.now(UTC) - timedelta(seconds=1)
+        exit_code = await consume_one(service, scheduled[0].id)
+        all_records = await service.list_tasks(task_name="tasks.consumer_scheduled_resident_check")
+
+    assert exit_code == TaskExitCode.SUCCESS
+    assert len(all_records.items) == expected_count

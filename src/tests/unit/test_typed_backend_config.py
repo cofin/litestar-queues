@@ -198,6 +198,89 @@ def test_worker_config_expiry_sweep_defaults_and_disable_contract() -> "None":
     assert WorkerConfig(expiry_check_interval=0.0).expiry_check_interval == 0.0
 
 
+def test_cloudrun_deferred_scheduler_accepts_cloudtasks_and_none() -> "None":
+    from litestar_queues.execution.cloudrun import CloudRunExecutionConfig
+
+    assert CloudRunExecutionConfig(project_id="test-project", job_name="worker").deferred_scheduler is None
+    assert (
+        CloudRunExecutionConfig(
+            project_id="test-project", job_name="worker", deferred_scheduler="cloudtasks"
+        ).deferred_scheduler
+        == "cloudtasks"
+    )
+
+
+@pytest.mark.parametrize("deferred_scheduler", ["pubsub", "sqs", "", True, 1])
+def test_cloudrun_deferred_scheduler_rejects_invalid_values(deferred_scheduler: "object") -> "None":
+    from litestar_queues.execution.cloudrun import CloudRunExecutionConfig
+
+    with pytest.raises(QueueConfigurationError, match="deferred_scheduler"):
+        CloudRunExecutionConfig(project_id="test-project", job_name="worker", deferred_scheduler=deferred_scheduler)  # type: ignore[arg-type]
+
+
+def test_queue_config_validates_cloudtasks_overflow_execution_backend_registration() -> "None":
+    from litestar_queues.execution.cloudrun import CloudRunExecutionConfig
+    from litestar_queues.execution.cloudtasks import CloudTasksExecutionConfig
+
+    cloudtasks_cfg = CloudTasksExecutionConfig(
+        project_id="test-project",
+        location="us-central1",
+        queue_id="default",
+        service_url="https://app.example.com",
+        service_account_email="tasks@test-project.iam.gserviceaccount.com",
+        trust_platform_auth=True,
+        overflow_execution_backend="cloudrun",
+    )
+
+    with pytest.raises(QueueConfigurationError, match="overflow_execution_backend"):
+        QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="redis", execution_backend=cloudtasks_cfg)
+
+    cloudrun_cfg = CloudRunExecutionConfig(project_id="test-project", job_name="heavy-worker")
+    config = QueueConfig(
+        worker=WorkerConfig(placement="external"),
+        queue_backend="redis",
+        execution_backend=cloudtasks_cfg,
+        execution_backends=(cloudrun_cfg,),
+    )
+    assert set(config.resolved_execution_backends()) == {"cloudtasks", "cloudrun"}
+
+
+def test_queue_config_validates_cloudrun_deferred_scheduler_registration() -> "None":
+    from litestar_queues.execution.cloudrun import CloudRunExecutionConfig
+    from litestar_queues.execution.cloudtasks import CloudTasksExecutionConfig
+
+    cloudrun_cfg = CloudRunExecutionConfig(
+        project_id="test-project", job_name="worker", deferred_scheduler="cloudtasks"
+    )
+
+    with pytest.raises(QueueConfigurationError, match="deferred_scheduler"):
+        QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="redis", execution_backend=cloudrun_cfg)
+
+    with pytest.raises(QueueConfigurationError, match="CloudTasksExecutionConfig"):
+        QueueConfig(
+            worker=WorkerConfig(placement="external"),
+            queue_backend="redis",
+            execution_backend=cloudrun_cfg,
+            execution_backends=("cloudtasks",),
+        )
+
+    cloudtasks_cfg = CloudTasksExecutionConfig(
+        project_id="test-project",
+        location="us-central1",
+        queue_id="default",
+        service_url="https://app.example.com",
+        service_account_email="tasks@test-project.iam.gserviceaccount.com",
+        trust_platform_auth=True,
+    )
+    config = QueueConfig(
+        worker=WorkerConfig(placement="external"),
+        queue_backend="redis",
+        execution_backend=cloudrun_cfg,
+        execution_backends=(cloudtasks_cfg,),
+    )
+    assert set(config.resolved_execution_backends()) == {"cloudrun", "cloudtasks"}
+
+
 def test_worker_config_rejects_negative_expiry_check_interval() -> "None":
     with pytest.raises(QueueConfigurationError, match=r"WorkerConfig\.expiry_check_interval"):
         WorkerConfig(expiry_check_interval=-1.0)

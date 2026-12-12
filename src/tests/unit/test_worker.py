@@ -2947,3 +2947,81 @@ async def test_worker_inherits_backend_terminal_ttl_when_terminal_retention_unse
     worker = Worker(service)
 
     assert worker._terminal_retention == timedelta(seconds=900.0)
+
+
+@pytest.mark.parametrize("threaded_heartbeat", [False, True])
+async def test_worker_preserves_unsealed_kwargs_across_assign_worker(threaded_heartbeat: "bool") -> "None":
+    import time
+
+    from litestar_queues.task import clear_task_registry
+
+    clear_task_registry()
+    observed: "list[str]" = []
+    threaded_touches: "list[int]" = []
+
+    class _SealProtector:
+        def __init__(self) -> "None":
+            self._counter = 0
+
+        def seal(self, task_name: "str", kwargs: "dict[str, Any]") -> "dict[str, Any]":
+            del task_name
+            self._counter += 1
+            return {"secret": f"sealed:{self._counter}:{kwargs['secret']}"}
+
+        def unseal(self, task_name: "str", kwargs: "dict[str, Any]") -> "dict[str, Any]":
+            del task_name
+            _, _, plaintext = str(kwargs["secret"]).split(":", 2)
+            return {"secret": plaintext}
+
+    @task("tasks.worker_protected_secret")
+    async def worker_protected_secret(secret: "str") -> "str":
+        observed.append(secret)
+        if threaded_heartbeat:
+            time.sleep(0.15)  # noqa: ASYNC251 - intentionally block event loop to verify threaded heartbeat.
+        return secret
+
+    class _TrackedInMemoryBackend(InMemoryQueueBackend):
+        def open_threaded_heartbeater(self) -> "Any":
+            inner = super().open_threaded_heartbeater()
+
+            class _TrackedHeartbeater:
+                def touch_heartbeats(self, touches: "Sequence[HeartbeatTouch]") -> "HeartbeatTouchResult":
+                    threaded_touches.append(len(touches))
+                    return inner.touch_heartbeats(touches)
+
+                def close(self) -> "None":
+                    inner.close()
+
+            return _TrackedHeartbeater()
+
+    backend = _TrackedInMemoryBackend()
+
+    config = QueueConfig(
+        queue_backend="memory",
+        execution_backend="local",
+        payload_protector=_SealProtector(),
+        worker=WorkerConfig(
+            placement="external",
+            poll_interval=0.01,
+            heartbeat_interval=0.03,
+            heartbeat_jitter_fraction=0.0,
+            threaded_heartbeat=threaded_heartbeat,
+        ),
+    )
+    async with QueueService(config, queue_backend=backend) as service:
+        worker = Worker(service)
+        assert worker._heartbeat_manager._threaded is threaded_heartbeat
+        result = await service.enqueue(worker_protected_secret, secret="top-secret")
+        assert await worker.run_once() == 1
+        await result.wait(timeout=2.0, poll_interval=0.01)
+        stored = await backend.get_task(result.id)
+
+    assert observed == ["top-secret"]
+    assert result.status == "completed"
+    assert result.result == "top-secret"
+    assert stored is not None
+    assert stored.kwargs == {"secret": "sealed:1:top-secret"}
+    if threaded_heartbeat:
+        assert len(threaded_touches) >= 2
+    else:
+        assert threaded_touches == []

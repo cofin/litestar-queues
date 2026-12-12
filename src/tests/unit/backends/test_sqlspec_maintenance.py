@@ -1,14 +1,19 @@
 """Unit tests for SQLSpec maintenance table naming and ownership fencing."""
 
+import asyncio
+import importlib
 from contextlib import asynccontextmanager
+from datetime import timedelta
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import Mock
 
 import pytest
 
 pytest.importorskip("sqlspec")
 
+from sqlspec import SQLSpec
+from sqlspec.adapters.aiosqlite import AiosqliteConfig
 from sqlspec.adapters.asyncpg import AsyncpgConfig
 from sqlspec.adapters.cockroach_asyncpg import CockroachAsyncpgConfig
 from sqlspec.adapters.oracledb import OracleAsyncConfig
@@ -18,24 +23,30 @@ from sqlspec.adapters.spanner import SpannerSyncConfig
 from sqlspec.adapters.sqlite import SqliteConfig
 from sqlspec.migrations import SchemaTarget
 
+from litestar_queues.backends.sqlspec import SQLSpecBackendConfig, SQLSpecQueueBackend
 from litestar_queues.backends.sqlspec.extension import QUEUE_EXTENSION_NAME
 from litestar_queues.backends.sqlspec.maintenance import (
     SpannerMaintenanceStore,
+    SQLSpecMaintenanceStore,
+    advisory_lock_keys,
     create_maintenance_store,
     resolve_maintenance_table_name,
 )
+from litestar_queues.backends.sqlspec.migrations.reconcile import _resolve_stores
 from litestar_queues.backends.sqlspec.reservation import (
     SpannerQueueReservationStore,
     create_task_reservation_store,
     resolve_task_reservation_table_name,
 )
 from litestar_queues.backends.sqlspec.schema import maintenance_table_name_for, task_reservation_table_name_for
+from litestar_queues.exceptions import QueueConfigurationError
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
     from pathlib import Path
 
     from pytest import MonkeyPatch
+    from sqlspec.migrations.context import MigrationContext
 
 _MAX_IDENTIFIER_LENGTH = 63
 
@@ -367,3 +378,183 @@ def test_companion_stores_manage_schema_false(store_kind: "str", config_factory:
     assert store.create_table_statement() == ""
     assert store.companion_indexes() == ()
     assert store.create_statements() == []
+
+
+@pytest.mark.anyio
+async def test_migration_0001_skips_maintenance_table_when_advisory_lock() -> "None":
+    migration = importlib.import_module("litestar_queues.backends.sqlspec.migrations.0001_create_queue_tasks")
+    config = AsyncpgConfig(
+        connection_config={"dsn": "postgresql://localhost/db"},
+        extension_config={QUEUE_EXTENSION_NAME: {"maintenance_coordination": "advisory_lock"}},
+    )
+    context = cast("MigrationContext", SimpleNamespace(config=config))
+
+    up_statements = await migration.up(context)
+    down_statements = await migration.down(context)
+
+    assert any("queue_task" in statement for statement in up_statements)
+    assert any("queue_task_reservation" in statement for statement in up_statements)
+    assert not any("queue_maintenance" in statement for statement in up_statements)
+    assert not any("queue_maintenance" in statement for statement in down_statements)
+
+
+@pytest.mark.parametrize(("coordination", "expect_maintenance_store"), [("table", True), ("advisory_lock", False)])
+def test_reconcile_resolve_stores_respects_maintenance_coordination(
+    coordination: "str", expect_maintenance_store: "bool"
+) -> "None":
+    config = AsyncpgConfig(
+        connection_config={"dsn": "postgresql://localhost/db"},
+        extension_config={QUEUE_EXTENSION_NAME: {"maintenance_coordination": coordination}},
+    )
+    context = cast("MigrationContext", SimpleNamespace(config=config, extension_config={}))
+
+    stores = _resolve_stores(context, config)
+    has_maintenance = any(isinstance(store, SQLSpecMaintenanceStore) for store in stores)
+
+    assert has_maintenance is expect_maintenance_store
+
+
+def test_advisory_lock_keys_returns_deterministic_signed_int32_pair() -> "None":
+    first = advisory_lock_keys("litestar_queues", "sweep")
+    second = advisory_lock_keys("litestar_queues", "sweep")
+    other_ns = advisory_lock_keys("other_app", "sweep")
+    other_name = advisory_lock_keys("litestar_queues", "cleanup")
+
+    assert first == second
+    assert len(first) == 2
+    assert all(-(2**31) <= key < 2**31 for key in first)
+    assert first != other_ns
+    assert first != other_name
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "config_factory",
+    [
+        pytest.param(_sqlite_config, id="sqlite"),
+        pytest.param(lambda: AiosqliteConfig(connection_config={"database": ":memory:"}), id="aiosqlite"),
+        pytest.param(_cockroach_config, id="cockroach_asyncpg"),
+    ],
+)
+async def test_backend_open_rejects_advisory_lock_on_unsupported_adapters(
+    config_factory: "Callable[[], Any]",
+) -> "None":
+    manager = SQLSpec()
+    manager.add_config(config_factory())
+    backend = SQLSpecQueueBackend(
+        backend_config=SQLSpecBackendConfig(sqlspec=manager, maintenance_coordination="advisory_lock")
+    )
+
+    with pytest.raises(QueueConfigurationError, match="asyncpg, psqlpy, psycopg"):
+        await backend.open()
+
+
+@pytest.mark.anyio
+async def test_advisory_lock_collect_driver_stores_excludes_maintenance_store() -> "None":
+    config = AsyncpgConfig(connection_config={"dsn": "postgresql://localhost/db"})
+    backend = SQLSpecQueueBackend(
+        backend_config=SQLSpecBackendConfig(sqlspec_config=config, maintenance_coordination="advisory_lock")
+    )
+    queue_store = backend._get_store()
+
+    stores = await backend._collect_driver_stores(cast("Any", config), queue_store)
+
+    assert not any(isinstance(store, SQLSpecMaintenanceStore) for store in stores)
+
+
+@pytest.mark.anyio
+async def test_advisory_lock_runtime_lifecycle_ttl_expiry_and_close() -> "None":
+    pg_config = AsyncpgConfig(connection_config={"dsn": "postgresql://localhost/db"})
+    held_keys: set[tuple[int, int]] = set()
+    active_sessions = 0
+    closed_pools = 0
+
+    class FakeDataDictionary:
+        async def get_feature_flag(self, _driver: "Any", flag: "str") -> "bool":
+            return flag in {"supports_for_update", "supports_skip_locked"}
+
+    class FakeDriver:
+        data_dictionary = FakeDataDictionary()
+
+        def __init__(self) -> "None":
+            self.session_held: set[tuple[int, int]] = set()
+            self.committed = 0
+
+        async def select(self, statement: "Any", parameters: "dict[str, Any]") -> "list[dict[str, Any]]":
+            key = (int(parameters["classid"]), int(parameters["objid"]))
+            if "pg_try_advisory_lock" in str(statement):
+                if key in held_keys:
+                    return [{"acquired": False}]
+                held_keys.add(key)
+                self.session_held.add(key)
+                return [{"acquired": True}]
+            if "pg_advisory_unlock" in str(statement):
+                if key in self.session_held:
+                    self.session_held.remove(key)
+                    held_keys.discard(key)
+                    return [{"released": True}]
+                return [{"released": False}]
+            raise AssertionError(statement)
+
+        async def commit(self) -> "None":
+            self.committed += 1
+
+        async def rollback(self) -> "None":
+            return None
+
+        def _connection_in_transaction(self) -> "bool":
+            return True
+
+    class FakeSQLSpec:
+        def __init__(self) -> "None":
+            self.configs = {0: pg_config}
+
+        @asynccontextmanager
+        async def provide_session(self, _config: "Any") -> "AsyncIterator[FakeDriver]":
+            nonlocal active_sessions
+            active_sessions += 1
+            driver = FakeDriver()
+            try:
+                yield driver
+            finally:
+                for key in driver.session_held:
+                    held_keys.discard(key)
+                active_sessions -= 1
+
+        async def close_all_pools(self) -> "None":
+            nonlocal closed_pools
+            closed_pools += 1
+
+    backend = SQLSpecQueueBackend(
+        backend_config=SQLSpecBackendConfig(
+            sqlspec=cast("Any", FakeSQLSpec()),
+            sqlspec_config=pg_config,
+            maintenance_coordination="advisory_lock",
+            worker_wakeups=None,
+        )
+    )
+    await backend.open()
+    try:
+        assert await backend.acquire_maintenance("sweep", "tok-a", ttl=timedelta(seconds=30)) is True
+        assert active_sessions == 1
+        assert await backend.acquire_maintenance("sweep", "tok-b", ttl=timedelta(seconds=30)) is False
+        assert await backend.release_maintenance("sweep", "tok-wrong") is False
+        assert active_sessions == 1
+        assert await backend.release_maintenance("sweep", "tok-a") is True
+        assert active_sessions == 0
+        assert held_keys == set()
+
+        assert await backend.acquire_worker_lock("worker-pass", ttl=timedelta(milliseconds=40)) is True
+        assert active_sessions == 1
+        await asyncio.sleep(0.08)
+        assert active_sessions == 0
+        assert held_keys == set()
+
+        assert await backend.acquire_maintenance("close-cleanup", "tok-c", ttl=timedelta(seconds=30)) is True
+        assert active_sessions == 1
+    finally:
+        await backend.close()
+
+    assert active_sessions == 0
+    assert held_keys == set()
+    assert closed_pools == 0

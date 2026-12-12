@@ -19,6 +19,7 @@ A `@task` may specify either `interval` or `cron` (specifying both raises `Value
 | `timezone` | `str` | `"UTC"` | IANA timezone name (via `zoneinfo.ZoneInfo`) used to evaluate `cron` expressions |
 | `initial_delay` | `timedelta \| int \| float` | `0` | Delay applied before the first `interval` occurrence when schedules are initialized |
 | `jitter` | `timedelta \| int \| float` | `0` | Maximum random positive offset added to each computed next-run timestamp |
+| `resident_only` | `bool` | `False` | When `True`, restricts schedule initialization, assertion, and rescheduling to resident workers |
 
 ### Five-Field Cron Grammar
 
@@ -46,3 +47,19 @@ Each scheduled occurrence snapshots `@task(..., retries=...)` into `QueuedTaskRe
 ## Scale-to-Zero & External Schedule Reassertion
 
 In serverless deployments (`WorkerConfig(placement="external")` with Cloud Tasks or Cloud Run Jobs) where no long-lived worker process is running, trigger schedule assertion periodically through [`QueueMaintenanceService`](../execution/maintenance.md) (`litestar queues run-maintenance --phase schedules` or the signed HTTP maintenance endpoint). `QueueService.reassert_schedules()` creates any missing `scheduled:<task-name>` occurrences and repairs external transport dispatch references.
+
+## Resident-Only Schedules
+
+Set `resident_only=True` on `@task(...)` or [`ScheduleConfig`](../reference/tasks-and-models.md#litestar_queues.task.ScheduleConfig) when a recurring schedule should only be managed and rescheduled by long-lived resident workers:
+
+```python
+from litestar_queues import task
+
+
+@task(cron="*/5 * * * *", resident_only=True)
+async def refresh_local_cache() -> None:
+    ...
+```
+
+- **Resident Workers (`placement="server"` / `"asgi"`)**: Initialize `resident_only=True` schedules on startup, execute due occurrences, and enqueue the next occurrence when an attempt completes or exhausts retries.
+- **Non-Resident Paths**: Application lifespans configured with `WorkerConfig(placement="external")`, [`QueueMaintenanceService`](../execution/maintenance.md), and single-shot consumers (`consume_one` / `run_task`) skip `resident_only=True` schedules so external maintenance sweeps and single-task invocations do not create or advance resident-only work.

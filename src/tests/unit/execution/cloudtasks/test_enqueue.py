@@ -16,7 +16,7 @@ carrying the delivery name repair will look for.
 import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID
 
 import pytest
@@ -386,3 +386,80 @@ async def test_a_deduplicated_enqueue_creates_no_second_delivery(harness: "Calla
 
     assert second.id == first.id
     assert len(live.client.create_calls) == 1
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        (None, 3600.0, None, None, "cloudrun", "default-job"),
+        (3600.0, None, None, timedelta(days=45), "cloudrun", "default-job"),
+        (None, 60.0, "heavy", None, "cloudrun", "default-job"),
+        (None, 60.0, "gpu", None, "cloudrun", "gpu-job"),
+        (None, 60.0, None, None, "cloudtasks", None),
+    ],
+)
+async def test_cloudtasks_overflow_routing_dispatches_and_preserves_timeout(
+    shared_storage: "str",
+    cloud_tasks_config: "Callable[..., CloudTasksExecutionConfig]",
+    case: "tuple[float | None, float | None, str | None, timedelta | None, str, str | None]",
+) -> "None":
+    task_timeout, enqueue_timeout, execution_profile, run_after, expected_backend, expected_job = case
+    from litestar_queues.execution.cloudrun import CloudRunExecutionBackend, CloudRunExecutionConfig
+    from litestar_queues.execution.cloudtasks import CloudTasksExecutionBackend
+    from tests.unit.execution.cloudtasks._fakes import FakeCloudTasksClient
+
+    class _FakeOperation:
+        def __init__(self, ref: "str") -> "None":
+            self.metadata = {"name": ref}
+
+    class _FakeJobsClient:
+        def __init__(self) -> "None":
+            self.requests: "list[dict[str, Any]]" = []
+
+        async def run_job(self, *, request: "dict[str, Any]") -> "_FakeOperation":
+            self.requests.append(request)
+            return _FakeOperation(
+                f"projects/example-project/locations/us-central1/jobs/overflow/executions/exec-{len(self.requests)}"
+            )
+
+    @task("cloudtasks.overflow_probe", timeout=task_timeout)
+    async def overflow_probe() -> "None":
+        return None
+
+    cloudtasks_cfg = cloud_tasks_config(overflow_execution_backend="cloudrun", overflow_profiles=("heavy",))
+    cloudrun_cfg = CloudRunExecutionConfig(
+        project_id="example-project", job_name="default-job", profiles={"gpu": "gpu-job"}
+    )
+    tasks_client = FakeCloudTasksClient()
+    jobs_client = _FakeJobsClient()
+    cloudtasks_backend = CloudTasksExecutionBackend(execution_config=cloudtasks_cfg, client=tasks_client)
+    cloudrun_backend = CloudRunExecutionBackend(execution_config=cloudrun_cfg, jobs_client=cast("Any", jobs_client))
+
+    queue_config = QueueConfig(
+        queue_backend=shared_storage,
+        execution_backend=cloudtasks_cfg,
+        execution_backends=(cloudrun_cfg,),
+        worker=WorkerConfig(placement="external"),
+    )
+    async with QueueService(queue_config, execution_backend=cloudtasks_backend) as service:
+        service._execution_backends["cloudrun"] = cloudrun_backend
+        result = await service.enqueue(
+            overflow_probe, timeout=enqueue_timeout, execution_profile=execution_profile, run_after=run_after
+        )
+
+    assert result.record is not None
+    assert result.record.execution_backend == expected_backend
+    expected_timeout = enqueue_timeout if enqueue_timeout is not None else task_timeout
+    if expected_backend == "cloudrun":
+        assert tasks_client.create_calls == []
+        if expected_timeout is not None:
+            assert result.record.metadata["timeout"] == expected_timeout
+        if run_after is None:
+            assert len(jobs_client.requests) == 1
+            assert expected_job is not None
+            assert jobs_client.requests[0]["name"].endswith(f"/jobs/{expected_job}")
+        else:
+            assert jobs_client.requests == []
+    else:
+        assert len(tasks_client.create_calls) == 1
+        assert jobs_client.requests == []

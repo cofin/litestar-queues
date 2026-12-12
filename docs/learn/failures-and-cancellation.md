@@ -69,6 +69,29 @@ Long-running tasks that perform multi-step I/O or batch processing can inspect [
 - **`context.raise_if_cancelled()`**: Synchronously raises `JobCancelledError` (or `asyncio.CancelledError` on claim loss) at a safe checkpoint.
 - **`await context.wait_cancelled()`**: Coroutine that suspends until cancellation is signalled, useful inside `asyncio.wait(..., return_when=FIRST_COMPLETED)` races.
 
+## Final Failure Hooks
+
+Pass `on_final_failure` to [`@task`](../reference/tasks-and-models.md#litestar_queues.task.task), [`Task`](../reference/tasks-and-models.md#litestar_queues.task.Task), or `Task.using(on_final_failure=...)` to run a callback when a task reaches a permanent `failed` state:
+
+```python
+from litestar_queues import task
+from litestar_queues.models import QueuedTaskRecord
+
+
+async def notify_dead_letter(record: QueuedTaskRecord, exc: BaseException) -> None:
+    print(f"Task {record.task_name} ({record.id}) failed permanently: {exc}")
+
+
+@task(retries=3, on_final_failure=notify_dead_letter)
+async def charge_invoice(invoice_id: str) -> None:
+    ...
+```
+
+`FinalFailureHandler` accepts `(record: QueuedTaskRecord, exc: BaseException)` and supports both synchronous and asynchronous callables (synchronous hooks run in the service thread pool):
+
+- **Trigger Semantics**: Runs once after `QueueService` persists `status == "failed"`, either because `NonRetryableError` (`non_retryable()`) bypassed retries or because all retry attempts were exhausted. It is not called when retries remain (`status` transitions to `pending` or `scheduled`), on `JobCancelledError` / `cancel_task()`, or on claim loss. (Stale-claim timeouts that exhaust retries invoke `on_stale_failure` instead.)
+- **Error Isolation**: Exceptions raised by `on_final_failure` are caught and logged as warnings so a failing callback never alters the persisted `failed` record or interrupts the worker.
+
 ## Sanitizing Persisted Error Messages
 
 To strip sensitive tokens or format tracebacks before exceptions are persisted to `QueuedTaskRecord.error` and emitted in `task.failed` events, configure `QueueConfig.error_sanitizer`:

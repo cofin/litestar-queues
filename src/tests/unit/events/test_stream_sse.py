@@ -1,13 +1,14 @@
 import asyncio
 import json
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import pytest
 from litestar import Litestar
 from litestar.connection import ASGIConnection
 from litestar.exceptions import PermissionDeniedException
 from litestar.handlers.base import BaseRouteHandler
+from litestar.response import ServerSentEvent
 from litestar.routes import HTTPRoute
 from litestar.testing import create_test_client
 
@@ -22,6 +23,30 @@ if TYPE_CHECKING:
     from litestar.handlers.http_handlers import HTTPRouteHandler
 
 pytestmark = pytest.mark.anyio
+
+
+@pytest.mark.parametrize(
+    ("scope", "path"),
+    [
+        ("task", "/sse/tasks/{task_id:str}"),
+        ("queue", "/sse/queues/{queue:str}"),
+        ("worker", "/sse/workers/{worker_id:str}"),
+        ("global", "/sse/global"),
+        ("custom", "/sse/custom/{scope_key:str}"),
+    ],
+)
+async def test_sse_handlers_annotate_server_sent_event_return_type(
+    scope: Literal["task", "queue", "worker", "global", "custom"], path: str
+) -> None:
+    router = _build_stream_router(
+        QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory"),
+        EventStreamConfig(scopes={scope}, transports={"sse"}),
+    )
+
+    handler = _sse_handler(router, path)
+
+    assert handler.parsed_fn_signature.return_type.is_subclass_of(ServerSentEvent) is True
+    assert handler.media_type == "text/event-stream"
 
 
 async def test_sse_endpoint_registered_for_scopes() -> None:

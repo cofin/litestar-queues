@@ -5,6 +5,8 @@ from datetime import UTC
 from inspect import signature
 from pathlib import Path
 
+import pytest
+
 
 def test_public_exports() -> "None":
     """Test that the package exposes the public queue API.
@@ -68,6 +70,7 @@ def test_public_exports() -> "None":
         "EventStreamConfig",
         "ExecutionBackendConfig",
         "ExecutionBackendConfigProtocol",
+        "FinalFailureHandler",
         "HeartbeatTouch",
         "HeartbeatTouchResult",
         "ImmediateExecutionBackend",
@@ -85,6 +88,7 @@ def test_public_exports() -> "None":
         "StaleTaskRecoveryResult",
         "Task",
         "TaskExitCode",
+        "TaskPayloadProtector",
         "TaskResult",
         "TaskReservation",
         "Worker",
@@ -464,6 +468,21 @@ def test_public_typing_facade_exports_optional_observability_types() -> "None":
     assert not hasattr(queue_typing, "Span")
 
 
+def test_public_typing_facade_exports_asyncapi_shims() -> "None":
+    """AsyncAPI shims live on litestar_queues.typing without leaking to package root."""
+    import litestar_queues
+    from litestar_queues import typing as queue_typing
+
+    assert "ASYNCAPI_INSTALLED" in queue_typing.__all__
+    assert "asyncapi_message" in queue_typing.__all__
+    assert isinstance(queue_typing.ASYNCAPI_INSTALLED, bool)
+    assert callable(queue_typing.asyncapi_message)
+    assert "ASYNCAPI_INSTALLED" not in litestar_queues.__all__
+    assert "asyncapi_message" not in litestar_queues.__all__
+    assert not hasattr(litestar_queues, "ASYNCAPI_INSTALLED")
+    assert not hasattr(litestar_queues, "asyncapi_message")
+
+
 def test_observability_optional_extras_are_declared() -> "None":
     """OpenTelemetry and Prometheus stay optional package extras."""
     pyproject = tomllib.loads(Path("pyproject.toml").read_text())
@@ -580,3 +599,46 @@ def test_public_cli_facade_reexports_click_commands() -> "None":
     assert set(cli.__all__) == expected
     for name in expected:
         assert getattr(cli, name) is getattr(_cli, name)
+
+
+def test_issue_217_public_exports_and_protector_protocol() -> "None":
+    import litestar_queues
+    from litestar_queues import FinalFailureHandler, QueueConfig, TaskPayloadProtector
+    from litestar_queues.exceptions import QueueConfigurationError
+
+    assert FinalFailureHandler is not None
+    assert TaskPayloadProtector is not None
+    assert "FinalFailureHandler" in litestar_queues.__all__
+    assert "TaskPayloadProtector" in litestar_queues.__all__
+
+    class _ValidProtector:
+        def seal(self, task_name: "str", kwargs: "dict[str, object]") -> "dict[str, object]":
+            return {**kwargs, "task": task_name}
+
+        def unseal(self, task_name: "str", kwargs: "dict[str, object]") -> "dict[str, object]":
+            del task_name
+            return dict(kwargs)
+
+    protector = _ValidProtector()
+    assert isinstance(protector, TaskPayloadProtector)
+    assert not isinstance(object(), TaskPayloadProtector)
+    assert QueueConfig(payload_protector=protector).payload_protector is protector
+
+    with pytest.raises(QueueConfigurationError, match="payload_protector"):
+        QueueConfig(payload_protector=object())  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("threaded_heartbeat", [False, True])
+def test_worker_config_threaded_heartbeat_accepts_booleans(threaded_heartbeat: "bool") -> "None":
+    from litestar_queues import WorkerConfig
+
+    assert WorkerConfig(threaded_heartbeat=threaded_heartbeat).threaded_heartbeat is threaded_heartbeat
+
+
+@pytest.mark.parametrize("invalid_value", ["yes", 1, None])
+def test_worker_config_threaded_heartbeat_rejects_non_booleans(invalid_value: "object") -> "None":
+    from litestar_queues import WorkerConfig
+    from litestar_queues.exceptions import QueueConfigurationError
+
+    with pytest.raises(QueueConfigurationError, match="threaded_heartbeat"):
+        WorkerConfig(threaded_heartbeat=invalid_value)  # type: ignore[arg-type]

@@ -26,8 +26,10 @@ stored payload and argument-based uniqueness.
 --8<-- "docs/examples/learn/dishka_dependency_injection.py"
 ```
 
-`POST /greet/Ada` returns a task ID. The worker resolves `Greeting` in the
-attempt scope and records `Hello, Ada` as the task result.
+`POST /greet/Ada` returns a task ID. `QueuePlugin` binds
+`app.state.dishka_container` automatically at startup when `setup_dishka` is
+configured, and unbinds it on shutdown. The worker resolves `Greeting` in a
+fresh `Scope.REQUEST` per attempt and records `Hello, Ada` as the task result.
 
 Register `QueueServiceProvider(queue_plugin)` to inject `QueueService` or
 `QueueEventProducer` into Dishka-resolved services, HTTP handlers, and tasks.
@@ -36,12 +38,14 @@ its running service lifecycle. Helpers can also use
 `get_current_task_container()` and `get_current_app_container()` from
 `litestar_queues.integrations.dishka` during an attempt.
 
-For server or external workers that build their own container, use
+Call `dependencies.bind(container)` only when you manage a container outside
+`setup_dishka` or want to override `app.state.dishka_container`. For server or
+external workers that build their own container, use
 `DishkaTaskDependencyProvider(container_factory=make_container)`. The factory
-runs in the worker process on the first task attempt. The provider closes a
-factory-created root during queue shutdown. A root supplied through `bind()`
-belongs to the application. Keep it open until the queue service has stopped.
-Use shared queue storage for separate worker processes.
+runs in the worker process on the first task attempt, and the provider closes a
+factory-created root during queue shutdown. Keep a borrowed root open until the
+queue service has stopped, and use shared queue storage for separate worker
+processes.
 
 The `litestar-autowire` integration named `queues` discovers task modules.
 Configure the task dependency provider on `QueuePlugin`. Autowire's `dishka`
