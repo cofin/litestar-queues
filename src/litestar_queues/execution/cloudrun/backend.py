@@ -22,6 +22,7 @@ from litestar_queues.execution.base import (
     _queue_observability_attributes,
 )
 from litestar_queues.execution.cloudrun.config import CloudRunExecutionConfig, _execution_config_from_queue_config
+from litestar_queues.execution.cloudtasks.config import CLOUD_TASKS_MAX_SCHEDULE_HORIZON
 
 if TYPE_CHECKING:
     from litestar_queues.config import QueueConfig
@@ -107,14 +108,17 @@ class CloudRunExecutionBackend(BaseExecutionBackend):
         return self._execution_config
 
     async def schedule(self, service: "QueueService", record: "QueuedTaskRecord") -> "str | None":
-        """Dispatch a due persisted record to Cloud Run Jobs on enqueue.
+        """Dispatch a due persisted record to Cloud Run Jobs or schedule a deferred wakeup.
 
-        Delayed records (`scheduled_at > now`) remain persisted with
-        `execution_ref=None` until `repair()` dispatches them once due.
+        Delayed records (`scheduled_at > now`) within the Cloud Tasks 30-day
+        horizon delegate to Cloud Tasks when ``deferred_scheduler == 'cloudtasks'``
+        and reuse existing wakeup refs. Records beyond the horizon or without a
+        deferred scheduler remain persisted with ``execution_ref=None`` until
+        ``repair()`` schedules or dispatches them.
 
         Returns:
-            The Cloud Run execution reference when dispatched immediately, or
-            `None` when deferred or ineligible.
+            The Cloud Run execution or Cloud Tasks wakeup reference, or
+            ``None`` when deferred or ineligible.
         """
         if not self.schedules_on_enqueue:
             return None
@@ -122,18 +126,43 @@ class CloudRunExecutionBackend(BaseExecutionBackend):
         current = await queue_backend.get_task(record.id)
         if current is None or current.status not in {"pending", "scheduled"}:
             return None
+        now = datetime.now(UTC)
+        scheduled_at = _normalize_utc(current.scheduled_at)
+        if scheduled_at is not None and scheduled_at > now:
+            if self.execution_config.deferred_scheduler == "cloudtasks" and _within_cloudtasks_horizon(
+                scheduled_at, now
+            ):
+                if current.execution_ref is not None and current.execution_ref.startswith(
+                    EXTERNAL_DISPATCH_RESERVATION_PREFIX
+                ):
+                    return None
+                if current.execution_ref is not None and not _is_cloudtasks_wakeup_ref(current.execution_ref):
+                    current = await queue_backend.clear_execution_ref(
+                        current.id, current.retry_count, current.execution_ref
+                    )
+                    if current is None:
+                        return None
+                cloudtasks = service.get_execution_backend("cloudtasks")
+                return cast("str | None", await cast("Any", cloudtasks).schedule_deferred_wakeup(service, current))
+            if current.execution_ref is not None and not current.execution_ref.startswith(
+                EXTERNAL_DISPATCH_RESERVATION_PREFIX
+            ):
+                current = await queue_backend.clear_execution_ref(
+                    current.id, current.retry_count, current.execution_ref
+                )
+                if current is None:
+                    return None
+            return None
         if current.execution_ref is not None and not current.execution_ref.startswith(
             EXTERNAL_DISPATCH_RESERVATION_PREFIX
         ):
             current = await queue_backend.clear_execution_ref(current.id, current.retry_count, current.execution_ref)
             if current is None:
                 return None
-        if current.scheduled_at is not None and current.scheduled_at > datetime.now(UTC):
-            return None
         return await self.dispatch(service, current)
 
     async def repair(self, service: "QueueService", *, limit: "int") -> "DispatchRepairResult":
-        """Dispatch due Cloud Run candidates that have no active execution reference.
+        """Dispatch due Cloud Run candidates and schedule eligible deferred wakeups.
 
         Returns:
             Counts of examined, dispatched, failed, and unchanged candidates.
@@ -152,39 +181,13 @@ class CloudRunExecutionBackend(BaseExecutionBackend):
         unchanged = page.examined - len(page.records)
         now = datetime.now(UTC)
         for candidate in page.records:
-            current = await queue_backend.get_task(candidate.id)
-            if current is None or current.status not in {"pending", "scheduled"}:
-                unchanged += 1
-                continue
-            if (
-                current.execution_ref is not None
-                and current.execution_ref.startswith(EXTERNAL_DISPATCH_RESERVATION_PREFIX)
-                and _dispatch_reservation_is_stale(current.execution_ref)
-            ):
-                current = await queue_backend.release_external_dispatch(
-                    current.id,
-                    current.execution_ref,
-                    current.execution_backend,
-                    execution_profile=current.execution_profile,
-                )
-                if current is None:
-                    unchanged += 1
-                    continue
-            if current.execution_ref is not None:
-                unchanged += 1
-                continue
-            if current.scheduled_at is not None and current.scheduled_at > now:
-                unchanged += 1
-                continue
-            try:
-                execution_ref = await self.dispatch(service, current)
-            except Exception:
+            outcome = await self._repair_candidate(service, queue_backend, candidate, now)
+            if outcome == "changed":
+                changed += 1
+            elif outcome == "failed":
                 failed += 1
             else:
-                if execution_ref is not None:
-                    changed += 1
-                else:
-                    unchanged += 1
+                unchanged += 1
         return DispatchRepairResult(
             examined=page.examined,
             changed=changed,
@@ -192,6 +195,51 @@ class CloudRunExecutionBackend(BaseExecutionBackend):
             unchanged=unchanged,
             limit_reached=page.limit_reached,
         )
+
+    async def _repair_candidate(
+        self, service: "QueueService", queue_backend: "Any", candidate: "QueuedTaskRecord", now: "datetime"
+    ) -> "str":
+        """Attempt deferred wakeup scheduling or due dispatch for one repair candidate.
+
+        Returns:
+            ``'changed'``, ``'failed'``, or ``'unchanged'``.
+        """
+        current = await queue_backend.get_task(candidate.id)
+        if current is None or current.status not in {"pending", "scheduled"}:
+            return "unchanged"
+        if (
+            current.execution_ref is not None
+            and current.execution_ref.startswith(EXTERNAL_DISPATCH_RESERVATION_PREFIX)
+            and _dispatch_reservation_is_stale(current.execution_ref)
+        ):
+            current = await queue_backend.release_external_dispatch(
+                current.id,
+                current.execution_ref,
+                current.execution_backend,
+                execution_profile=current.execution_profile,
+            )
+            if current is None:
+                return "unchanged"
+        if current.execution_ref is not None:
+            return "unchanged"
+        scheduled_at = _normalize_utc(current.scheduled_at)
+        if scheduled_at is not None and scheduled_at > now:
+            if not (
+                self.execution_config.deferred_scheduler == "cloudtasks"
+                and _within_cloudtasks_horizon(scheduled_at, now)
+            ):
+                return "unchanged"
+            try:
+                cloudtasks = service.get_execution_backend("cloudtasks")
+                execution_ref = await cast("Any", cloudtasks).schedule_deferred_wakeup(service, current)
+            except Exception:
+                return "failed"
+            return "changed" if execution_ref is not None else "unchanged"
+        try:
+            execution_ref = await self.dispatch(service, current)
+        except Exception:
+            return "failed"
+        return "changed" if execution_ref is not None else "unchanged"
 
     async def execute(
         self, service: "QueueService", record: "QueuedTaskRecord", *, worker_id: "str | None" = None
@@ -306,7 +354,7 @@ class CloudRunExecutionBackend(BaseExecutionBackend):
         return execution_ref
 
     async def cancel_execution(self, service: "QueueService", record: "QueuedTaskRecord") -> "ExecutionCancelResult":
-        """Cancel the Cloud Run execution backing this record's attempt.
+        """Cancel the Cloud Run execution or deferred Cloud Tasks wakeup backing this attempt.
 
         Returns:
             The provider's answer, mapped to the shared cancellation contract.
@@ -314,7 +362,8 @@ class CloudRunExecutionBackend(BaseExecutionBackend):
         execution_ref = record.execution_ref
         if execution_ref is None or execution_ref.startswith(EXTERNAL_DISPATCH_RESERVATION_PREFIX):
             return ExecutionCancelResult.unsupported("no Cloud Run execution reference")
-        del service
+        if _is_cloudtasks_wakeup_ref(execution_ref) and self.execution_config.deferred_scheduler == "cloudtasks":
+            return await service.get_execution_backend("cloudtasks").cancel_execution(service, record)
         return await self._cancel_execution_ref(execution_ref)
 
     async def _cancel_execution_ref(self, execution_ref: "str") -> "ExecutionCancelResult":
@@ -342,7 +391,7 @@ class CloudRunExecutionBackend(BaseExecutionBackend):
         Returns:
             The terminal queue record when reconciliation completed it.
         """
-        if record.execution_ref is None:
+        if record.execution_ref is None or _is_cloudtasks_wakeup_ref(record.execution_ref):
             return None
         queue_backend = service.get_queue_backend()
         if record.execution_ref.startswith(EXTERNAL_DISPATCH_RESERVATION_PREFIX):
@@ -606,6 +655,21 @@ def _execution_ref_from_value(value: "object") -> "str | None":
     if execution is not None:
         return _execution_ref_from_value(execution)
     return None
+
+
+def _is_cloudtasks_wakeup_ref(execution_ref: "str") -> "bool":
+    """Whether ``execution_ref`` names a Cloud Tasks wakeup task rather than a Cloud Run execution."""
+    return "/queues/" in execution_ref and "/tasks/" in execution_ref
+
+
+def _normalize_utc(value: "datetime | None") -> "datetime | None":
+    if value is None:
+        return None
+    return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+
+
+def _within_cloudtasks_horizon(scheduled_at: "datetime", now: "datetime") -> "bool":
+    return scheduled_at <= now + CLOUD_TASKS_MAX_SCHEDULE_HORIZON
 
 
 def _is_not_found_error(exc: "BaseException") -> "bool":

@@ -2,12 +2,14 @@ import asyncio
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from functools import partial
-from typing import TYPE_CHECKING, Annotated, Literal, NewType
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Annotated, Any, Literal, NewType, cast
 
 import pytest
 from dishka import AsyncContainer, FromComponent, FromDishka, Provider, Scope, make_async_container, provide
 from dishka.integrations.litestar import inject, setup_dishka
 from litestar import Litestar, get
+from litestar.datastructures import State
 from litestar.testing import AsyncTestClient
 
 from litestar_queues import QueueConfig, QueuePlugin, QueueService, Task, WorkerConfig, task
@@ -625,3 +627,77 @@ async def test_plugin_lifespan_cleans_up_service_when_startup_fails(monkeypatch:
     assert events == ["open", "close"]
     with pytest.raises(RuntimeError, match="asgi"):
         schedule_plugin.get_running_service()
+
+
+@pytest.mark.parametrize(
+    "make_state",
+    [
+        lambda container: State({"dishka_container": container}),
+        lambda container: {"dishka_container": container},
+        lambda container: SimpleNamespace(dishka_container=container),
+    ],
+)
+async def test_dishka_bind_app_state_and_unbind_lifecycle(make_state: "Any") -> None:
+    container = make_async_container(_Resources())
+    provider = DishkaTaskDependencyProvider()
+    try:
+        assert provider.bind_app_state(State()) is False
+        assert provider.bind_app_state({}) is False
+        assert provider.bind_app_state(SimpleNamespace()) is False
+        assert provider.bind_app_state(None) is False
+
+        assert provider.bind_app_state(make_state(container)) is True
+        assert provider._bound_container is container
+        assert provider._auto_bound_container is container
+
+        provider.open()
+        provider.unbind_app_state()
+        assert provider._bound_container is container
+        assert provider._auto_bound_container is container
+
+        await provider.close()
+        provider.unbind_app_state()
+        assert cast("Any", provider)._bound_container is None
+        assert cast("Any", provider)._auto_bound_container is None
+    finally:
+        await container.close()
+
+
+async def test_dishka_bind_app_state_preserves_explicit_and_factory_containers() -> None:
+    explicit = make_async_container(_Resources())
+    auto = make_async_container(_Resources())
+    try:
+        explicit_provider = DishkaTaskDependencyProvider()
+        explicit_provider.bind(explicit)
+        assert explicit_provider.bind_app_state(State({"dishka_container": auto})) is False
+        assert explicit_provider._bound_container is explicit
+        assert explicit_provider._auto_bound_container is None
+        explicit_provider.unbind_app_state()
+        assert explicit_provider._bound_container is explicit
+
+        overridden_provider = DishkaTaskDependencyProvider()
+        assert overridden_provider.bind_app_state(State({"dishka_container": auto})) is True
+        overridden_provider.bind(explicit)
+        overridden_provider.unbind_app_state()
+        assert overridden_provider._bound_container is explicit
+        assert overridden_provider._auto_bound_container is None
+
+        @task("dishka.factory-state")
+        async def run(*, attempt: FromDishka[_Attempt]) -> bool:
+            return isinstance(attempt, _Attempt)
+
+        factory_provider = DishkaTaskDependencyProvider(container_factory=lambda: make_async_container(_Resources()))
+        config = QueueConfig(
+            queue_backend="memory",
+            execution_backend="immediate",
+            worker=WorkerConfig(placement="external"),
+            task_dependency_provider=factory_provider,
+        )
+        async with QueueService(config) as service:
+            result = await service.enqueue(run)
+            assert result.status == "completed", result.error
+            assert factory_provider.bind_app_state(State({"dishka_container": auto})) is False
+            assert factory_provider._bound_container is None
+    finally:
+        await explicit.close()
+        await auto.close()

@@ -9,6 +9,7 @@ adapter.
 
 from litestar_queues._correlation import SQLSPEC_INSTALLED, sqlspec_correlation_context
 from litestar_queues._typing import (
+    ASYNCAPI_INSTALLED,
     OPENTELEMETRY_INSTALLED,
     PROMETHEUS_INSTALLED,
     OtelMeter,
@@ -20,6 +21,7 @@ from litestar_queues._typing import (
     PrometheusCounter,
     PrometheusGauge,
     PrometheusHistogram,
+    asyncapi_message,
     otel_context,
     otel_metrics,
     otel_propagate,
@@ -30,6 +32,7 @@ from litestar_queues.config import StaleRequeuePriority
 from litestar_queues.task import TaskUniqueBy, TaskUniqueUntil
 
 __all__ = (
+    "ASYNCAPI_INSTALLED",
     "OPENTELEMETRY_INSTALLED",
     "PROMETHEUS_INSTALLED",
     "SQLSPEC_INSTALLED",
@@ -45,6 +48,7 @@ __all__ = (
     "StaleRequeuePriority",
     "TaskUniqueBy",
     "TaskUniqueUntil",
+    "asyncapi_message",
     "otel_context",
     "otel_metrics",
     "otel_propagate",

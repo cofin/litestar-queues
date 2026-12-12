@@ -20,7 +20,7 @@ from litestar_queues import (
 from litestar_queues.backends import InMemoryQueueBackend
 from litestar_queues.backends.base import EXTERNAL_DISPATCH_RESERVATION_PREFIX
 from litestar_queues.events import EventHistoryConfig, QueueEventPublisher, QueueEventsConfig
-from litestar_queues.exceptions import JobCancelledError, QueueConfigurationError
+from litestar_queues.exceptions import JobCancelledError, NonRetryableError, QueueConfigurationError
 from litestar_queues.execution import BaseExecutionBackend
 from litestar_queues.execution.base import ExecutionCancelResult
 from litestar_queues.execution.cloudrun import CloudRunExecutionConfig
@@ -3012,3 +3012,276 @@ async def test_service_list_tasks_rejects_invalid_query_before_backend(query_kwa
             await service.list_tasks(**query_kwargs)
 
     assert backend.list_calls == 0
+
+
+@pytest.mark.parametrize("hook_mode", ["sync", "async", "sync_returning_awaitable"])
+async def test_service_invokes_on_final_failure_for_non_retryable_error(hook_mode: "str") -> "None":
+    clear_task_registry()
+    calls: "list[tuple[UUID, str]]" = []
+
+    def sync_hook(record: "QueuedTaskRecord", exc: "BaseException") -> "None":
+        calls.append((record.id, str(exc)))
+
+    async def async_hook(record: "QueuedTaskRecord", exc: "BaseException") -> "None":
+        calls.append((record.id, str(exc)))
+
+    def sync_returning_awaitable_hook(record: "QueuedTaskRecord", exc: "BaseException") -> "Awaitable[None]":
+        async def _complete() -> "None":
+            calls.append((record.id, str(exc)))
+
+        return _complete()
+
+    hooks = {"sync": sync_hook, "async": async_hook, "sync_returning_awaitable": sync_returning_awaitable_hook}
+
+    @task("tasks.final_failure_non_retryable", retries=3, on_final_failure=hooks[hook_mode])
+    async def fail_permanently() -> "None":
+        msg = "fatal error"
+        raise NonRetryableError(msg)
+
+    service = QueueService(
+        QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory", execution_backend="local")
+    )
+    async with service:
+        handle = await service.enqueue(fail_permanently)
+        claimed, _ = await service.claim_task(handle.id)
+        assert claimed is not None
+        updated = await service.execute_record(claimed)
+
+    assert updated.status == "failed"
+    assert calls == [(handle.id, "fatal error")]
+
+
+async def test_service_invokes_on_final_failure_only_when_retries_exhausted() -> "None":
+    clear_task_registry()
+    calls: "list[tuple[str, int, str]]" = []
+
+    async def on_final_failure(record: "QueuedTaskRecord", exc: "BaseException") -> "None":
+        calls.append((record.status, record.retry_count, str(exc)))
+
+    @task("tasks.final_failure_retries", retries=1, on_final_failure=on_final_failure)
+    async def flaky() -> "None":
+        msg = "still failing"
+        raise RuntimeError(msg)
+
+    service = QueueService(
+        QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory", execution_backend="local")
+    )
+    async with service:
+        handle = await service.enqueue(flaky)
+        first_claim, _ = await service.claim_task(handle.id)
+        assert first_claim is not None
+        first_result = await service.execute_record(first_claim)
+        assert first_result.status == "pending"
+        assert calls == []
+
+        second_claim, _ = await service.claim_task(handle.id)
+        assert second_claim is not None
+        second_result = await service.execute_record(second_claim)
+
+    assert second_result.status == "failed"
+    assert calls == [("failed", 1, "still failing")]
+
+
+async def test_service_isolates_on_final_failure_exception_and_reschedules(
+    caplog: "pytest.LogCaptureFixture",
+) -> "None":
+    clear_task_registry()
+
+    def broken_hook(record: "QueuedTaskRecord", exc: "BaseException") -> "None":
+        del record, exc
+        msg = "alert failed"
+        raise RuntimeError(msg)
+
+    @task("tasks.final_failure_reschedule", retries=0, interval=0.01, on_final_failure=broken_hook)
+    async def scheduled_fail() -> "None":
+        msg = "job boom"
+        raise RuntimeError(msg)
+
+    service = QueueService(
+        QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory", execution_backend="local")
+    )
+    async with service:
+        initial = await service.initialize_schedules()
+        assert len(initial) == 1
+        await asyncio.sleep(0.02)
+        claimed, _ = await service.claim_task(initial[0].id)
+        assert claimed is not None
+        with caplog.at_level("WARNING"):
+            updated = await service.execute_record(claimed)
+        tasks_page = await service.list_tasks(task_name="tasks.final_failure_reschedule")
+
+    assert updated.status == "failed"
+    assert "Queue task final failure hook failed" in caplog.text
+    assert any(record.id != initial[0].id and record.status == "scheduled" for record in tasks_page.items)
+
+
+async def test_service_resident_only_schedules_filtering() -> "None":
+    clear_task_registry()
+
+    @task("tasks.resident_only_job", interval=0.01, resident_only=True)
+    async def resident_job() -> "str":
+        return "resident"
+
+    @task("tasks.shared_job", interval=0.01, resident_only=False)
+    async def shared_job() -> "str":
+        return "shared"
+
+    service = QueueService(
+        QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory", execution_backend="local")
+    )
+    async with service:
+        assert service.has_registered_schedules(include_resident_only=False) is True
+        assert service.has_registered_schedules(include_resident_only=True) is True
+
+        non_resident_init = await service.initialize_schedules(include_resident_only=False)
+        assert [record.task_name for record in non_resident_init] == ["tasks.shared_job"]
+
+        resident_reassert = await service.reassert_schedules(limit=1, include_resident_only=False)
+        assert resident_reassert.created == 0
+
+        all_init = await service.initialize_schedules(include_resident_only=True)
+        assert {record.task_name for record in all_init} == {"tasks.resident_only_job", "tasks.shared_job"}
+        resident_record = next(record for record in all_init if record.task_name == "tasks.resident_only_job")
+        shared_record = next(record for record in all_init if record.task_name == "tasks.shared_job")
+
+        await asyncio.sleep(0.02)
+        claimed_resident, _ = await service.claim_task(resident_record.id)
+        claimed_shared, _ = await service.claim_task(shared_record.id)
+        assert claimed_resident is not None
+        assert claimed_shared is not None
+
+        await service.execute_record(claimed_resident, include_resident_only=False)
+        await service.execute_record(claimed_shared, include_resident_only=False)
+
+        resident_after_non_resident = await service.list_tasks(task_name="tasks.resident_only_job")
+        shared_after_non_resident = await service.list_tasks(task_name="tasks.shared_job")
+        assert len(resident_after_non_resident.items) == 1
+        assert len(shared_after_non_resident.items) == 2
+
+        rescheduled_reassert = await service.reassert_schedules(include_resident_only=True)
+        assert rescheduled_reassert.created == 1
+
+
+async def test_service_has_registered_schedules_false_when_only_resident_schedules_exist() -> "None":
+    clear_task_registry()
+
+    @task("tasks.only_resident", interval=60, resident_only=True)
+    async def only_resident() -> "None":
+        return None
+
+    service = QueueService(
+        QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory", execution_backend="local")
+    )
+    assert service.has_registered_schedules(include_resident_only=False) is False
+    assert service.has_registered_schedules(include_resident_only=True) is True
+
+
+class _SyncNonceProtector:
+    __slots__ = ("_counter",)
+
+    def __init__(self) -> "None":
+        self._counter = 0
+
+    def seal(self, task_name: "str", kwargs: "dict[str, Any]") -> "dict[str, Any]":
+        del task_name
+        self._counter += 1
+        sealed_value = f"sealed:{self._counter}:{kwargs['secret']}"
+        kwargs["secret"] = "mutated_copy_only"
+        return {"secret": sealed_value}
+
+    def unseal(self, task_name: "str", kwargs: "dict[str, Any]") -> "dict[str, Any]":
+        del task_name
+        _, _, plaintext = str(kwargs["secret"]).split(":", 2)
+        return {"secret": plaintext}
+
+
+class _AsyncNonceProtector:
+    __slots__ = ("_counter",)
+
+    def __init__(self) -> "None":
+        self._counter = 0
+
+    async def seal(self, task_name: "str", kwargs: "dict[str, Any]") -> "dict[str, Any]":
+        del task_name
+        self._counter += 1
+        sealed_value = f"sealed:{self._counter}:{kwargs['secret']}"
+        kwargs["secret"] = "mutated_copy_only"
+        return {"secret": sealed_value}
+
+    async def unseal(self, task_name: "str", kwargs: "dict[str, Any]") -> "dict[str, Any]":
+        del task_name
+        _, _, plaintext = str(kwargs["secret"]).split(":", 2)
+        return {"secret": plaintext}
+
+
+@pytest.mark.parametrize("protector_cls", [_SyncNonceProtector, _AsyncNonceProtector])
+async def test_service_payload_protector_seals_at_rest_and_unseals_on_claim(protector_cls: "type[Any]") -> "None":
+    clear_task_registry()
+    observed: "list[str]" = []
+
+    @task("tasks.protected_secret", unique_by="arguments")
+    async def protected_secret(secret: "str") -> "str":
+        observed.append(secret)
+        return secret
+
+    payload: "dict[str, Any]" = {"secret": "top-secret"}
+    protector = protector_cls()
+    service = QueueService(
+        QueueConfig(
+            worker=WorkerConfig(placement="external"),
+            queue_backend="memory",
+            execution_backend="local",
+            payload_protector=protector,
+        )
+    )
+    async with service:
+        first = await service.enqueue(protected_secret, secret=payload["secret"])
+        duplicate = await service.enqueue(protected_secret, secret=payload["secret"])
+        stored = await service.get_task(first.id)
+        listed = await service.list_tasks(task_name="tasks.protected_secret")
+        claimed_batch = await service.claim_tasks(limit=5)
+
+    assert payload == {"secret": "top-secret"}
+    assert duplicate.id == first.id
+    assert stored is not None
+    assert stored.kwargs == {"secret": "sealed:1:top-secret"}
+    assert listed.items[0].kwargs == {"secret": "sealed:1:top-secret"}
+    assert len(claimed_batch) == 1
+    assert claimed_batch[0].kwargs == {"secret": "top-secret"}
+
+    async with service:
+        second = await service.enqueue(protected_secret, secret="second-secret")
+        claimed_single, _ = await service.claim_task(second.id)
+        assert claimed_single is not None
+        assert claimed_single.kwargs == {"secret": "second-secret"}
+        await service.execute_record(claimed_single)
+
+    assert observed == ["second-secret"]
+
+
+@pytest.mark.parametrize("protector_cls", [_SyncNonceProtector, _AsyncNonceProtector])
+async def test_service_payload_protector_works_in_immediate_execution_mode(protector_cls: "type[Any]") -> "None":
+    clear_task_registry()
+    observed: "list[str]" = []
+
+    @task("tasks.protected_immediate")
+    async def protected_immediate(secret: "str") -> "str":
+        observed.append(secret)
+        return secret
+
+    service = QueueService(
+        QueueConfig(
+            worker=WorkerConfig(placement="external"),
+            queue_backend="memory",
+            execution_backend="immediate",
+            payload_protector=protector_cls(),
+        )
+    )
+    async with service:
+        result = await service.enqueue(protected_immediate, secret="immediate-secret")
+        stored = await service.get_task(result.id)
+
+    assert observed == ["immediate-secret"]
+    assert result.result == "immediate-secret"
+    assert stored is not None
+    assert stored.kwargs == {"secret": "sealed:1:immediate-secret"}

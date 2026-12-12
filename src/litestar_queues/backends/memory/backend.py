@@ -1,6 +1,7 @@
 """In-memory queue backend implementation."""
 
 import asyncio
+import threading
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -34,11 +35,32 @@ if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
     from uuid import UUID
 
+    from litestar_queues.backends.base import ThreadedHeartbeater
     from litestar_queues.config import QueueConfig
     from litestar_queues.events import EventHistoryConfig, QueueEventLog
     from litestar_queues.models import HeartbeatTouch, TaskRequest, TaskStatus
 
 __all__ = ("InMemoryQueueBackend",)
+
+
+class _InMemoryThreadedHeartbeater:
+    """Thread-safe synchronous heartbeater for ``InMemoryQueueBackend``."""
+
+    __slots__ = ("_backend",)
+
+    def __init__(self, backend: "InMemoryQueueBackend") -> "None":
+        self._backend = backend
+
+    def touch_heartbeats(self, touches: "Sequence[HeartbeatTouch]") -> "HeartbeatTouchResult":
+        """Refresh heartbeats synchronously under the backend's thread lock.
+
+        Returns:
+            The task IDs confirmed touched or missed by the backend.
+        """
+        return self._backend._touch_heartbeats_sync(touches)  # noqa: SLF001
+
+    def close(self) -> "None":
+        """Release resources held by the heartbeater (no-op for memory backend)."""
 
 
 class InMemoryQueueBackend(BaseQueueBackend):
@@ -48,6 +70,7 @@ class InMemoryQueueBackend(BaseQueueBackend):
         "_control_event",
         "_control_pending_read",
         "_event_log",
+        "_heartbeat_thread_lock",
         "_keys",
         "_lock",
         "_maintenances",
@@ -63,6 +86,7 @@ class InMemoryQueueBackend(BaseQueueBackend):
         self._keys: "dict[str, UUID]" = {}
         self._reservations: "dict[str, TaskReservation]" = {}
         self._lock = asyncio.Lock()
+        self._heartbeat_thread_lock = threading.Lock()
         self._notification_event = asyncio.Event()
         self._pending_read = PendingNativeRead()
         self._control_event = asyncio.Event()
@@ -194,7 +218,8 @@ class InMemoryQueueBackend(BaseQueueBackend):
 
     async def get_task(self, task_id: "UUID") -> "QueuedTaskRecord | None":
         """Return a queued task record by ID."""
-        return self._records.get(task_id)
+        with self._heartbeat_thread_lock:
+            return self._records.get(task_id)
 
     async def get_task_by_key(self, key: "str") -> "QueuedTaskRecord | None":
         """Return a queued task record by deduplication key."""
@@ -227,11 +252,12 @@ class InMemoryQueueBackend(BaseQueueBackend):
             return TaskListPage(items=[], limit=resolved_limit, offset=resolved_offset, total=0)
         status_set = set(statuses) if statuses is not None else None
         async with self._lock:
-            matched = [
-                record
-                for record in self._records.values()
-                if record_matches_filters(record, statuses=status_set, queue=queue, task_name=task_name, key=key)
-            ]
+            with self._heartbeat_thread_lock:
+                matched = [
+                    record
+                    for record in self._records.values()
+                    if record_matches_filters(record, statuses=status_set, queue=queue, task_name=task_name, key=key)
+                ]
         matched.sort(key=lambda record: (record.created_at, str(record.id)), reverse=True)
         page_items = matched[resolved_offset : resolved_offset + resolved_limit]
         return TaskListPage(items=page_items, limit=resolved_limit, offset=resolved_offset, total=len(matched))
@@ -378,20 +404,21 @@ class InMemoryQueueBackend(BaseQueueBackend):
     ) -> "QueuedTaskRecord | None":
         """Transition a running task attempt to ``completed``."""
         async with self._lock:
-            record = self._records.get(task_id)
-            if record is None:
-                return None
-            if expected_retry_count is not None and (
-                record.status != "running" or record.retry_count != expected_retry_count
-            ):
-                return None
-            now = _utc_now()
-            record.status = "completed"
-            record.completed_at = now
-            record.heartbeat_at = None
-            record.result = result
-            record.error = None
-            return record
+            with self._heartbeat_thread_lock:
+                record = self._records.get(task_id)
+                if record is None:
+                    return None
+                if expected_retry_count is not None and (
+                    record.status != "running" or record.retry_count != expected_retry_count
+                ):
+                    return None
+                now = _utc_now()
+                record.status = "completed"
+                record.completed_at = now
+                record.heartbeat_at = None
+                record.result = result
+                record.error = None
+                return record
 
     async def fail_task(
         self,
@@ -405,48 +432,52 @@ class InMemoryQueueBackend(BaseQueueBackend):
     ) -> "QueuedTaskRecord | None":
         """Record a task failure and either schedule a retry or mark it ``failed``."""
         async with self._lock:
-            record = self._records.get(task_id)
-            if record is None:
-                return None
-            if expected_retry_count is not None and (
-                record.status != "running" or record.retry_count != expected_retry_count
-            ):
-                return None
+            with self._heartbeat_thread_lock:
+                record = self._records.get(task_id)
+                if record is None:
+                    return None
+                if expected_retry_count is not None and (
+                    record.status != "running" or record.retry_count != expected_retry_count
+                ):
+                    return None
 
-            record.error = error
-            if retry and attempts_consumed(record) < record.max_retries:
-                now = queued_at or _utc_now()
-                record.retry_count += 1
-                record.queued_at = now
-                record.scheduled_at = retry_at
-                record.status = "scheduled" if retry_at is not None and retry_at > now else "pending"
-                record.started_at = None
+                record.error = error
+                if retry and attempts_consumed(record) < record.max_retries:
+                    now = queued_at or _utc_now()
+                    record.retry_count += 1
+                    record.queued_at = now
+                    record.scheduled_at = retry_at
+                    record.status = "scheduled" if retry_at is not None and retry_at > now else "pending"
+                    record.started_at = None
+                    record.heartbeat_at = None
+                    return record
+
+                now = _utc_now()
+                record.status = "failed"
+                record.completed_at = now
                 record.heartbeat_at = None
                 return record
-
-            now = _utc_now()
-            record.status = "failed"
-            record.completed_at = now
-            record.heartbeat_at = None
-            return record
 
     async def cancel_task(
         self, task_id: "UUID", *, include_running: "bool" = False, expected_retry_count: "int | None" = None
     ) -> "bool":
         """Cancel a pending, scheduled, or optionally running task."""
         async with self._lock:
-            record = self._records.get(task_id)
-            cancellable_statuses = {"pending", "scheduled", "running"} if include_running else {"pending", "scheduled"}
-            if (
-                record is None
-                or record.status not in cancellable_statuses
-                or (expected_retry_count is not None and record.retry_count != expected_retry_count)
-            ):
-                return False
-            record.status = "cancelled"
-            record.completed_at = _utc_now()
-            record.heartbeat_at = None
-            return True
+            with self._heartbeat_thread_lock:
+                record = self._records.get(task_id)
+                cancellable_statuses = (
+                    {"pending", "scheduled", "running"} if include_running else {"pending", "scheduled"}
+                )
+                if (
+                    record is None
+                    or record.status not in cancellable_statuses
+                    or (expected_retry_count is not None and record.retry_count != expected_retry_count)
+                ):
+                    return False
+                record.status = "cancelled"
+                record.completed_at = _utc_now()
+                record.heartbeat_at = None
+                return True
 
     async def interrupt_task(
         self, task_id: "UUID", *, expected_retry_count: "int", worker_id: "str", queued_at: "datetime"
@@ -499,14 +530,13 @@ class InMemoryQueueBackend(BaseQueueBackend):
                 cancelled += 1
         return cancelled
 
-    async def touch_heartbeats(self, touches: "Sequence[HeartbeatTouch]") -> "HeartbeatTouchResult":
-        """Refresh ``heartbeat_at`` for active fenced running task attempts."""
+    def _touch_heartbeats_sync(self, touches: "Sequence[HeartbeatTouch]") -> "HeartbeatTouchResult":
         result = HeartbeatTouchResult()
         if not touches:
             return result
 
         now = _utc_now()
-        async with self._lock:
+        with self._heartbeat_thread_lock:
             for touch in touches:
                 record = self._records.get(touch.task_id)
                 if record is None or record.status != "running":
@@ -521,15 +551,32 @@ class InMemoryQueueBackend(BaseQueueBackend):
                 result.touched_task_ids.add(touch.task_id)
         return result
 
+    def open_threaded_heartbeater(self) -> "ThreadedHeartbeater":
+        """Open a thread-safe synchronous heartbeater for dedicated-thread heartbeat loops.
+
+        Returns:
+            A heartbeater sharing the backend's thread lock for heartbeat writes.
+        """
+        return _InMemoryThreadedHeartbeater(self)
+
+    async def touch_heartbeats(self, touches: "Sequence[HeartbeatTouch]") -> "HeartbeatTouchResult":
+        """Refresh ``heartbeat_at`` for active fenced running task attempts."""
+        if not touches:
+            return HeartbeatTouchResult()
+
+        async with self._lock:
+            return self._touch_heartbeats_sync(touches)
+
     async def null_heartbeats(self, task_ids: "list[UUID]", *, expected_retry_count: "int | None" = None) -> "None":
         """Clear ``heartbeat_at`` for the given task IDs."""
         task_id_set = set(task_ids)
         async with self._lock:
-            for task_id, record in self._records.items():
-                if task_id in task_id_set:
-                    if expected_retry_count is not None and record.retry_count != expected_retry_count:
-                        continue
-                    record.heartbeat_at = None
+            with self._heartbeat_thread_lock:
+                for task_id, record in self._records.items():
+                    if task_id in task_id_set:
+                        if expected_retry_count is not None and record.retry_count != expected_retry_count:
+                            continue
+                        record.heartbeat_at = None
 
     async def requeue_stale_running(
         self, *, stale_after: "timedelta", limit: "int | None" = None
@@ -538,38 +585,39 @@ class InMemoryQueueBackend(BaseQueueBackend):
         cutoff = _utc_now() - stale_after
         result = StaleTaskRecoveryResult()
         async with self._lock:
-            candidates = [
-                record
-                for record in self._records.values()
-                if record.status == "running" and (record.heartbeat_at is None or record.heartbeat_at < cutoff)
-            ]
-            candidates.sort(key=_stale_sort_key)
-            if limit is not None:
-                candidates = candidates[:limit]
-            for record in candidates:
-                requeue_on_stale = record.metadata.get("requeue_on_stale", True) is not False
-                if requeue_on_stale and attempts_consumed(record) < record.max_retries:
-                    queued_at, retry_at = retry_schedule(record)
-                    record.status = "scheduled" if retry_at is not None else "pending"
-                    record.queued_at = queued_at
-                    record.scheduled_at = retry_at
-                    record.priority = stale_requeue_priority(record.priority, self._stale_requeue_priority_policy())
-                    record.started_at = None
+            with self._heartbeat_thread_lock:
+                candidates = [
+                    record
+                    for record in self._records.values()
+                    if record.status == "running" and (record.heartbeat_at is None or record.heartbeat_at < cutoff)
+                ]
+                candidates.sort(key=_stale_sort_key)
+                if limit is not None:
+                    candidates = candidates[:limit]
+                for record in candidates:
+                    requeue_on_stale = record.metadata.get("requeue_on_stale", True) is not False
+                    if requeue_on_stale and attempts_consumed(record) < record.max_retries:
+                        queued_at, retry_at = retry_schedule(record)
+                        record.status = "scheduled" if retry_at is not None else "pending"
+                        record.queued_at = queued_at
+                        record.scheduled_at = retry_at
+                        record.priority = stale_requeue_priority(record.priority, self._stale_requeue_priority_policy())
+                        record.started_at = None
+                        record.heartbeat_at = None
+                        record.error = stale_requeue_error(record.error)
+                        record.retry_count += 1
+                        result.requeued += 1
+                        result.requeued_task_ids.append(record.id)
+                        continue
+                    record.status = "failed"
+                    record.completed_at = _utc_now()
                     record.heartbeat_at = None
-                    record.error = stale_requeue_error(record.error)
-                    record.retry_count += 1
-                    result.requeued += 1
-                    result.requeued_task_ids.append(record.id)
-                    continue
-                record.status = "failed"
-                record.completed_at = _utc_now()
-                record.heartbeat_at = None
-                record.error = STALE_HEARTBEAT_ERROR
-                result.failed += 1
-                result.failed_task_ids.append(record.id)
-                if not requeue_on_stale:
-                    result.handler_needed += 1
-                    result.handler_needed_task_ids.append(record.id)
+                    record.error = STALE_HEARTBEAT_ERROR
+                    result.failed += 1
+                    result.failed_task_ids.append(record.id)
+                    if not requeue_on_stale:
+                        result.handler_needed += 1
+                        result.handler_needed_task_ids.append(record.id)
         return result
 
     async def expire_overdue(self, *, limit: "int | None" = None) -> "list[QueuedTaskRecord]":

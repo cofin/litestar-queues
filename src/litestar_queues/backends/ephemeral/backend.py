@@ -9,6 +9,7 @@ communication.
 """
 
 import asyncio
+import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
@@ -50,9 +51,9 @@ from litestar_queues.models import (
 )
 
 if TYPE_CHECKING:
-    import sqlite3
     from collections.abc import Callable, Mapping, Sequence
 
+    from litestar_queues.backends.base import ThreadedHeartbeater
     from litestar_queues.config import QueueConfig
     from litestar_queues.events import EventHistoryConfig, QueueEventLog
     from litestar_queues.models import HeartbeatTouch, TaskRequest, TaskStatus
@@ -135,6 +136,88 @@ def _decode(row: "sqlite3.Row") -> "QueuedTaskRecord":
 
 def _decode_all(rows: "Sequence[sqlite3.Row]") -> "list[QueuedTaskRecord]":
     return [_decode(row) for row in rows]
+
+
+def _apply_heartbeat_touches(
+    connection: "sqlite3.Connection", touches: "Sequence[HeartbeatTouch]"
+) -> "HeartbeatTouchResult":
+    result = HeartbeatTouchResult()
+    now = _utc_now()
+    for touch in touches:
+        row = connection.execute("SELECT payload FROM queue_task WHERE id = ?", (str(touch.task_id),)).fetchone()
+        if row is None:
+            result.missed_task_ids.add(touch.task_id)
+            continue
+        record = _decode(row)
+        if record.status != "running":
+            result.missed_task_ids.add(touch.task_id)
+            continue
+        if touch.expected_retry_count is not None and record.retry_count != touch.expected_retry_count:
+            result.missed_task_ids.add(touch.task_id)
+            continue
+        record.heartbeat_at = now
+        if touch.metadata_patch:
+            record.metadata.update(touch.metadata_patch)
+        _write(connection, record)
+        result.touched_task_ids.add(touch.task_id)
+    return result
+
+
+class _EphemeralThreadedHeartbeater:
+    """Thread-affine synchronous SQLite heartbeater for ``EphemeralQueueBackend``."""
+
+    __slots__ = ("_connection", "_db_path")
+
+    def __init__(self, db_path: "str") -> "None":
+        self._db_path = db_path
+        self._connection: "sqlite3.Connection | None" = None
+
+    def _ensure_connection(self) -> "sqlite3.Connection":
+        if self._connection is not None:
+            return self._connection
+        uri = f"{Path(self._db_path).absolute().as_uri()}?mode=rw"
+        with sqlite_errors():
+            connection = sqlite3.connect(uri, uri=True, timeout=30.0, isolation_level=None)
+        connection.row_factory = sqlite3.Row
+        try:
+            with sqlite_errors():
+                connection.execute("PRAGMA busy_timeout = 30000")
+                connection.execute("PRAGMA journal_mode = WAL")
+                connection.execute("PRAGMA synchronous = NORMAL")
+                connection.execute("PRAGMA foreign_keys = ON")
+        except BaseException:
+            connection.close()
+            raise
+        self._connection = connection
+        return connection
+
+    def touch_heartbeats(self, touches: "Sequence[HeartbeatTouch]") -> "HeartbeatTouchResult":
+        """Refresh heartbeats synchronously inside ``BEGIN IMMEDIATE`` on the heartbeat thread.
+
+        Returns:
+            The touched and missed task IDs.
+        """
+        if not touches:
+            return HeartbeatTouchResult()
+        with sqlite_errors():
+            connection = self._ensure_connection()
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                result = _apply_heartbeat_touches(connection, touches)
+            except BaseException:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                raise
+            connection.execute("COMMIT")
+        return result
+
+    def close(self) -> "None":
+        """Close the thread-affine SQLite connection if opened."""
+        connection = self._connection
+        if connection is None:
+            return
+        self._connection = None
+        connection.close()
 
 
 def _belongs_to_invocation(path: "str", nonce: "str") -> "bool":
@@ -1033,34 +1116,24 @@ class EphemeralQueueBackend(BaseQueueBackend):
         Returns:
             The touched and missed task ids.
         """
-        result = HeartbeatTouchResult()
         if not touches:
-            return result
+            return HeartbeatTouchResult()
 
         def operation(connection: "sqlite3.Connection") -> "HeartbeatTouchResult":
-            now = _utc_now()
-            for touch in touches:
-                row = connection.execute(
-                    "SELECT payload FROM queue_task WHERE id = ?", (str(touch.task_id),)
-                ).fetchone()
-                if row is None:
-                    result.missed_task_ids.add(touch.task_id)
-                    continue
-                record = _decode(row)
-                if record.status != "running":
-                    result.missed_task_ids.add(touch.task_id)
-                    continue
-                if touch.expected_retry_count is not None and record.retry_count != touch.expected_retry_count:
-                    result.missed_task_ids.add(touch.task_id)
-                    continue
-                record.heartbeat_at = now
-                if touch.metadata_patch:
-                    record.metadata.update(touch.metadata_patch)
-                _write(connection, record)
-                result.touched_task_ids.add(touch.task_id)
-            return result
+            return _apply_heartbeat_touches(connection, touches)
 
         return await self._transaction(operation)
+
+    def open_threaded_heartbeater(self) -> "ThreadedHeartbeater":
+        """Open a thread-affine synchronous heartbeater for dedicated-thread heartbeat loops.
+
+        Returns:
+            A heartbeater bound lazily to the caller's heartbeat thread.
+
+        Raises:
+            QueueConfigurationError: If the backend is not open.
+        """
+        return _EphemeralThreadedHeartbeater(self.path)
 
     async def null_heartbeats(self, task_ids: "list[UUID]", *, expected_retry_count: "int | None" = None) -> "None":
         """Clear heartbeats for the given records."""

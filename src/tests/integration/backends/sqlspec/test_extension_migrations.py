@@ -226,6 +226,7 @@ async def test_queue_plugin_keeps_runtime_and_migration_table_overrides_aligned(
     assert queue_settings == {
         "queue_table_name": "custom_queue",
         "maintenance_table_name": "custom_maintenance",
+        "maintenance_coordination": "table",
         "task_reservation_table_name": "custom_reservation",
         "column_map": dict(backend_config.column_map),
         "migrations_path": migration_directory(),

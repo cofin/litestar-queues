@@ -1,15 +1,26 @@
 import asyncio
+import threading
+import time
+from contextlib import nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
 import pytest
 
+from litestar_queues import QueueConfig, QueueService, WorkerConfig
+from litestar_queues.backends.ephemeral import EphemeralQueueBackend
+from litestar_queues.backends.ephemeral.server import EphemeralServerContext
+from litestar_queues.exceptions import QueueConfigurationError
 from litestar_queues.models import HeartbeatTouch, HeartbeatTouchResult, QueuedTaskRecord
-from litestar_queues.worker.heartbeat import WorkerHeartbeatManager
+from litestar_queues.task import clear_task_registry, task
+from litestar_queues.worker.heartbeat import SingleTaskBeatSink, WorkerHeartbeatManager
+from tests.helpers._timing import wait_until
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
+
+    from litestar_queues.backends.base import ThreadedHeartbeater
 
 pytestmark = pytest.mark.anyio
 
@@ -289,6 +300,200 @@ def test_no_taskgroup_in_manager() -> "None":
     assert "TaskGroup" not in manager_text
 
 
+@pytest.mark.parametrize("backend_kind", ["memory", "ephemeral"])
+async def test_threaded_heartbeat_touches_while_event_loop_blocked(backend_kind: "str") -> "None":
+    """Threaded heartbeat ticks keep advancing heartbeat_at while the event loop is blocked."""
+    clear_task_registry()
+
+    @task("tasks.heartbeat.threaded_blocked")
+    async def threaded_blocked() -> "str":
+        return "ok"
+
+    ctx = EphemeralServerContext(nonce="test-nonce") if backend_kind == "ephemeral" else nullcontext()
+    with ctx:
+        config = QueueConfig(
+            queue_backend=backend_kind, worker=WorkerConfig(placement="external", threaded_heartbeat=True)
+        )
+        async with QueueService(config) as service:
+            backend = service.get_queue_backend()
+            result = await service.enqueue(threaded_blocked)
+            claimed, _ = await service.claim_task(result.id)
+            assert claimed is not None
+            initial_heartbeat = claimed.heartbeat_at
+
+            manager = WorkerHeartbeatManager(
+                service, interval=0.03, worker_id="worker-threaded", jitter_fraction=0.0, threaded=True
+            )
+            manager.register(claimed.id, expected_retry_count=claimed.retry_count)
+            manager.record_beat(str(claimed.id), "step-1")
+            await manager.start()
+            try:
+                time.sleep(0.2)  # noqa: ASYNC251 - intentionally block event loop to verify threaded heartbeat.
+                updated = await backend.get_task(claimed.id)
+            finally:
+                await manager.aclose()
+
+            assert updated is not None
+            assert updated.heartbeat_at is not None
+            assert initial_heartbeat is not None
+            assert updated.heartbeat_at > initial_heartbeat
+            assert updated.metadata.get("progress_detail") == "step-1"
+            assert manager._thread is None
+            assert manager._heartbeater is None
+            assert manager.has_registrations is False
+            assert manager._beats == {}
+
+
+async def test_threaded_claim_loss_hands_off_to_event_loop_via_call_soon_threadsafe() -> "None":
+    """Claim loss on the heartbeat thread invokes publish_claim_lost and on_claim_lost on the event loop thread."""
+    clear_task_registry()
+
+    @task("tasks.heartbeat.threaded_claim_lost")
+    async def threaded_claim_lost() -> "str":
+        return "ok"
+
+    main_thread_ident = threading.get_ident()
+    callback_threads: "list[int]" = []
+    seen_callbacks: "list[UUID]" = []
+    publish_threads: "list[int]" = []
+
+    def on_claim_lost(task_id: "UUID") -> "None":
+        callback_threads.append(threading.get_ident())
+        seen_callbacks.append(task_id)
+
+    class _TrackedService(QueueService):
+        async def publish_claim_lost(
+            self,
+            record: "QueuedTaskRecord",
+            *,
+            phase: "str",
+            task_context: "object" = None,
+            worker_id: "str | None" = None,
+            expected_retry_count: "int | None" = None,
+        ) -> "QueuedTaskRecord":
+            publish_threads.append(threading.get_ident())
+            return await super().publish_claim_lost(
+                record,
+                phase=phase,
+                task_context=task_context,  # type: ignore[arg-type]
+                worker_id=worker_id,
+                expected_retry_count=expected_retry_count,
+            )
+
+    config = QueueConfig(queue_backend="memory", worker=WorkerConfig(placement="external", threaded_heartbeat=True))
+    async with _TrackedService(config) as service:
+        result = await service.enqueue(threaded_claim_lost)
+        claimed, _ = await service.claim_task(result.id)
+        assert claimed is not None
+
+        manager = WorkerHeartbeatManager(
+            service,
+            interval=0.02,
+            miss_threshold=1,
+            worker_id="worker-threaded-loss",
+            jitter_fraction=0.0,
+            on_claim_lost=on_claim_lost,
+            threaded=True,
+        )
+        manager.register(claimed.id, expected_retry_count=claimed.retry_count + 1)
+        await manager.start()
+        try:
+            await wait_until(lambda: len(seen_callbacks) == 1, timeout=2.0)
+            await asyncio.sleep(0.06)
+        finally:
+            await manager.aclose()
+
+    assert seen_callbacks == [claimed.id]
+    assert callback_threads == [main_thread_ident]
+    assert publish_threads == [main_thread_ident]
+
+
+async def test_threaded_aclose_runs_final_flush_and_closes_heartbeater_on_heartbeat_thread() -> "None":
+    """aclose() stops the daemon thread and runs final flush + close on that same thread."""
+    clear_task_registry()
+
+    @task("tasks.heartbeat.threaded_aclose")
+    async def threaded_aclose() -> "str":
+        return "ok"
+
+    call_threads: "list[tuple[str, int]]" = []
+
+    class _SpyThreadedHeartbeater:
+        def __init__(self, inner: "ThreadedHeartbeater") -> "None":
+            self._inner = inner
+
+        def touch_heartbeats(self, touches: "Sequence[HeartbeatTouch]") -> "HeartbeatTouchResult":
+            call_threads.append(("touch", threading.get_ident()))
+            return self._inner.touch_heartbeats(touches)
+
+        def close(self) -> "None":
+            call_threads.append(("close", threading.get_ident()))
+            self._inner.close()
+
+    class _SpyEphemeralBackend(EphemeralQueueBackend):
+        def open_threaded_heartbeater(self) -> "ThreadedHeartbeater":
+            return _SpyThreadedHeartbeater(super().open_threaded_heartbeater())
+
+    with EphemeralServerContext(nonce="test-nonce"):
+        config = QueueConfig(
+            queue_backend="ephemeral", worker=WorkerConfig(placement="external", threaded_heartbeat=True)
+        )
+        backend = _SpyEphemeralBackend(config)
+        async with QueueService(config, queue_backend=backend) as service:
+            result = await service.enqueue(threaded_aclose)
+            claimed, _ = await service.claim_task(result.id)
+            assert claimed is not None
+
+            manager = WorkerHeartbeatManager(
+                service, interval=60.0, worker_id="worker-aclose", jitter_fraction=0.0, threaded=True
+            )
+            manager.register(claimed.id, expected_retry_count=claimed.retry_count)
+            manager.record_beat(str(claimed.id), "final-flush")
+            await manager.start()
+            thread = manager._thread
+            assert thread is not None
+            assert thread.is_alive() is True
+            heartbeat_thread_ident = thread.ident
+            assert heartbeat_thread_ident is not None
+
+            await manager.aclose()
+
+            assert thread.is_alive() is False
+            assert call_threads == [("touch", heartbeat_thread_ident), ("close", heartbeat_thread_ident)]
+            assert manager._registrations == {}
+            assert manager._beats == {}
+
+            stored = await backend.get_task(claimed.id)
+            assert stored is not None
+            assert stored.metadata.get("progress_detail") == "final-flush"
+
+
+async def test_threaded_start_fails_fast_on_unsupported_backend() -> "None":
+    """Starting a threaded heartbeat manager fails fast when backend lacks threaded support."""
+    backend = FakeBackend()
+    service = FakeService(backend)
+    manager = WorkerHeartbeatManager(service, interval=1.0, worker_id="worker-unsupported", threaded=True)
+
+    with pytest.raises(QueueConfigurationError, match="does not support"):
+        await manager.start()
+
+
+def test_single_task_beat_sink_is_thread_safe_and_caps_detail() -> "None":
+    """SingleTaskBeatSink safely updates, peeks, clears, and caps progress details."""
+    task_id = uuid4()
+    other_id = uuid4()
+    sink = SingleTaskBeatSink(task_id)
+
+    sink.record_beat(str(other_id), "ignored")
+    assert sink.peek_detail() is None
+
+    sink.record_beat(str(task_id), "x" * 300)
+    assert sink.peek_detail() == "x" * 256
+
+    sink.clear_detail()
+    assert sink.peek_detail() is None
+
+
 class FakeBackend:
     __slots__ = ("get_task_calls", "records", "touch_calls", "touch_results")
 
@@ -307,6 +512,10 @@ class FakeBackend:
     async def get_task(self, task_id: "UUID") -> "QueuedTaskRecord | None":
         self.get_task_calls.append(task_id)
         return self.records.get(task_id)
+
+    def open_threaded_heartbeater(self) -> "ThreadedHeartbeater":
+        msg = "FakeBackend does not support threaded heartbeats"
+        raise QueueConfigurationError(msg)
 
 
 class BlockingBackend(FakeBackend):

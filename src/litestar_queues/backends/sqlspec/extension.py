@@ -3,8 +3,12 @@
 from typing import TYPE_CHECKING, Any
 
 from litestar_queues.backends.sqlspec._typing import (
+    DEFAULT_MAINTENANCE_COORDINATION_MODE,
     DEFAULT_MIGRATION_MODE,
+    VALID_MAINTENANCE_COORDINATION_MODES,
     VALID_MIGRATION_MODES,
+    validate_advisory_lock_adapter,
+    validate_maintenance_coordination,
     validate_migration_mode,
 )
 from litestar_queues.backends.sqlspec.schema import (
@@ -23,16 +27,23 @@ if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
     from pathlib import Path
 
-    from litestar_queues.backends.sqlspec._typing import ExtensionMigrationMode, SQLSpecConfig
+    from litestar_queues.backends.sqlspec._typing import (
+        ExtensionMigrationMode,
+        MaintenanceCoordinationMode,
+        SQLSpecConfig,
+    )
     from litestar_queues.events import EventHistoryExtraColumn
 
 __all__ = (
+    "DEFAULT_MAINTENANCE_COORDINATION_MODE",
     "DEFAULT_MIGRATION_MODE",
     "QUEUE_EXTENSION_NAME",
+    "VALID_MAINTENANCE_COORDINATION_MODES",
     "VALID_MIGRATION_MODES",
     "configure_events_migration_extension",
     "configure_queue_migration_extension",
     "queue_migration_directory",
+    "validate_maintenance_coordination",
     "validate_migration_mode",
 )
 
@@ -100,6 +111,7 @@ def configure_queue_migration_extension(
     event_history_table_name: "str | None" = None,
     event_history_extra_columns: "Sequence[EventHistoryExtraColumn]" = (),
     maintenance_table_name: "str | None" = None,
+    maintenance_coordination: "MaintenanceCoordinationMode" = DEFAULT_MAINTENANCE_COORDINATION_MODE,
     task_reservation_table_name: "str | None" = None,
     column_map: "Mapping[str, str] | None" = None,
     manage_schema: "bool" = True,
@@ -118,6 +130,9 @@ def configure_queue_migration_extension(
     """
     resolved_mode = DEFAULT_MIGRATION_MODE if migration_mode is None else migration_mode
     validated_mode = validate_migration_mode(resolved_mode)
+    validated_coordination = validate_maintenance_coordination(maintenance_coordination)
+    if validated_coordination == "advisory_lock":
+        validate_advisory_lock_adapter(sqlspec_config, parameter_name="sqlspec_config")
     if not manage_schema:
         sqlspec_config.remove_extension_migrations(QUEUE_EXTENSION_NAME)
         return
@@ -128,6 +143,7 @@ def configure_queue_migration_extension(
         event_history_table_name=event_history_table_name,
         event_history_extra_columns=event_history_extra_columns,
         maintenance_table_name=maintenance_table_name,
+        maintenance_coordination=validated_coordination,
         task_reservation_table_name=task_reservation_table_name,
         column_map=column_map,
         terminal_ttl=terminal_ttl,
@@ -145,14 +161,17 @@ def _configure_extension_settings(
     event_history_table_name: "str | None" = None,
     event_history_extra_columns: "Sequence[EventHistoryExtraColumn]" = (),
     maintenance_table_name: "str | None" = None,
+    maintenance_coordination: "MaintenanceCoordinationMode" = DEFAULT_MAINTENANCE_COORDINATION_MODE,
     task_reservation_table_name: "str | None" = None,
     column_map: "Mapping[str, str] | None" = None,
     terminal_ttl: "float | None" = None,
 ) -> "dict[str, Any]":
+    validated_coordination = validate_maintenance_coordination(maintenance_coordination)
     extension_config = dict(sqlspec_config.extension_config or {})
     queue_settings = dict(extension_config.get(QUEUE_EXTENSION_NAME, {}) or {})
     queue_settings.pop("table_name", None)
     queue_settings["queue_table_name"] = validate_table_name(queue_table_name)
+    queue_settings["maintenance_coordination"] = validated_coordination
     if event_history_enabled:
         queue_settings["event_history_enabled"] = True
         queue_settings["event_history_table_name"] = validate_table_name(
@@ -162,9 +181,12 @@ def _configure_extension_settings(
             {"name": column.name, "source": column.source, "indexed": column.indexed}
             for column in validate_event_history_extra_columns(event_history_extra_columns)
         )
-    queue_settings["maintenance_table_name"] = validate_table_name(
-        maintenance_table_name or maintenance_table_name_for(queue_table_name)
-    )
+    if validated_coordination == "advisory_lock":
+        queue_settings.pop("maintenance_table_name", None)
+    else:
+        queue_settings["maintenance_table_name"] = validate_table_name(
+            maintenance_table_name or maintenance_table_name_for(queue_table_name)
+        )
     queue_settings["task_reservation_table_name"] = validate_table_name(
         task_reservation_table_name or task_reservation_table_name_for(queue_table_name)
     )

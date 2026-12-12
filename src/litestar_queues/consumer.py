@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import threading
 from datetime import UTC, datetime, timedelta
 from enum import IntEnum
 from importlib import import_module
@@ -31,6 +32,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Mapping
     from contextlib import AbstractAsyncContextManager
 
+    from litestar_queues.backends.base import ThreadedHeartbeater
     from litestar_queues.models import QueuedTaskRecord
 
     ServiceFactory = Callable[[], QueueConfig | QueueService | AbstractAsyncContextManager[QueueService]]
@@ -245,35 +247,145 @@ async def _execute_claimed_record(queue: "QueueService", claimed: "QueuedTaskRec
     expected_retry_count = claimed.retry_count
     beat_sink = SingleTaskBeatSink(claimed.id)
     with bind_beat_sink(beat_sink):
-        heartbeat_task = asyncio.create_task(
-            _heartbeat_loop(queue, claimed.id, expected_retry_count=expected_retry_count, beat_sink=beat_sink)
+        if queue.config.worker.threaded_heartbeat:
+            return await _execute_claimed_record_threaded(
+                queue, claimed, expected_retry_count=expected_retry_count, beat_sink=beat_sink
+            )
+        return await _execute_claimed_record_asyncio(
+            queue, claimed, expected_retry_count=expected_retry_count, beat_sink=beat_sink
         )
-        execution_task = asyncio.create_task(queue.execute_record(claimed))
-        try:
-            done, _pending = await asyncio.wait({heartbeat_task, execution_task}, return_when=asyncio.FIRST_COMPLETED)
-            if heartbeat_task in done and not heartbeat_task.result():
-                execution_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await execution_task
-                await queue.publish_claim_lost(claimed, phase="heartbeat", expected_retry_count=expected_retry_count)
-                return TaskExitCode.CLAIM_LOST
-            updated = await execution_task
-        except asyncio.CancelledError:
-            execution_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await execution_task
-            raise
-        finally:
-            heartbeat_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await heartbeat_task
-            await queue.get_queue_backend().null_heartbeats([claimed.id], expected_retry_count=expected_retry_count)
 
+
+def _exit_code_for_record(updated: "QueuedTaskRecord") -> "TaskExitCode":
     if updated.status == "completed":
         return TaskExitCode.SUCCESS
     if updated.status == "cancelled":
         return TaskExitCode.CANCELLED
     return TaskExitCode.FAILURE
+
+
+async def _execute_claimed_record_asyncio(
+    queue: "QueueService", claimed: "QueuedTaskRecord", *, expected_retry_count: "int", beat_sink: "SingleTaskBeatSink"
+) -> "TaskExitCode":
+    heartbeat_task = asyncio.create_task(
+        _heartbeat_loop(queue, claimed.id, expected_retry_count=expected_retry_count, beat_sink=beat_sink)
+    )
+    execution_task = asyncio.create_task(queue.execute_record(claimed, include_resident_only=False))
+    try:
+        done, _pending = await asyncio.wait({heartbeat_task, execution_task}, return_when=asyncio.FIRST_COMPLETED)
+        if heartbeat_task in done and not heartbeat_task.result():
+            execution_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await execution_task
+            await queue.publish_claim_lost(claimed, phase="heartbeat", expected_retry_count=expected_retry_count)
+            return TaskExitCode.CLAIM_LOST
+        updated = await execution_task
+    except asyncio.CancelledError:
+        execution_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await execution_task
+        raise
+    finally:
+        heartbeat_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await heartbeat_task
+        await queue.get_queue_backend().null_heartbeats([claimed.id], expected_retry_count=expected_retry_count)
+
+    return _exit_code_for_record(updated)
+
+
+async def _execute_claimed_record_threaded(
+    queue: "QueueService", claimed: "QueuedTaskRecord", *, expected_retry_count: "int", beat_sink: "SingleTaskBeatSink"
+) -> "TaskExitCode":
+    interval = queue.config.worker.heartbeat_interval
+    heartbeater = queue.get_queue_backend().open_threaded_heartbeater()
+    stop_event = threading.Event()
+    claim_lost_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    thread = threading.Thread(
+        target=_run_consumer_heartbeat_thread,
+        kwargs={
+            "heartbeater": heartbeater,
+            "task_id": claimed.id,
+            "expected_retry_count": expected_retry_count,
+            "interval": interval,
+            "beat_sink": beat_sink,
+            "stop_event": stop_event,
+            "claim_lost_event": claim_lost_event,
+            "loop": loop,
+        },
+        name=f"litestar-queues-consumer-heartbeat-{claimed.id}",
+        daemon=True,
+    )
+    try:
+        thread.start()
+    except BaseException:
+        with contextlib.suppress(Exception):
+            heartbeater.close()
+        raise
+
+    claim_lost_task = asyncio.create_task(claim_lost_event.wait())
+    execution_task = asyncio.create_task(queue.execute_record(claimed, include_resident_only=False))
+    try:
+        _done, _pending = await asyncio.wait({claim_lost_task, execution_task}, return_when=asyncio.FIRST_COMPLETED)
+        if claim_lost_event.is_set():
+            if not execution_task.done():
+                execution_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await execution_task
+            await queue.publish_claim_lost(claimed, phase="heartbeat", expected_retry_count=expected_retry_count)
+            return TaskExitCode.CLAIM_LOST
+        updated = await execution_task
+    except asyncio.CancelledError:
+        execution_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await execution_task
+        raise
+    finally:
+        stop_event.set()
+        await asyncio.to_thread(thread.join, max(5.0, interval + 1.0))
+        claim_lost_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await claim_lost_task
+        await queue.get_queue_backend().null_heartbeats([claimed.id], expected_retry_count=expected_retry_count)
+
+    return _exit_code_for_record(updated)
+
+
+def _run_consumer_heartbeat_thread(
+    heartbeater: "ThreadedHeartbeater",
+    *,
+    task_id: "UUID",
+    expected_retry_count: "int",
+    interval: "float",
+    beat_sink: "SingleTaskBeatSink",
+    stop_event: "threading.Event",
+    claim_lost_event: "asyncio.Event",
+    loop: "asyncio.AbstractEventLoop",
+) -> "None":
+    try:
+        while not stop_event.wait(timeout=interval):
+            detail = beat_sink.peek_detail()
+            try:
+                result = heartbeater.touch_heartbeats([
+                    HeartbeatTouch(
+                        task_id=task_id,
+                        expected_retry_count=expected_retry_count,
+                        metadata_patch={"progress_detail": detail} if detail else None,
+                    )
+                ])
+            except Exception:
+                logger.warning("Consumer threaded heartbeat touch failed", exc_info=True)
+                continue
+            if task_id not in result.touched_task_ids:
+                with contextlib.suppress(RuntimeError):
+                    if not loop.is_closed():
+                        loop.call_soon_threadsafe(claim_lost_event.set)
+                return
+            beat_sink.clear_detail()
+    finally:
+        with contextlib.suppress(Exception):
+            heartbeater.close()
 
 
 async def _heartbeat_loop(

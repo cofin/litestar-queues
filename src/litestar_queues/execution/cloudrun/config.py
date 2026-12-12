@@ -1,7 +1,7 @@
 """Configuration for the Google Cloud Run Jobs execution backend."""
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, ClassVar, Literal
 
 from litestar_queues._environment import TASK_ID_ENV
 from litestar_queues.exceptions import QueueConfigurationError
@@ -46,6 +46,21 @@ class CloudRunExecutionConfig:
 
     schedules_on_enqueue: "bool" = True
     """Whether QueueService.enqueue() dispatches due records without a polling worker."""
+
+    deferred_scheduler: 'Literal["cloudtasks"] | None' = None
+    """Optional external backend used to schedule delayed Cloud Run wakeups; ``'cloudtasks'`` or ``None``."""
+
+    def __post_init__(self) -> "None":
+        """Validate deferred scheduler configuration.
+
+        Raises:
+            QueueConfigurationError: If ``deferred_scheduler`` is neither
+                ``None`` nor ``'cloudtasks'``.
+        """
+        deferred_scheduler: "object" = self.deferred_scheduler
+        if deferred_scheduler is not None and deferred_scheduler != "cloudtasks":
+            msg = "CloudRunExecutionConfig.deferred_scheduler must be 'cloudtasks' or None."
+            raise QueueConfigurationError(msg)
 
     def resolve_job_name(self, profile: "str | None" = None) -> "str":
         """Return the Cloud Run Job name for a profile.

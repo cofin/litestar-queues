@@ -1,7 +1,8 @@
 import asyncio
+import threading
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, cast
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -16,6 +17,7 @@ from litestar_queues import (
     task,
 )
 from litestar_queues.backends import InMemoryQueueBackend
+from litestar_queues.backends.base import ThreadedHeartbeater
 from litestar_queues.events import (
     QueueEvent,
     QueueEventActor,
@@ -964,3 +966,87 @@ async def test_memory_backend_list_tasks_rejects_invalid_arguments(query_kwargs:
         await backend.list_tasks(**query_kwargs)
 
     assert lock.entries == 0
+
+
+async def test_memory_backend_threaded_heartbeater_updates_running_task_from_thread() -> "None":
+    backend = InMemoryQueueBackend()
+    queued = await backend.enqueue("tasks.threaded_heartbeat")
+    claimed = await backend.claim_task(queued.id)
+    assert claimed is not None
+    initial_heartbeat = claimed.heartbeat_at
+    assert initial_heartbeat is not None
+    claimed.heartbeat_at = initial_heartbeat - timedelta(seconds=10)
+
+    heartbeater = backend.open_threaded_heartbeater()
+    assert isinstance(heartbeater, ThreadedHeartbeater)
+    outcomes: "list[Any]" = []
+
+    def run_heartbeat() -> "None":
+        touch_result = heartbeater.touch_heartbeats([
+            HeartbeatTouch(
+                task_id=claimed.id,
+                expected_retry_count=claimed.retry_count,
+                metadata_patch={"progress_detail": {"step": 2, "total": 4}},
+            )
+        ])
+        heartbeater.close()
+        heartbeater.close()
+        outcomes.append(touch_result)
+
+    worker_thread = threading.Thread(target=run_heartbeat)
+    worker_thread.start()
+    worker_thread.join(timeout=5.0)
+    assert not worker_thread.is_alive()
+
+    assert len(outcomes) == 1
+    assert outcomes[0].touched_task_ids == {claimed.id}
+    assert outcomes[0].missed_task_ids == set()
+    updated = await backend.get_task(claimed.id)
+    assert updated is not None
+    assert updated.heartbeat_at is not None
+    assert updated.heartbeat_at > initial_heartbeat - timedelta(seconds=10)
+    assert updated.metadata["progress_detail"] == {"step": 2, "total": 4}
+
+
+@pytest.mark.parametrize("case", ["retry_mismatch", "pending", "missing"])
+async def test_memory_backend_threaded_heartbeater_reports_missed_tasks(case: "str") -> "None":
+    backend = InMemoryQueueBackend()
+    target_id = uuid4()
+    expected_retry_count: "int | None" = 0
+    if case in {"retry_mismatch", "pending"}:
+        queued = await backend.enqueue("tasks.threaded_missed")
+        target_id = queued.id
+        if case == "retry_mismatch":
+            claimed = await backend.claim_task(queued.id)
+            assert claimed is not None
+            expected_retry_count = claimed.retry_count + 1
+
+    heartbeater = backend.open_threaded_heartbeater()
+    outcomes: "list[Any]" = []
+
+    def run_heartbeat() -> "None":
+        outcomes.append(
+            heartbeater.touch_heartbeats([HeartbeatTouch(task_id=target_id, expected_retry_count=expected_retry_count)])
+        )
+        heartbeater.close()
+
+    worker_thread = threading.Thread(target=run_heartbeat)
+    worker_thread.start()
+    worker_thread.join(timeout=5.0)
+    assert not worker_thread.is_alive()
+
+    assert len(outcomes) == 1
+    assert outcomes[0].touched_task_ids == set()
+    assert outcomes[0].missed_task_ids == {target_id}
+
+
+async def test_memory_backend_threaded_heartbeater_empty_and_unused_close() -> "None":
+    backend = InMemoryQueueBackend()
+    heartbeater = backend.open_threaded_heartbeater()
+
+    result = heartbeater.touch_heartbeats([])
+    heartbeater.close()
+    heartbeater.close()
+
+    assert result.touched_task_ids == set()
+    assert result.missed_task_ids == set()

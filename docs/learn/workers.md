@@ -53,6 +53,13 @@ Heartbeat timestamps are automatic: while a task is `running`, `WorkerHeartbeatM
    - Tasks with remaining retry budget (`retry_count < max_retries`) and `requeue_on_stale=True` increment `retry_count`, apply `QueueConfig.stale_requeue_priority` (`"preserve"`, an `int` ceiling clamp, or a callable), and return to `pending`/`scheduled`.
    - Tasks that have exhausted retries transition to `failed` as a stale failure, emit `task.stale_failed`, and invoke `@task(..., on_stale_failure=...)` if registered.
 
+### Dedicated-Thread Heartbeats
+
+Set `WorkerConfig(threaded_heartbeat=True)` when tasks perform CPU-heavy work or block the asyncio event loop and could otherwise miss scheduled heartbeat writes. Both `Worker` and single-record consumers (`consume_one` / `run_task`) honor `threaded_heartbeat=True` by opening a synchronous `ThreadedHeartbeater` via `BaseQueueBackend.open_threaded_heartbeater()` on a dedicated daemon thread.
+
+- **Supported Storage Backends**: `InMemoryQueueBackend`, `EphemeralQueueBackend`, and `SQLSpecQueueBackend`. Other backends (including `RedisQueueBackend`, `ValkeyQueueBackend`, and `SQLAlchemyBackend`) raise `QueueConfigurationError` at startup when `threaded_heartbeat=True` is set.
+- **SQLSpec Pool Configuration**: Synchronous SQLSpec adapters can reuse their main pool or configure a separate `SQLSpecBackendConfig.heartbeat_pool_config`. Asynchronous SQLSpec adapters require `SQLSpecBackendConfig.heartbeat_pool_config` (raising `QueueConfigurationError` when omitted): an async `heartbeat_pool_config` runs inside a dedicated thread-owned event loop and `SQLSpec` manager, while a sync `heartbeat_pool_config` enters `SQLSpec.provide_session` directly on the heartbeat thread.
+
 ## In-Worker Periodic Terminal Cleanup
 
 Workers can automatically purge old terminal records (`completed`, `failed`, `cancelled`, `expired`) without requiring an external maintenance cron job:

@@ -39,6 +39,7 @@ __all__ = (
     "TaskDependencyProvider",
     "TaskDependencyResolver",
     "TaskErrorSanitizer",
+    "TaskPayloadProtector",
     "WorkerConfig",
     "WorkerPlacement",
     "execution_backend_name",
@@ -201,6 +202,20 @@ TaskDependencyResolver = Callable[
 TaskErrorSanitizer = Callable[["BaseException", "QueuedTaskRecord"], str]
 """User-supplied callable that converts task exceptions into persisted error messages."""
 
+
+@runtime_checkable
+class TaskPayloadProtector(Protocol):
+    """Protocol for sealing task keyword arguments at rest and unsealing them on claim."""
+
+    def seal(self, task_name: "str", kwargs: "dict[str, Any]") -> "dict[str, Any] | Awaitable[dict[str, Any]]":
+        """Seal task keyword arguments before persisting them at rest."""
+        ...
+
+    def unseal(self, task_name: "str", kwargs: "dict[str, Any]") -> "dict[str, Any] | Awaitable[dict[str, Any]]":
+        """Unseal persisted task keyword arguments upon claim."""
+        ...
+
+
 StaleRequeuePriority = Literal["preserve"] | int | Callable[[int], int]
 """Priority policy applied to work recovered by the stale sweep.
 
@@ -248,6 +263,9 @@ class WorkerConfig:
 
     heartbeat_miss_threshold: "int" = 2
     """Consecutive heartbeat misses tolerated before claim loss."""
+
+    threaded_heartbeat: "bool" = False
+    """Whether heartbeats run on a dedicated daemon thread instead of the main asyncio event loop."""
 
     cancel_on_claim_loss: "bool" = True
     """Whether heartbeat claim loss cancels the locally running coroutine.
@@ -307,6 +325,10 @@ class WorkerConfig:
         """Validate worker placement, concurrency, intervals, and adaptive polling."""
         if self.placement not in _PLACEMENTS:
             msg = f"WorkerConfig.placement must be one of {_PLACEMENTS}, not {self.placement!r}."
+            raise QueueConfigurationError(msg)
+        threaded_heartbeat: "object" = self.threaded_heartbeat
+        if not isinstance(threaded_heartbeat, bool):
+            msg = "WorkerConfig.threaded_heartbeat must be a bool."
             raise QueueConfigurationError(msg)
         positive = {
             "batch_size": self.batch_size,
@@ -393,6 +415,9 @@ class QueueConfig:
     error_sanitizer: "TaskErrorSanitizer | None" = None
     """Persisted task-error formatter; ``None`` stores the default exception representation."""
 
+    payload_protector: "TaskPayloadProtector | None" = None
+    """Optional at-rest payload protector sealing task kwargs on enqueue and unsealing on claim."""
+
     worker: "WorkerConfig" = field(default_factory=WorkerConfig)
     """Shared configuration for in-app and standalone workers."""
 
@@ -455,6 +480,10 @@ class QueueConfig:
             self.scheduler_canary_task = self.names.package_task("scheduler", "heartbeat")
         if self.sync_thread_pool_size <= 0:
             msg = "QueueConfig.sync_thread_pool_size must be greater than 0."
+            raise QueueConfigurationError(msg)
+        payload_protector: "object" = self.payload_protector
+        if payload_protector is not None and not isinstance(payload_protector, TaskPayloadProtector):
+            msg = "QueueConfig.payload_protector must implement TaskPayloadProtector."
             raise QueueConfigurationError(msg)
         self._validate_task_dependencies()
         self._validate_stale_requeue_priority()
@@ -555,6 +584,26 @@ class QueueConfig:
                     "which cannot reach process-local storage. Use a shared persistent queue backend."
                 )
                 raise QueueConfigurationError(msg)
+            overflow_target = getattr(resolved_backends["cloudtasks"], "overflow_execution_backend", None)
+            if overflow_target is not None and (
+                overflow_target == "cloudtasks" or overflow_target not in resolved_backends
+            ):
+                msg = (
+                    "CloudTasksExecutionConfig.overflow_execution_backend must reference a backend "
+                    "registered in QueueConfig.execution_backends."
+                )
+                raise QueueConfigurationError(msg)
+        if (
+            "cloudrun" in resolved_backends
+            and not isinstance(resolved_backends["cloudrun"], str)
+            and getattr(resolved_backends["cloudrun"], "deferred_scheduler", None) == "cloudtasks"
+            and ("cloudtasks" not in resolved_backends or isinstance(resolved_backends["cloudtasks"], str))
+        ):
+            msg = (
+                "CloudRunExecutionConfig(deferred_scheduler='cloudtasks') requires a typed "
+                "CloudTasksExecutionConfig registered in QueueConfig.execution_backends."
+            )
+            raise QueueConfigurationError(msg)
         if execution == "cloudtasks" and placement != "external":
             msg = (
                 "execution_backend='cloudtasks' schedules work itself and requires WorkerConfig(placement='external')."

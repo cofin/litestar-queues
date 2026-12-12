@@ -1,5 +1,8 @@
 """SQLSpec-backed distributed maintenance coordination store."""
 
+import hashlib
+import struct
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from sqlspec import sql
@@ -9,16 +12,60 @@ from litestar_queues.backends.sqlspec.stores.base import SQLSpecQueueStore, _ada
 from litestar_queues.backends.sqlspec.stores.factory import _adapter_store_type
 
 if TYPE_CHECKING:
+    import asyncio
+    from contextlib import AsyncExitStack
+
     from sqlspec.builder import Delete, Insert, Select, Update
 
-    from litestar_queues.backends.sqlspec._typing import DatetimeParam, SQLSpecStoreConfig
+    from litestar_queues.backends.sqlspec._typing import DatetimeParam, SQLSpecDriver, SQLSpecStoreConfig
 
 __all__ = (
     "SQLSpecMaintenanceStore",
     "SpannerMaintenanceStore",
+    "advisory_lock_keys",
     "create_maintenance_store",
     "resolve_maintenance_table_name",
 )
+
+
+@dataclass(slots=True)
+class _AdvisoryLockEntry:
+    """Active PostgreSQL session advisory lock pinned to a pooled SQLSpec session."""
+
+    name: "str"
+    """Logical maintenance lock name."""
+
+    token: "str"
+    """Caller-supplied ownership token."""
+
+    classid: "int"
+    """First signed 32-bit PostgreSQL advisory-lock key."""
+
+    objid: "int"
+    """Second signed 32-bit PostgreSQL advisory-lock key."""
+
+    expires_at: "float"
+    """Monotonic clock deadline in seconds when the lock expires."""
+
+    driver: "SQLSpecDriver"
+    """Pinned SQLSpec driver holding the PostgreSQL session."""
+
+    exit_stack: "AsyncExitStack"
+    """Exit stack owning the pinned session context and any sync executor."""
+
+    timer_handle: "asyncio.TimerHandle | None" = None
+    """Scheduled event-loop callback that triggers TTL expiry cleanup."""
+
+
+def advisory_lock_keys(namespace: "str", name: "str") -> "tuple[int, int]":
+    """Derive a pair of signed 32-bit PostgreSQL advisory-lock keys from namespace and name.
+
+    Returns:
+        Two signed 32-bit integers ``(classid, objid)`` derived via blake2b.
+    """
+    digest = hashlib.blake2b(f"{namespace}\x00{name}".encode(), digest_size=8).digest()
+    classid, objid = struct.unpack(">ii", digest)
+    return classid, objid
 
 
 class SQLSpecMaintenanceStore(SQLSpecQueueStore):

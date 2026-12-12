@@ -37,6 +37,7 @@ if TYPE_CHECKING:
     from litestar.types import Guard
 
     from litestar_queues.config import QueueConfig
+    from litestar_queues.models import QueuedTaskRecord
     from litestar_queues.observability import QueueObservabilityRuntimeProtocol
     from litestar_queues.service import QueueService
 
@@ -92,11 +93,14 @@ def build_cloud_tasks_route(queue_config: "QueueConfig") -> "HTTPRouteHandler":
             )
         )
     guards.extend(config.guards)
+    route_opt: "dict[str, Any]" = {"exclude_from_csrf": True, "exclude_from_auth": True}
+    if config.opt is not None:
+        route_opt.update(config.opt)
 
     @post(
         path=config.route_path,
         guards=guards,
-        opt={"exclude_from_csrf": True, "exclude_from_auth": True},
+        opt=route_opt,
         status_code=_ACKNOWLEDGED,
         include_in_schema=False,
         summary="Cloud Tasks delivery",
@@ -130,6 +134,10 @@ async def _run_delivered_record(service: "QueueService", task_id: "UUID") -> "Re
     runtime = service.observability_runtime
     runtime_logger = logging.getLogger(service.config.names.logger("execution", "cloudtasks", "delivery"))
     try:
+        if "cloudrun" in service.config.resolved_execution_backends():
+            current = await service.get_queue_backend().get_task(task_id)
+            if current is not None and current.execution_backend == "cloudrun":
+                return await _dispatch_cloudrun_wakeup(service, current, runtime=runtime, runtime_logger=runtime_logger)
         exit_code = await consume_one(service, task_id)
     except QueueDispatchError:
         runtime_logger.warning(
@@ -153,6 +161,54 @@ async def _run_delivered_record(service: "QueueService", task_id: "UUID") -> "Re
         outcome = _OUTCOME_ACKNOWLEDGED
     _record_delivery(runtime, outcome)
     return Response(content=None, status_code=status_code)
+
+
+async def _dispatch_cloudrun_wakeup(
+    service: "QueueService",
+    current: "QueuedTaskRecord",
+    *,
+    runtime: "QueueObservabilityRuntimeProtocol",
+    runtime_logger: "logging.Logger",
+) -> "Response[None]":
+    """Hand off a deferred Cloud Run wakeup delivery to Cloud Run Jobs.
+
+    Returns:
+        An empty acknowledgement when dispatched or deduplicated, or ``503``
+        on transient dispatch errors.
+    """
+    if current.is_terminal or current.status == "running":
+        _record_delivery(runtime, _OUTCOME_DUPLICATE)
+        return Response(content=None, status_code=_ACKNOWLEDGED)
+    if current.execution_ref is not None:
+        if not _is_cloudtasks_wakeup_ref(current.execution_ref):
+            _record_delivery(runtime, _OUTCOME_DUPLICATE)
+            return Response(content=None, status_code=_ACKNOWLEDGED)
+        cleared = await service.get_queue_backend().clear_execution_ref(
+            current.id, current.retry_count, current.execution_ref
+        )
+        if cleared is None:
+            _record_delivery(runtime, _OUTCOME_DUPLICATE)
+            return Response(content=None, status_code=_ACKNOWLEDGED)
+        current = cleared
+    try:
+        await service.get_execution_backend("cloudrun").dispatch(service, current)
+    except QueueDispatchError:
+        runtime_logger.warning(
+            "Cloud Tasks wakeup delivery could not dispatch Cloud Run job", extra={"queue_task_id": str(current.id)}
+        )
+        _record_delivery(runtime, _OUTCOME_TRANSIENT_ERROR)
+        return Response(content=None, status_code=_REDELIVER)
+    except Exception:
+        runtime_logger.exception("Cloud Tasks wakeup delivery failed", extra={"queue_task_id": str(current.id)})
+        _record_delivery(runtime, _OUTCOME_TRANSIENT_ERROR)
+        return Response(content=None, status_code=_REDELIVER)
+    _record_delivery(runtime, _OUTCOME_ACKNOWLEDGED)
+    return Response(content=None, status_code=_ACKNOWLEDGED)
+
+
+def _is_cloudtasks_wakeup_ref(execution_ref: "str") -> "bool":
+    """Whether ``execution_ref`` names a Cloud Tasks wakeup task."""
+    return "/queues/" in execution_ref and "/tasks/" in execution_ref
 
 
 async def _delivery_outcome(service: "QueueService", task_id: "UUID", exit_code: "TaskExitCode") -> "str":

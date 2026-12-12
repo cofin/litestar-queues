@@ -8,6 +8,7 @@ from litestar_queues import HeartbeatTouch, InMemoryQueueBackend
 from litestar_queues.backends import BaseQueueBackend
 from litestar_queues.backends.base import (
     VALID_TASK_STATUSES,
+    ThreadedHeartbeater,
     attempts_consumed,
     interruption_count,
     normalize_task_list_query,
@@ -238,3 +239,14 @@ def test_record_matches_filters_status_and_key(
     expected: "bool",
 ) -> "None":
     assert record_matches_filters(record, statuses=statuses, key=key) is expected
+
+
+def test_base_backend_open_threaded_heartbeater_raises_configuration_error() -> "None":
+    backend = _MaintenanceOnlyBackend()
+
+    with pytest.raises(QueueConfigurationError, match="threaded_heartbeat"):
+        backend.open_threaded_heartbeater()
+
+
+def test_threaded_heartbeater_protocol_is_runtime_checkable() -> "None":
+    assert isinstance(InMemoryQueueBackend().open_threaded_heartbeater(), ThreadedHeartbeater)

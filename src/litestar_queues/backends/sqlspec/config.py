@@ -3,6 +3,7 @@
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
+from litestar_queues.backends.sqlspec._typing import validate_advisory_lock_adapter, validate_maintenance_coordination
 from litestar_queues.backends.sqlspec.extension import (
     configure_events_migration_extension,
     configure_queue_migration_extension,
@@ -24,7 +25,12 @@ if TYPE_CHECKING:
     from sqlspec import SQLSpec
     from sqlspec.extensions.events import AsyncEventChannel
 
-    from litestar_queues.backends.sqlspec._typing import ExtensionMigrationMode, SQLSpecConfig, SQLSpecStoreConfig
+    from litestar_queues.backends.sqlspec._typing import (
+        ExtensionMigrationMode,
+        MaintenanceCoordinationMode,
+        SQLSpecConfig,
+        SQLSpecStoreConfig,
+    )
     from litestar_queues.config import QueueConfig
 
 __all__ = (
@@ -115,6 +121,9 @@ class SQLSpecBackendConfig:
     maintenance_table_name: "str | None" = None
     """Maintenance coordination table name; ``None`` derives the package default."""
 
+    maintenance_coordination: "MaintenanceCoordinationMode" = "table"
+    """Maintenance lock coordination backend: ``'table'`` or PostgreSQL ``'advisory_lock'``."""
+
     task_reservation_table_name: "str | None" = None
     """Permanent task-reservation table name; ``None`` derives it from the queue-task table."""
 
@@ -163,6 +172,9 @@ class SQLSpecBackendConfig:
             msg = "SQLSpecBackendConfig.terminal_ttl must be greater than 0."
             raise QueueConfigurationError(msg)
         self.migration_mode = validate_migration_mode(self.migration_mode)
+        self.maintenance_coordination = validate_maintenance_coordination(self.maintenance_coordination)
+        if self.maintenance_coordination == "advisory_lock" and self.sqlspec_config is not None:
+            validate_advisory_lock_adapter(self.sqlspec_config, parameter_name="SQLSpecBackendConfig.sqlspec_config")
         self.event_history_extra_columns = validate_event_history_extra_columns(self.event_history_extra_columns)
         self.column_map = resolve_column_map(self.column_map)
         self.native_json_columns = validate_native_json_columns(frozenset(self.native_json_columns))
@@ -183,6 +195,8 @@ class SQLSpecBackendConfig:
                 validate_queue_sqlspec_config(sqlspec_config, parameter_name="SQLSpecBackendConfig.sqlspec")
         if sqlspec_config is None:
             return
+        if self.maintenance_coordination == "advisory_lock":
+            validate_advisory_lock_adapter(sqlspec_config, parameter_name="SQLSpecBackendConfig.sqlspec_config")
 
         configure_events_migration_extension(
             cast("SQLSpecConfig", sqlspec_config),
@@ -209,6 +223,7 @@ class SQLSpecBackendConfig:
             event_history_table_name=self.event_history_table_name,
             event_history_extra_columns=self.event_history_extra_columns,
             maintenance_table_name=self.maintenance_table_name,
+            maintenance_coordination=self.maintenance_coordination,
             task_reservation_table_name=self.task_reservation_table_name,
             column_map=self.column_map,
             manage_schema=self.manage_schema,

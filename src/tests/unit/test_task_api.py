@@ -524,3 +524,49 @@ def test_retry_backoff_is_normalized_into_task_metadata_and_using() -> None:
 def test_retry_backoff_rejects_invalid_policy(kwargs: dict[str, float]) -> None:
     with pytest.raises(ValueError, match="RetryBackoff"):
         RetryBackoff(**kwargs)
+
+
+def test_task_on_final_failure_is_preserved_and_overridden_by_using() -> "None":
+    def first_handler(record: "QueuedTaskRecord", exc: "BaseException") -> "None":
+        del record, exc
+
+    async def second_handler(record: "QueuedTaskRecord", exc: "BaseException") -> "None":
+        del record, exc
+
+    @task("tasks.final_failure_contract", on_final_failure=first_handler)
+    async def sample_task() -> "None":
+        return None
+
+    preserved = sample_task.using(priority=5)
+    overridden = sample_task.using(on_final_failure=second_handler)
+
+    assert sample_task.on_final_failure is first_handler
+    assert preserved.on_final_failure is first_handler
+    assert overridden.on_final_failure is second_handler
+
+
+def test_schedule_config_resident_only_metadata_and_copy() -> "None":
+    @task("tasks.resident_schedule", interval=60, resident_only=True)
+    async def resident_task() -> "None":
+        return None
+
+    @task("tasks.shared_schedule", interval=60)
+    async def shared_task() -> "None":
+        return None
+
+    resident_schedule = get_scheduled_tasks()["tasks.resident_schedule"]
+    shared_schedule = get_scheduled_tasks()["tasks.shared_schedule"]
+    copied = resident_schedule.copy_for_task("tasks.resident_copy")
+
+    assert resident_schedule.resident_only is True
+    assert resident_schedule.as_metadata()["resident_only"] is True
+    assert shared_schedule.resident_only is False
+    assert "resident_only" not in shared_schedule.as_metadata()
+    assert copied.resident_only is True
+    assert copied.task_name == "tasks.resident_copy"
+
+
+@pytest.mark.parametrize("invalid_value", ["yes", 1, None])
+def test_schedule_config_rejects_non_bool_resident_only(invalid_value: "object") -> "None":
+    with pytest.raises(TypeError, match="resident_only"):
+        ScheduleConfig(task_name="tasks.invalid_resident", interval=10, resident_only=cast("bool", invalid_value))

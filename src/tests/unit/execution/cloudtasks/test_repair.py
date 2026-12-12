@@ -793,3 +793,154 @@ async def test_repair_failure_cancellation_propagates_and_releases_maintenance(h
     assert recovered.outcome == "completed"
     external_phase = next(phase for phase in recovered.phases if phase.phase == "external")
     assert external_phase.changed == 1
+
+
+async def test_cloudrun_deferred_scheduler_schedules_reuses_and_skips_beyond_horizon(
+    shared_storage: "str", cloud_tasks_config: "Callable[..., CloudTasksExecutionConfig]"
+) -> "None":
+    from litestar_queues.execution.cloudrun import CloudRunExecutionBackend, CloudRunExecutionConfig
+    from litestar_queues.execution.cloudtasks import CloudTasksExecutionBackend
+    from tests.unit.execution.cloudtasks._fakes import FakeCloudTasksClient
+
+    @task("cloudrun.deferred.schedule_probe")
+    async def deferred_probe() -> "None":
+        return None
+
+    tasks_client = FakeCloudTasksClient()
+    cloudtasks_cfg = cloud_tasks_config()
+    cloudrun_cfg = CloudRunExecutionConfig(
+        project_id="example-project", job_name="worker-job", deferred_scheduler="cloudtasks"
+    )
+    cloudtasks_backend = CloudTasksExecutionBackend(execution_config=cloudtasks_cfg, client=tasks_client)
+    cloudrun_backend = CloudRunExecutionBackend(execution_config=cloudrun_cfg)
+
+    async with QueueService(
+        QueueConfig(
+            queue_backend=shared_storage,
+            execution_backend=cloudrun_cfg,
+            execution_backends=(cloudtasks_cfg,),
+            worker=WorkerConfig(placement="external"),
+        ),
+        execution_backend=cloudrun_backend,
+    ) as service:
+        service._execution_backends["cloudtasks"] = cloudtasks_backend
+
+        res_2h = await service.enqueue(deferred_probe, run_after=timedelta(hours=2))
+        assert res_2h.record is not None
+        assert res_2h.record.execution_backend == "cloudrun"
+        first_ref = res_2h.record.execution_ref
+        assert first_ref is not None
+        assert "/queues/" in first_ref and "/tasks/" in first_ref
+        assert len(tasks_client.create_calls) == 1
+
+        repeated_ref = await cloudrun_backend.schedule(service, res_2h.record)
+        assert repeated_ref == first_ref
+        assert tasks_client.existing == {first_ref}
+        assert {call.name for call in tasks_client.create_calls} == {first_ref}
+        reloaded = await service.get_task(res_2h.id)
+        assert reloaded is not None
+        assert reloaded.execution_ref == first_ref
+
+        res_45d = await service.enqueue(deferred_probe, run_after=timedelta(days=45))
+        assert res_45d.record is not None
+        assert res_45d.record.execution_ref is None
+        assert tasks_client.existing == {first_ref}
+
+
+async def test_cloudrun_repair_schedules_within_horizon_and_defers_beyond_horizon(
+    shared_storage: "str", cloud_tasks_config: "Callable[..., CloudTasksExecutionConfig]"
+) -> "None":
+    from litestar_queues.execution.cloudrun import CloudRunExecutionBackend, CloudRunExecutionConfig
+    from litestar_queues.execution.cloudtasks import CloudTasksExecutionBackend
+    from tests.unit.execution.cloudtasks._fakes import FakeCloudTasksClient
+
+    tasks_client = FakeCloudTasksClient()
+    cloudtasks_cfg = cloud_tasks_config()
+    cloudrun_cfg = CloudRunExecutionConfig(
+        project_id="example-project", job_name="worker-job", deferred_scheduler="cloudtasks"
+    )
+    cloudtasks_backend = CloudTasksExecutionBackend(execution_config=cloudtasks_cfg, client=tasks_client)
+    cloudrun_backend = CloudRunExecutionBackend(execution_config=cloudrun_cfg)
+
+    async with QueueService(
+        QueueConfig(
+            queue_backend=shared_storage,
+            execution_backend=cloudrun_cfg,
+            execution_backends=(cloudtasks_cfg,),
+            worker=WorkerConfig(placement="external"),
+        ),
+        execution_backend=cloudrun_backend,
+    ) as service:
+        service._execution_backends["cloudtasks"] = cloudtasks_backend
+        storage = service.get_queue_backend()
+        near_record = await storage.enqueue(
+            "cloudrun.deferred.repair_near",
+            execution_backend="cloudrun",
+            scheduled_at=datetime.now(UTC) + timedelta(days=5),
+        )
+        far_record = await storage.enqueue(
+            "cloudrun.deferred.repair_far",
+            execution_backend="cloudrun",
+            scheduled_at=datetime.now(UTC) + timedelta(days=45),
+        )
+
+        result = await cloudrun_backend.repair(service, limit=10)
+
+        assert result == DispatchRepairResult(examined=2, changed=1, unchanged=1)
+        near_after = await service.get_task(near_record.id)
+        far_after = await service.get_task(far_record.id)
+        assert near_after is not None and near_after.execution_ref is not None
+        assert far_after is not None and far_after.execution_ref is None
+        assert len(tasks_client.create_calls) == 1
+
+
+async def test_cloudrun_reconcile_skips_wakeup_ref_and_cancel_delegates_to_cloudtasks(
+    shared_storage: "str", cloud_tasks_config: "Callable[..., CloudTasksExecutionConfig]"
+) -> "None":
+    from litestar_queues.execution.cloudrun import CloudRunExecutionBackend, CloudRunExecutionConfig
+    from litestar_queues.execution.cloudtasks import CloudTasksExecutionBackend
+    from tests.unit.execution.cloudtasks._fakes import FakeCloudTasksClient
+
+    class _ForbiddenExecutionsClient:
+        async def get_execution(self, *, name: "str") -> "Any":
+            del name
+            pytest.fail("Cloud Run reconcile() must not probe Executions API with a Cloud Tasks wakeup ref.")
+
+        async def cancel_execution(self, *, name: "str") -> "Any":
+            del name
+            pytest.fail("Cloud Run cancel_execution() must delegate wakeup cancellation to Cloud Tasks.")
+
+    @task("cloudrun.deferred.cancel_probe")
+    async def cancel_probe() -> "None":
+        return None
+
+    tasks_client = FakeCloudTasksClient()
+    cloudtasks_cfg = cloud_tasks_config()
+    cloudrun_cfg = CloudRunExecutionConfig(
+        project_id="example-project", job_name="worker-job", deferred_scheduler="cloudtasks"
+    )
+    cloudtasks_backend = CloudTasksExecutionBackend(execution_config=cloudtasks_cfg, client=tasks_client)
+    cloudrun_backend = CloudRunExecutionBackend(
+        execution_config=cloudrun_cfg, executions_client=cast("Any", _ForbiddenExecutionsClient())
+    )
+
+    async with QueueService(
+        QueueConfig(
+            queue_backend=shared_storage,
+            execution_backend=cloudrun_cfg,
+            execution_backends=(cloudtasks_cfg,),
+            worker=WorkerConfig(placement="external"),
+        ),
+        execution_backend=cloudrun_backend,
+    ) as service:
+        service._execution_backends["cloudtasks"] = cloudtasks_backend
+        enqueued = await service.enqueue(cancel_probe, run_after=timedelta(hours=3))
+        assert enqueued.record is not None
+        wakeup_ref = enqueued.record.execution_ref
+        assert wakeup_ref is not None
+
+        assert await cloudrun_backend.reconcile(service, enqueued.record) is None
+
+        cancel_result = await cloudrun_backend.cancel_execution(service, enqueued.record)
+        assert cancel_result.status == "accepted"
+        assert tasks_client.delete_calls == [wakeup_ref]

@@ -1,4 +1,6 @@
 import asyncio
+import sys
+import types
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
@@ -7,6 +9,8 @@ from litestar.channels.backends.memory import MemoryChannelsBackend
 from litestar.connection import ASGIConnection
 from litestar.exceptions import WebSocketDisconnect, WebSocketException
 from litestar.handlers.base import BaseRouteHandler
+from litestar.handlers.http_handlers import HTTPRouteHandler
+from litestar.handlers.websocket_handlers import WebsocketRouteHandler
 from litestar.testing import create_test_client
 
 from litestar_queues import WorkerConfig
@@ -17,7 +21,7 @@ from litestar_queues.exceptions import QueueConfigurationError
 from tests.helpers._timing import wait_until
 
 if TYPE_CHECKING:
-    from litestar.handlers.websocket_handlers import WebsocketRouteHandler
+    from collections.abc import Callable
 
 
 def test_build_stream_router_registers_all_scopes_by_default() -> None:
@@ -37,6 +41,67 @@ def test_build_stream_router_registers_all_scopes_by_default() -> None:
         "/queues/events/sse/global",
         "/queues/events/sse/custom/{scope_key:str}",
     }
+
+
+def test_build_stream_router_without_litestar_asyncapi_is_noop(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "litestar_asyncapi", None)
+    router = _build_stream_router(
+        QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory"), EventStreamConfig()
+    )
+
+    assert len(_stream_paths(router)) == 10
+
+
+@pytest.mark.parametrize(
+    ("path", "expected_handler_type", "expected_content_type"),
+    [
+        ("/tasks/{task_id:str}", WebsocketRouteHandler, "application/json"),
+        ("/queues/{queue:str}", WebsocketRouteHandler, "application/json"),
+        ("/workers/{worker_id:str}", WebsocketRouteHandler, "application/json"),
+        ("/global", WebsocketRouteHandler, "application/json"),
+        ("/custom/{scope_key:str}", WebsocketRouteHandler, "application/json"),
+        ("/sse/tasks/{task_id:str}", HTTPRouteHandler, "text/event-stream"),
+        ("/sse/queues/{queue:str}", HTTPRouteHandler, "text/event-stream"),
+        ("/sse/workers/{worker_id:str}", HTTPRouteHandler, "text/event-stream"),
+        ("/sse/global", HTTPRouteHandler, "text/event-stream"),
+        ("/sse/custom/{scope_key:str}", HTTPRouteHandler, "text/event-stream"),
+    ],
+)
+def test_build_stream_router_attaches_asyncapi_metadata_to_route_handlers(
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    expected_handler_type: type[BaseRouteHandler],
+    expected_content_type: str,
+) -> None:
+    stub = types.ModuleType("litestar_asyncapi")
+    recorded_by_path: dict[str, tuple[type[Any], dict[str, Any]]] = {}
+
+    def _fake_asyncapi_message(**kwargs: Any) -> "Callable[[Any], Any]":
+        def _decorator(target: Any) -> Any:
+            for route_path in target.paths:
+                recorded_by_path[route_path] = (type(target), kwargs)
+            return target
+
+        return _decorator
+
+    setattr(stub, "asyncapi_message", _fake_asyncapi_message)
+    monkeypatch.setitem(sys.modules, "litestar_asyncapi", stub)
+
+    router = _build_stream_router(
+        QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory"), EventStreamConfig()
+    )
+    handler = _any_route_handler(router, path)
+
+    assert isinstance(handler, expected_handler_type)
+    recorded_type, recorded_kwargs = recorded_by_path[path]
+    assert issubclass(recorded_type, expected_handler_type)
+    assert recorded_kwargs == {
+        "action": "send",
+        "payload": QueueEvent,
+        "name": "QueueEvent",
+        "content_type": expected_content_type,
+    }
+    assert len(recorded_by_path) == 10
 
 
 def test_build_stream_router_narrows_to_configured_scopes() -> None:
@@ -189,6 +254,19 @@ def _stream_handler(router: Any, path: str) -> "WebsocketRouteHandler":
         handler = route.route_handler
         if path in handler.paths:
             return cast("WebsocketRouteHandler", handler)
+    msg = f"No stream handler registered for {path!r}."
+    raise AssertionError(msg)
+
+
+def _any_route_handler(router: Any, path: str) -> BaseRouteHandler:
+    for route in router.routes:
+        handlers = getattr(route, "route_handlers", None)
+        if handlers is None:
+            handler = getattr(route, "route_handler", None)
+            handlers = () if handler is None else (handler,)
+        for handler in handlers:
+            if path in handler.paths:
+                return cast("BaseRouteHandler", handler)
     msg = f"No stream handler registered for {path!r}."
     raise AssertionError(msg)
 

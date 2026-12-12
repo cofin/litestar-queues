@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from litestar_queues.service import QueueService
 
 __all__ = (
+    "FinalFailureHandler",
     "RetryBackoff",
     "ScheduleConfig",
     "Task",
@@ -52,6 +53,7 @@ T = TypeVar("T")
 TaskCallable = Callable[P, T | Awaitable[T]]
 AnyTaskCallable = Callable[..., Any]
 StaleFailureHandler = Callable[["QueuedTaskRecord"], object | Awaitable[object]]
+FinalFailureHandler = Callable[["QueuedTaskRecord", BaseException], object | Awaitable[object]]
 
 TaskUniqueBy = Literal["task", "arguments"]
 """Identity source for task uniqueness: the registered task name or the normalized call arguments."""
@@ -143,7 +145,14 @@ class ScheduleConfig:
     jitter: "timedelta | int | float" = 0
     """Maximum random scheduling offset as a duration or seconds."""
 
+    resident_only: "bool" = False
+    """Whether this schedule runs only under resident workers and is skipped by non-resident maintenance or consumers."""
+
     def __post_init__(self) -> "None":
+        resident_only: "object" = self.resident_only
+        if not isinstance(resident_only, bool):
+            msg = "Schedule resident_only must be a bool"
+            raise TypeError(msg)
         if self.cron is not None and self.interval is not None:
             msg = "Cannot specify both cron and interval"
             raise ValueError(msg)
@@ -190,7 +199,7 @@ class ScheduleConfig:
 
     def as_metadata(self) -> "dict[str, Any]":
         """Return a JSON-compatible metadata representation."""
-        return {
+        metadata: "dict[str, Any]" = {
             "cron": self.cron,
             "initial_delay": self._initial_delay_value.total_seconds(),
             "interval": self._interval_value.total_seconds() if self._interval_value is not None else None,
@@ -198,6 +207,9 @@ class ScheduleConfig:
             "task_name": self.task_name,
             "timezone": self.timezone,
         }
+        if self.resident_only:
+            metadata["resident_only"] = True
+        return metadata
 
     def copy_for_task(self, task_name: "str") -> "ScheduleConfig":
         """Return this normalized schedule for another task name."""
@@ -208,6 +220,7 @@ class ScheduleConfig:
             interval=self._interval_value,
             jitter=self._jitter_value,
             timezone=self.timezone,
+            resident_only=self.resident_only,
         )
 
     def _parse_cron(self) -> "_ParsedCron":
@@ -416,6 +429,7 @@ class TaskResult:
 class Task(Generic[P, T]):
     """Registered task wrapper with direct call and enqueue APIs."""
 
+    _on_final_failure: "FinalFailureHandler | None"
     _unique_by: "TaskUniqueBy | None"
     _unique_until: "TaskUniqueUntil"
 
@@ -431,6 +445,7 @@ class Task(Generic[P, T]):
         "_log_level",
         "_log_success",
         "_name",
+        "_on_final_failure",
         "_on_stale_failure",
         "_priority",
         "_queue",
@@ -468,6 +483,7 @@ class Task(Generic[P, T]):
         requeue_on_stale: "bool | None" = None,
         requeue_on_shutdown: "bool | None" = None,
         on_stale_failure: "StaleFailureHandler | None" = None,
+        on_final_failure: "FinalFailureHandler | None" = None,
         sync_to_thread: "bool | None" = None,
         actor: "QueueEventActor | Callable[[], QueueEventActor] | None" = None,
     ) -> "None":
@@ -493,6 +509,7 @@ class Task(Generic[P, T]):
         self._requeue_on_stale = requeue_on_stale
         self._requeue_on_shutdown = requeue_on_shutdown
         self._on_stale_failure = on_stale_failure
+        self._on_final_failure = on_final_failure
         self._actor = actor
 
     @property
@@ -594,6 +611,11 @@ class Task(Generic[P, T]):
     def on_stale_failure(self) -> "StaleFailureHandler | None":
         """Callback invoked after this task reaches terminal stale failure."""
         return self._on_stale_failure
+
+    @property
+    def on_final_failure(self) -> "FinalFailureHandler | None":
+        """Callback invoked after this task reaches terminal failure."""
+        return self._on_final_failure
 
     @property
     def function(self) -> "TaskCallable[P, T]":
@@ -743,6 +765,7 @@ class Task(Generic[P, T]):
         requeue_on_stale: "bool | None" = None,
         requeue_on_shutdown: "bool | None" = None,
         on_stale_failure: "StaleFailureHandler | None" = None,
+        on_final_failure: "FinalFailureHandler | None" = None,
         sync_to_thread: "bool | None" = None,
     ) -> "Task[P, T]":
         """Return a configured copy with enqueue overrides."""
@@ -768,6 +791,7 @@ class Task(Generic[P, T]):
             requeue_on_stale=requeue_on_stale if requeue_on_stale is not None else self._requeue_on_stale,
             requeue_on_shutdown=(requeue_on_shutdown if requeue_on_shutdown is not None else self._requeue_on_shutdown),
             on_stale_failure=on_stale_failure if on_stale_failure is not None else self._on_stale_failure,
+            on_final_failure=on_final_failure if on_final_failure is not None else self._on_final_failure,
         )
 
     async def enqueue(self, *args: "P.args", **kwargs: "P.kwargs") -> "TaskResult":
@@ -936,6 +960,7 @@ def task(
     requeue_on_stale: "bool | None" = None,
     requeue_on_shutdown: "bool | None" = None,
     on_stale_failure: "StaleFailureHandler | None" = None,
+    on_final_failure: "FinalFailureHandler | None" = None,
     sync_to_thread: "bool | None" = None,
     actor: "QueueEventActor | Callable[[], QueueEventActor] | None" = None,
     cron: "str | None" = None,
@@ -943,6 +968,7 @@ def task(
     timezone: "str" = "UTC",
     initial_delay: "float | timedelta" = 0,
     jitter: "float | timedelta" = 0,
+    resident_only: "bool" = False,
 ) -> "Callable[[AnyTaskCallable], Task[Any, Any]]": ...
 
 
@@ -968,6 +994,7 @@ def task(
     requeue_on_stale: "bool | None" = None,
     requeue_on_shutdown: "bool | None" = None,
     on_stale_failure: "StaleFailureHandler | None" = None,
+    on_final_failure: "FinalFailureHandler | None" = None,
     sync_to_thread: "bool | None" = None,
     actor: "QueueEventActor | Callable[[], QueueEventActor] | None" = None,
     cron: "str | None" = None,
@@ -975,6 +1002,7 @@ def task(
     timezone: "str" = "UTC",
     initial_delay: "float | timedelta" = 0,
     jitter: "float | timedelta" = 0,
+    resident_only: "bool" = False,
 ) -> "Task[Any, Any] | Callable[[AnyTaskCallable], Task[Any, Any]]":
     """Register a callable as a queue task.
 
@@ -997,6 +1025,7 @@ def task(
             interval=interval,
             jitter=jitter,
             timezone=timezone,
+            resident_only=resident_only,
         )
         if cron is not None or interval is not None
         else None
@@ -1027,6 +1056,7 @@ def task(
             requeue_on_stale=requeue_on_stale,
             requeue_on_shutdown=requeue_on_shutdown,
             on_stale_failure=on_stale_failure,
+            on_final_failure=on_final_failure,
             sync_to_thread=sync_to_thread,
             actor=actor,
         )

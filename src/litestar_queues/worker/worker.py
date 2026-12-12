@@ -6,6 +6,7 @@ import logging
 import os
 import random
 import time
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
@@ -158,6 +159,7 @@ class Worker:
             worker_id=self._worker_id,
             jitter_fraction=worker_config.heartbeat_jitter_fraction,
             on_claim_lost=self._cancel_claim_lost_task if worker_config.cancel_on_claim_loss else None,
+            threaded=worker_config.threaded_heartbeat,
         )
         self._queues = worker_config.queues
         self._running_tasks: "dict[asyncio.Task[None], QueuedTaskRecord]" = {}
@@ -393,7 +395,7 @@ class Worker:
                 record.id, worker_id=self._worker_id, expected_retry_count=record.retry_count
             )
             if assigned is not None:
-                owned.append(assigned)
+                owned.append(replace(assigned, kwargs=record.kwargs))
         claimed = owned
         wakeup_started_at = self._wakeup_started_at
         self._wakeup_started_at = None

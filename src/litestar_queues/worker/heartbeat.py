@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import logging
 import random
+import threading
 import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -16,12 +17,15 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
     from typing import Protocol
 
+    from litestar_queues.backends.base import ThreadedHeartbeater
     from litestar_queues.models import HeartbeatTouchResult, QueuedTaskRecord
 
     class _HeartbeatBackend(Protocol):
         async def touch_heartbeats(self, touches: "Sequence[HeartbeatTouch]") -> "HeartbeatTouchResult": ...
 
         async def get_task(self, task_id: "UUID") -> "QueuedTaskRecord | None": ...
+
+        def open_threaded_heartbeater(self) -> "ThreadedHeartbeater": ...
 
     class _ObservabilityRuntime(Protocol):
         def record_counter(self, name: "str", value: "int" = 1, *, attributes: "Mapping[str, str]") -> "None": ...
@@ -62,25 +66,30 @@ class SingleTaskBeatSink:
     next attempt instead of losing it.
     """
 
-    __slots__ = ("_detail", "_task_id")
+    __slots__ = ("_detail", "_lock", "_task_id")
 
     def __init__(self, task_id: "UUID") -> "None":
         self._task_id = task_id
         self._detail: "str | None" = None
+        self._lock = threading.Lock()
 
     def record_beat(self, task_id: "str", detail: "str | None") -> "None":
         """Store the latest progress detail for the bound task."""
         with contextlib.suppress(ValueError):
             if UUID(task_id) == self._task_id:
-                self._detail = detail[:256] if isinstance(detail, str) else None
+                capped = detail[:256] if isinstance(detail, str) else None
+                with self._lock:
+                    self._detail = capped
 
     def peek_detail(self) -> "str | None":
         """Return the currently pending detail without clearing it."""
-        return self._detail
+        with self._lock:
+            return self._detail
 
     def clear_detail(self) -> "None":
         """Clear the pending detail after a successful heartbeat touch."""
-        self._detail = None
+        with self._lock:
+            self._detail = None
 
 
 class WorkerHeartbeatManager:
@@ -88,15 +97,22 @@ class WorkerHeartbeatManager:
 
     __slots__ = (
         "_beats",
+        "_claim_loss_tasks",
+        "_heartbeater",
         "_interval",
         "_jitter_fraction",
+        "_lock",
         "_logger",
+        "_loop",
         "_miss_threshold",
         "_on_claim_lost",
         "_registrations",
         "_service",
         "_stop_event",
         "_task",
+        "_thread",
+        "_thread_stop",
+        "_threaded",
         "_worker_id",
     )
 
@@ -109,6 +125,7 @@ class WorkerHeartbeatManager:
         worker_id: "str",
         jitter_fraction: "float" = 0.1,
         on_claim_lost: "Callable[[UUID], None] | None" = None,
+        threaded: "bool" = False,
     ) -> "None":
         self._service = service
         self._on_claim_lost = on_claim_lost
@@ -119,79 +136,132 @@ class WorkerHeartbeatManager:
         self._miss_threshold = max(1, miss_threshold)
         self._worker_id = worker_id
         self._jitter_fraction = max(0.0, jitter_fraction)
+        self._threaded = threaded
+        self._lock = threading.Lock()
         self._registrations: "dict[UUID, _HeartbeatRegistration]" = {}
         self._beats: "dict[UUID, str | None]" = {}
         self._stop_event = asyncio.Event()
         self._task: "asyncio.Task[None] | None" = None
+        self._thread_stop = threading.Event()
+        self._thread: "threading.Thread | None" = None
+        self._heartbeater: "ThreadedHeartbeater | None" = None
+        self._loop: "asyncio.AbstractEventLoop | None" = None
+        self._claim_loss_tasks: "set[asyncio.Task[None]]" = set()
 
     @property
     def has_registrations(self) -> "bool":
         """Whether any tasks are currently registered for heartbeat ticks."""
-        return bool(self._registrations)
+        with self._lock:
+            return bool(self._registrations)
 
     def register(self, task_id: "UUID", *, expected_retry_count: "int | None") -> "None":
         """Register a running task for bulk heartbeat ticks."""
-        is_new = task_id not in self._registrations
-        self._registrations[task_id] = _HeartbeatRegistration(expected_retry_count=expected_retry_count)
+        with self._lock:
+            is_new = task_id not in self._registrations
+            self._registrations[task_id] = _HeartbeatRegistration(expected_retry_count=expected_retry_count)
         if is_new:
             self._record_gauge_delta("litestar_queues.heartbeat.active", 1)
 
     def unregister(self, task_id: "UUID") -> "None":
         """Remove a task from heartbeat ticks."""
-        if task_id not in self._registrations:
-            return
-        del self._registrations[task_id]
-        self._beats.pop(task_id, None)
+        with self._lock:
+            if task_id not in self._registrations:
+                return
+            del self._registrations[task_id]
+            self._beats.pop(task_id, None)
         self._record_gauge_delta("litestar_queues.heartbeat.active", -1)
 
     def record_beat(self, task_id: "str", detail: "str | None") -> "None":
         """Store the latest progress detail for a registered task."""
         with contextlib.suppress(ValueError):
             parsed_task_id = UUID(task_id)
-            if parsed_task_id in self._registrations:
-                self._beats[parsed_task_id] = detail[:256] if isinstance(detail, str) else None
+            capped = detail[:256] if isinstance(detail, str) else None
+            with self._lock:
+                if parsed_task_id in self._registrations:
+                    self._beats[parsed_task_id] = capped
 
     async def start(self) -> "None":
         """Start the background heartbeat loop once."""
-        if self._task is not None and not self._task.done():
+        if not self._threaded:
+            if self._task is not None and not self._task.done():
+                return
+            self._stop_event.clear()
+            self._task = asyncio.create_task(self._run())
             return
-        self._stop_event.clear()
-        self._task = asyncio.create_task(self._run())
+
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._loop = asyncio.get_running_loop()
+        heartbeater = self._service.get_queue_backend().open_threaded_heartbeater()
+        self._heartbeater = heartbeater
+        self._thread_stop.clear()
+        thread = threading.Thread(
+            target=self._run_threaded, name=f"litestar-queues-heartbeat-{self._worker_id}", daemon=True
+        )
+        self._thread = thread
+        try:
+            thread.start()
+        except BaseException:
+            self._thread = None
+            self._heartbeater = None
+            with contextlib.suppress(Exception):
+                heartbeater.close()
+            raise
 
     async def aclose(self) -> "None":
         """Stop the loop, flush current registrations, and clear local state."""
+        if self._threaded:
+            await self._aclose_threaded()
+            return
         self._stop_event.set()
         task = self._task
         if task is not None and not task.done():
             with contextlib.suppress(asyncio.CancelledError):
                 await task
         await self._tick()
-        for task_id in tuple(self._registrations):
+        self._clear_registrations()
+
+    async def _aclose_threaded(self) -> "None":
+        self._thread_stop.set()
+        thread = self._thread
+        self._thread = None
+        if thread is not None and thread.is_alive():
+            await asyncio.to_thread(thread.join, max(5.0, self._interval + 1.0))
+        if thread is None:
+            heartbeater = self._heartbeater
+            self._heartbeater = None
+            if heartbeater is not None:
+                with contextlib.suppress(Exception):
+                    heartbeater.close()
+        if thread is not None:
+            await asyncio.sleep(0)
+        while self._claim_loss_tasks:
+            pending_claim_losses = tuple(self._claim_loss_tasks)
+            await asyncio.gather(*pending_claim_losses, return_exceptions=True)
+            for pending in pending_claim_losses:
+                self._claim_loss_tasks.discard(pending)
+        self._clear_registrations()
+
+    def _clear_registrations(self) -> "None":
+        with self._lock:
+            remaining = tuple(self._registrations)
+        for task_id in remaining:
             self.unregister(task_id)
-        self._beats.clear()
+        with self._lock:
+            self._beats.clear()
 
-    async def _tick(self) -> "None":
-        registrations = dict(self._registrations)
-        if not registrations:
-            return
-
-        touches = []
-        for task_id, registration in registrations.items():
-            detail = self._beats.get(task_id)
-            touches.append(
+    def _snapshot_touches(self) -> "list[HeartbeatTouch]":
+        with self._lock:
+            return [
                 HeartbeatTouch(
                     task_id=task_id,
                     expected_retry_count=registration.expected_retry_count,
-                    metadata_patch={"progress_detail": detail} if detail else None,
+                    metadata_patch={"progress_detail": detail} if (detail := self._beats.get(task_id)) else None,
                 )
-            )
-        started_at = time.perf_counter()
-        try:
-            result = await self._service.get_queue_backend().touch_heartbeats(touches)
-        except Exception as exc:  # noqa: BLE001 - backend failures must not kill heartbeat loops.
-            self.record_failure(exc)
-            return
+                for task_id, registration in self._registrations.items()
+            ]
 
+    def _record_flush_metrics(self, started_at: "float", result: "HeartbeatTouchResult") -> "dict[str, str]":
         attributes = self._metric_attributes()
         self._service.observability_runtime.record_duration(
             "litestar_queues.heartbeat.flush.duration", time.perf_counter() - started_at, attributes=attributes
@@ -199,23 +269,115 @@ class WorkerHeartbeatManager:
         self._service.observability_runtime.record_counter(
             "litestar_queues.heartbeat.flush", len(result.touched_task_ids), attributes=attributes
         )
+        return attributes
 
-        for task_id in result.touched_task_ids:
-            touched_registration = self._registrations.get(task_id)
-            if touched_registration is not None:
-                touched_registration.consecutive_misses = 0
-                self._beats.pop(task_id, None)
+    def _apply_touch_result(
+        self, result: "HeartbeatTouchResult", *, remove_claim_lost: "bool"
+    ) -> "tuple[int, list[tuple[UUID, int | None]]]":
+        missed_count = 0
+        claim_lost: "list[tuple[UUID, int | None]]" = []
+        with self._lock:
+            for task_id in result.touched_task_ids:
+                touched_registration = self._registrations.get(task_id)
+                if touched_registration is not None:
+                    touched_registration.consecutive_misses = 0
+                    self._beats.pop(task_id, None)
+            for task_id in result.missed_task_ids:
+                missed_registration = self._registrations.get(task_id)
+                if missed_registration is None:
+                    continue
+                missed_registration.consecutive_misses += 1
+                missed_count += 1
+                if missed_registration.consecutive_misses >= self._miss_threshold:
+                    if remove_claim_lost:
+                        self._registrations.pop(task_id, None)
+                        self._beats.pop(task_id, None)
+                    claim_lost.append((task_id, missed_registration.expected_retry_count))
+        return missed_count, claim_lost
 
-        for task_id in result.missed_task_ids:
-            missed_registration = self._registrations.get(task_id)
-            if missed_registration is None:
-                continue
-            missed_registration.consecutive_misses += 1
+    async def _tick(self) -> "None":
+        touches = self._snapshot_touches()
+        if not touches:
+            return
+        started_at = time.perf_counter()
+        try:
+            result = await self._service.get_queue_backend().touch_heartbeats(touches)
+        except Exception as exc:  # noqa: BLE001 - backend failures must not kill heartbeat loops.
+            self.record_failure(exc)
+            return
+
+        attributes = self._record_flush_metrics(started_at, result)
+        missed_count, claim_lost = self._apply_touch_result(result, remove_claim_lost=False)
+        for _ in range(missed_count):
             self._service.observability_runtime.record_counter(
                 "litestar_queues.heartbeat.missed", 1, attributes=attributes
             )
-            if missed_registration.consecutive_misses >= self._miss_threshold:
-                await self._publish_claim_lost(task_id, missed_registration)
+        for task_id, expected_retry_count in claim_lost:
+            await self._publish_claim_lost(task_id, _HeartbeatRegistration(expected_retry_count=expected_retry_count))
+
+    def _tick_threaded(self) -> "None":
+        heartbeater = self._heartbeater
+        if heartbeater is None:
+            return
+        touches = self._snapshot_touches()
+        if not touches:
+            return
+        started_at = time.perf_counter()
+        try:
+            result = heartbeater.touch_heartbeats(touches)
+        except Exception as exc:  # noqa: BLE001 - backend failures must not kill heartbeat loops.
+            self.record_failure(exc)
+            return
+
+        attributes = self._record_flush_metrics(started_at, result)
+        missed_count, claim_lost = self._apply_touch_result(result, remove_claim_lost=True)
+        for _ in range(missed_count):
+            self._service.observability_runtime.record_counter(
+                "litestar_queues.heartbeat.missed", 1, attributes=attributes
+            )
+        for task_id, expected_retry_count in claim_lost:
+            self._record_gauge_delta("litestar_queues.heartbeat.active", -1)
+            self._schedule_claim_lost_from_thread(task_id, expected_retry_count)
+
+    def _schedule_claim_lost_from_thread(self, task_id: "UUID", expected_retry_count: "int | None") -> "None":
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+
+        def _enqueue() -> "None":
+            if loop.is_closed():
+                return
+            task = loop.create_task(
+                self._publish_claim_lost(task_id, _HeartbeatRegistration(expected_retry_count=expected_retry_count))
+            )
+            self._claim_loss_tasks.add(task)
+            task.add_done_callback(self._claim_loss_tasks.discard)
+
+        with contextlib.suppress(RuntimeError):
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(_enqueue)
+
+    def _run_threaded(self) -> "None":
+        try:
+            while not self._thread_stop.is_set():
+                delay = self._next_tick_delay()
+                if self._thread_stop.wait(timeout=delay):
+                    break
+                self._safe_tick_threaded()
+            if self._heartbeater is not None and self.has_registrations:
+                self._safe_tick_threaded()
+        finally:
+            heartbeater = self._heartbeater
+            self._heartbeater = None
+            if heartbeater is not None:
+                with contextlib.suppress(Exception):
+                    heartbeater.close()
+
+    def _safe_tick_threaded(self) -> "None":
+        try:
+            self._tick_threaded()
+        except Exception as exc:  # noqa: BLE001 - defensive loop guard.
+            self.record_failure(exc)
 
     async def _run(self) -> "None":
         while not self._stop_event.is_set():
@@ -251,12 +413,12 @@ class WorkerHeartbeatManager:
 
     async def _wait_for_next_tick(self) -> "bool":
         try:
-            await asyncio.wait_for(self._stop_event.wait(), timeout=self._sleep_interval())
+            await asyncio.wait_for(self._stop_event.wait(), timeout=self._next_tick_delay())
         except TimeoutError:
             return True
         return False
 
-    def _sleep_interval(self) -> "float":
+    def _next_tick_delay(self) -> "float":
         jitter = random.uniform(0, self._jitter_fraction) if self._jitter_fraction else 0  # noqa: S311
         return max(0.0, self._interval * (1 + jitter))
 

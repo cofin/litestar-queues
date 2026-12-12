@@ -657,3 +657,164 @@ async def test_standalone_worker_lifespan_opt_out_skips_app_hooks_but_binds_defa
         assert get_default_service() is worker_service
 
     assert get_default_service() is None
+
+
+async def test_plugin_lifespan_filters_resident_only_schedules_by_placement() -> "None":
+    from litestar_queues import QueueMaintenanceConfig
+    from litestar_queues.execution import BaseExecutionBackend
+    from litestar_queues.execution.factory import _execution_backend_registry
+
+    backend_name = "tests-self-scheduling-resident"
+
+    class _SelfSchedulingBackend(BaseExecutionBackend):
+        __slots__ = ()
+
+        @property
+        def is_external(self) -> "bool":
+            return True
+
+        @property
+        def schedules_on_enqueue(self) -> "bool":
+            return True
+
+        async def schedule(self, service: "QueueService", record: "Any") -> "str | None":
+            del service
+            return f"ref:{record.id}"
+
+    @task("tests.plugin.resident_only", interval=3600, resident_only=True)
+    async def resident_only_task() -> "str":
+        return "resident"
+
+    @task("tests.plugin.shared", interval=3600, resident_only=False)
+    async def shared_task() -> "str":
+        return "shared"
+
+    _execution_backend_registry[backend_name] = _SelfSchedulingBackend
+    try:
+        external_plugin = QueuePlugin(
+            QueueConfig(
+                queue_backend="memory",
+                execution_backend=backend_name,
+                worker=WorkerConfig(placement="external"),
+                maintenance=QueueMaintenanceConfig(),
+            )
+        )
+        external_app = Litestar(plugins=[external_plugin])
+        async with AsyncTestClient(app=external_app):
+            external_backend = external_app.state["queue_service"].get_queue_backend()
+            assert await external_backend.get_task_by_key("scheduled:tests.plugin.shared") is not None
+            assert await external_backend.get_task_by_key("scheduled:tests.plugin.resident_only") is None
+
+        asgi_plugin = QueuePlugin(
+            QueueConfig(queue_backend="memory", execution_backend="local", worker=WorkerConfig(placement="asgi"))
+        )
+        asgi_app = Litestar(plugins=[asgi_plugin])
+        async with AsyncTestClient(app=asgi_app):
+            asgi_backend = asgi_app.state["queue_service"].get_queue_backend()
+            assert await asgi_backend.get_task_by_key("scheduled:tests.plugin.shared") is not None
+            assert await asgi_backend.get_task_by_key("scheduled:tests.plugin.resident_only") is not None
+    finally:
+        _execution_backend_registry.pop(backend_name, None)
+
+
+async def test_plugin_auto_binds_and_rebinds_dishka_container_from_app_state() -> "None":
+    from dishka import FromDishka, Provider, Scope, make_async_container, provide
+    from dishka.integrations.litestar import setup_dishka
+
+    from litestar_queues.integrations.dishka import DishkaTaskDependencyProvider
+
+    class _LabeledProvider(Provider):
+        def __init__(self, label: "str") -> "None":
+            super().__init__()
+            self._label = label
+
+        @provide(scope=Scope.REQUEST)
+        def label(self) -> "str":
+            return self._label
+
+    @task("tests.dishka.auto_bind")
+    async def auto_bind_task(*, label: FromDishka[str]) -> "str":
+        return label
+
+    provider = DishkaTaskDependencyProvider()
+    shared_config = QueueConfig(
+        queue_backend="memory",
+        execution_backend="local",
+        worker=WorkerConfig(placement="asgi", poll_interval=0.01),
+        task_dependency_provider=provider,
+    )
+
+    first_container = make_async_container(_LabeledProvider("first"))
+    second_container = make_async_container(_LabeledProvider("second"))
+    try:
+        first_app = Litestar(plugins=[QueuePlugin(shared_config)], logging_config=None)
+        setup_dishka(first_container, first_app)
+        async with AsyncTestClient(app=first_app) as client:
+            first_result = await client.app.state[shared_config.service_state_key].enqueue(auto_bind_task)
+            await first_result.wait(timeout=5.0, poll_interval=0.01)
+            assert first_result.status == "completed", first_result.error
+            assert first_result.result == "first"
+
+        assert provider._bound_container is None
+        assert provider._auto_bound_container is None
+
+        second_app = Litestar(plugins=[QueuePlugin(shared_config)], logging_config=None)
+        setup_dishka(second_container, second_app)
+        async with AsyncTestClient(app=second_app) as client:
+            second_result = await client.app.state[shared_config.service_state_key].enqueue(auto_bind_task)
+            await second_result.wait(timeout=5.0, poll_interval=0.01)
+            assert second_result.status == "completed", second_result.error
+            assert second_result.result == "second"
+
+        assert provider._bound_container is None
+        assert provider._auto_bound_container is None
+    finally:
+        await first_container.close()
+        await second_container.close()
+
+
+async def test_plugin_preserves_explicit_dishka_container_over_app_state() -> "None":
+    from dishka import FromDishka, Provider, Scope, make_async_container, provide
+    from dishka.integrations.litestar import setup_dishka
+
+    from litestar_queues.integrations.dishka import DishkaTaskDependencyProvider
+
+    class _LabeledProvider(Provider):
+        def __init__(self, label: "str") -> "None":
+            super().__init__()
+            self._label = label
+
+        @provide(scope=Scope.REQUEST)
+        def label(self) -> "str":
+            return self._label
+
+    @task("tests.dishka.explicit_bind")
+    async def explicit_bind_task(*, label: FromDishka[str]) -> "str":
+        return label
+
+    explicit_container = make_async_container(_LabeledProvider("explicit"))
+    app_container = make_async_container(_LabeledProvider("app-state"))
+    provider = DishkaTaskDependencyProvider()
+    provider.bind(explicit_container)
+    plugin = QueuePlugin(
+        QueueConfig(
+            queue_backend="memory",
+            execution_backend="local",
+            worker=WorkerConfig(placement="asgi", poll_interval=0.01),
+            task_dependency_provider=provider,
+        )
+    )
+    app = Litestar(plugins=[plugin], logging_config=None)
+    setup_dishka(app_container, app)
+    try:
+        async with AsyncTestClient(app=app) as client:
+            result = await client.app.state[plugin.config.service_state_key].enqueue(explicit_bind_task)
+            await result.wait(timeout=5.0, poll_interval=0.01)
+            assert result.status == "completed", result.error
+            assert result.result == "explicit"
+
+        assert provider._bound_container is explicit_container
+        assert provider._auto_bound_container is None
+    finally:
+        await explicit_container.close()
+        await app_container.close()

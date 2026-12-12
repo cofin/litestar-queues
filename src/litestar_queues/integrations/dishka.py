@@ -1,6 +1,7 @@
 """Dishka dependency providers for queue tasks and running queue services."""
 
 import inspect
+from collections.abc import Mapping
 from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -21,7 +22,7 @@ except ImportError as exc:  # pragma: no cover - exercised only when dishka extr
     raise MissingDependencyError(_DISHKA_PACKAGE) from exc
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Mapping
+    from collections.abc import AsyncIterator, Callable
 
     from dishka import AsyncContainer, BaseScope
 
@@ -71,6 +72,7 @@ class DishkaTaskDependencyProvider:
     """
 
     __slots__ = (
+        "_auto_bound_container",
         "_bound_container",
         "_container_factory",
         "_dependency_cache",
@@ -85,6 +87,7 @@ class DishkaTaskDependencyProvider:
         """Configure the attempt scope and optional process-local root factory."""
         self._scope = scope
         self._container_factory = container_factory
+        self._auto_bound_container: "AsyncContainer | None" = None
         self._bound_container: "AsyncContainer | None" = None
         self._owned_container: "AsyncContainer | None" = None
         self._open_services = 0
@@ -99,6 +102,31 @@ class DishkaTaskDependencyProvider:
             msg = "Bind the Dishka container before starting QueueService."
             raise QueueConfigurationError(msg)
         self._bound_container = container
+
+    def bind_app_state(self, state: "Any") -> "bool":
+        """Borrow ``dishka_container`` from application state when no container is bound.
+
+        Returns:
+            ``True`` when an application-state container was auto-bound.
+        """
+        if self._bound_container is not None or self._owned_container is not None:
+            return False
+        if isinstance(state, Mapping) or callable(getattr(state, "get", None)):
+            container = state.get("dishka_container")
+        else:
+            container = getattr(state, "dishka_container", None)
+        if container is None:
+            return False
+        self.bind(container)
+        self._auto_bound_container = container
+        return True
+
+    def unbind_app_state(self) -> "None":
+        """Release an auto-bound application-state container after all services close."""
+        if self._auto_bound_container is not None and self._open_services == 0:
+            if self._bound_container is self._auto_bound_container:
+                self._bound_container = None
+            self._auto_bound_container = None
 
     def dependency_parameter_names(self, task: "Task[..., object]") -> "frozenset[str]":
         """Return the positional-or-keyword and keyword-only parameters supplied by Dishka."""

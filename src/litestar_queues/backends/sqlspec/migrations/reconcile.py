@@ -8,6 +8,7 @@ from sqlspec.exceptions import MigrationError, SQLSpecError
 from sqlspec.migrations.schema import SchemaTarget, ensure_schema_async, ensure_schema_sync, metadata_has_index
 from sqlspec.migrations.utils import resolve_default_schema, validate_builtin_reconcile_adapter
 
+from litestar_queues.backends.sqlspec._typing import validate_maintenance_coordination
 from litestar_queues.backends.sqlspec.event_log import create_event_log_store
 from litestar_queues.backends.sqlspec.extension import QUEUE_EXTENSION_NAME
 from litestar_queues.backends.sqlspec.maintenance import create_maintenance_store
@@ -253,16 +254,18 @@ def _resolve_stores(context: "MigrationContext", config: "Any") -> "list[SQLSpec
                     extra_columns=extra_columns,
                 )
             )
-        configured_maintenance = queue_settings.get("maintenance_table_name")
-        maintenance_table_name = str(configured_maintenance) if configured_maintenance is not None else None
-        stores.append(
-            create_maintenance_store(
-                cast("Any", config),
-                queue_table_name=queue_table_name,
-                maintenance_table_name=maintenance_table_name,
-                manage_schema=True,
+        coordination = validate_maintenance_coordination(queue_settings.get("maintenance_coordination", "table"))
+        if coordination != "advisory_lock":
+            configured_maintenance = queue_settings.get("maintenance_table_name")
+            maintenance_table_name = str(configured_maintenance) if configured_maintenance is not None else None
+            stores.append(
+                create_maintenance_store(
+                    cast("Any", config),
+                    queue_table_name=queue_table_name,
+                    maintenance_table_name=maintenance_table_name,
+                    manage_schema=True,
+                )
             )
-        )
         configured_reservation = queue_settings.get("task_reservation_table_name")
         task_reservation_table_name = str(configured_reservation) if configured_reservation is not None else None
         stores.append(

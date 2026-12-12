@@ -5,6 +5,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import threading
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
@@ -14,6 +15,7 @@ from uuid import UUID, uuid4
 import pytest
 
 from litestar_queues import QueueConfig, WorkerConfig
+from litestar_queues.backends.base import ThreadedHeartbeater
 from litestar_queues.backends.ephemeral import NONCE_ENV_VAR, EphemeralQueueBackend
 from litestar_queues.backends.ephemeral import backend as ephemeral_backend_module
 from litestar_queues.backends.ephemeral.codec import MAGIC, encode_payload, record_from_payload, record_to_payload
@@ -27,7 +29,7 @@ from litestar_queues.backends.ephemeral.server import EphemeralServerContext
 from litestar_queues.events import EventHistoryConfig, QueueEvent, QueueEventActor
 from litestar_queues.events.query import QueueEventQuery
 from litestar_queues.exceptions import QueueConfigurationError
-from litestar_queues.models import HeartbeatTouch, QueuedTaskRecord, TaskListPage, TaskRequest
+from litestar_queues.models import HeartbeatTouch, HeartbeatTouchResult, QueuedTaskRecord, TaskListPage, TaskRequest
 from tests.helpers._timing import MutableClock
 from tests.integration._expiry_contract import assert_claim_many_preserves_expired_dispatch_reservation
 
@@ -1250,3 +1252,103 @@ async def test_list_tasks_raises_database_error_without_leaking_path_on_corrupt_
         await backend.list_tasks()
 
     assert backend.path not in str(caught.value)
+
+
+def test_open_threaded_heartbeater_requires_open_backend() -> "None":
+    unopened = EphemeralQueueBackend(QueueConfig(queue_backend="ephemeral"))
+
+    with pytest.raises(QueueConfigurationError, match="litestar run"):
+        unopened.open_threaded_heartbeater()
+
+
+async def test_ephemeral_threaded_heartbeater_updates_sqlite_from_thread(backend: "EphemeralQueueBackend") -> "None":
+    queued = await backend.enqueue("tasks.ephemeral_threaded")
+    claimed = await backend.claim_task(queued.id)
+    assert claimed is not None
+    initial_heartbeat = claimed.heartbeat_at
+    assert initial_heartbeat is not None
+    await asyncio.sleep(0.02)
+
+    heartbeater = backend.open_threaded_heartbeater()
+    assert isinstance(heartbeater, ThreadedHeartbeater)
+    outcomes: "list[HeartbeatTouchResult]" = []
+    connection_states: "list[bool]" = []
+
+    def run_heartbeat() -> "None":
+        touch_result = heartbeater.touch_heartbeats([
+            HeartbeatTouch(
+                task_id=claimed.id,
+                expected_retry_count=claimed.retry_count,
+                metadata_patch={"progress_detail": {"phase": "upload", "percent": 50}},
+            )
+        ])
+        connection_states.append(getattr(heartbeater, "_connection", None) is not None)
+        heartbeater.close()
+        heartbeater.close()
+        connection_states.append(getattr(heartbeater, "_connection", None) is None)
+        outcomes.append(touch_result)
+
+    worker_thread = threading.Thread(target=run_heartbeat)
+    worker_thread.start()
+    worker_thread.join(timeout=5.0)
+    assert not worker_thread.is_alive()
+
+    assert connection_states == [True, True]
+    assert len(outcomes) == 1
+    result = outcomes[0]
+    assert result.touched_task_ids == {claimed.id}
+    assert result.missed_task_ids == set()
+
+    persisted = await backend.get_task(claimed.id)
+    assert persisted is not None
+    assert persisted.heartbeat_at is not None
+    assert persisted.heartbeat_at > initial_heartbeat
+    assert persisted.metadata["progress_detail"] == {"phase": "upload", "percent": 50}
+
+
+@pytest.mark.parametrize("case", ["retry_mismatch", "pending", "missing"])
+async def test_ephemeral_threaded_heartbeater_reports_missed_tasks(
+    backend: "EphemeralQueueBackend", case: "str"
+) -> "None":
+    target_id = uuid4()
+    expected_retry_count: "int | None" = 0
+    if case in {"retry_mismatch", "pending"}:
+        queued = await backend.enqueue("tasks.ephemeral_missed")
+        target_id = queued.id
+        if case == "retry_mismatch":
+            claimed = await backend.claim_task(queued.id)
+            assert claimed is not None
+            expected_retry_count = claimed.retry_count + 1
+
+    heartbeater = backend.open_threaded_heartbeater()
+    outcomes: "list[HeartbeatTouchResult]" = []
+
+    def run_heartbeat() -> "None":
+        outcomes.append(
+            heartbeater.touch_heartbeats([HeartbeatTouch(task_id=target_id, expected_retry_count=expected_retry_count)])
+        )
+        heartbeater.close()
+
+    worker_thread = threading.Thread(target=run_heartbeat)
+    worker_thread.start()
+    worker_thread.join(timeout=5.0)
+    assert not worker_thread.is_alive()
+
+    assert len(outcomes) == 1
+    result = outcomes[0]
+    assert result.touched_task_ids == set()
+    assert result.missed_task_ids == {target_id}
+
+
+async def test_ephemeral_threaded_heartbeater_empty_touch_does_not_open_connection(
+    backend: "EphemeralQueueBackend",
+) -> "None":
+    heartbeater = backend.open_threaded_heartbeater()
+
+    result = heartbeater.touch_heartbeats([])
+    assert getattr(heartbeater, "_connection", None) is None
+    heartbeater.close()
+    heartbeater.close()
+
+    assert result.touched_task_ids == set()
+    assert result.missed_task_ids == set()

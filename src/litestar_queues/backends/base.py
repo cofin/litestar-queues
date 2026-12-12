@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, Self, cast, get_args
+from typing import TYPE_CHECKING, Any, Protocol, Self, cast, get_args, runtime_checkable
 from uuid import uuid4
 
 from litestar_queues.config import STALE_REQUEUE_PRIORITY, queue_backend_name
@@ -36,6 +36,7 @@ __all__ = (
     "VALID_TASK_STATUSES",
     "BaseQueueBackend",
     "DispatchRepairCandidates",
+    "ThreadedHeartbeater",
     "attempts_consumed",
     "interruption_count",
     "is_external_dispatch_reservation",
@@ -106,6 +107,23 @@ def retry_schedule(record: "QueuedTaskRecord", *, now: "datetime | None" = None)
     if max_delay is not None:
         delay = min(delay, float(max_delay))
     return queued_at, queued_at + timedelta(seconds=delay) if delay > 0 else None
+
+
+@runtime_checkable
+class ThreadedHeartbeater(Protocol):
+    """Synchronous, thread-affine heartbeat writer executed on a dedicated worker thread.
+
+    Callers must execute all ``touch_heartbeats()`` calls and ``close()`` on the
+    same heartbeat thread (except closing an unused instance whose thread never started).
+    """
+
+    def touch_heartbeats(self, touches: "Sequence[HeartbeatTouch]") -> "HeartbeatTouchResult":
+        """Refresh heartbeats synchronously for active running task attempts."""
+        ...
+
+    def close(self) -> "None":
+        """Release any thread-affine resources owned by this heartbeater."""
+        ...
 
 
 class BaseQueueBackend:
@@ -567,6 +585,19 @@ class BaseQueueBackend:
             NotImplementedError: Always; every backend must answer this.
         """
         raise NotImplementedError
+
+    def open_threaded_heartbeater(self) -> "ThreadedHeartbeater":
+        """Open a thread-safe synchronous heartbeater for dedicated-thread heartbeat loops.
+
+        Raises:
+            QueueConfigurationError: When the backend does not support threaded heartbeats.
+        """
+        msg = (
+            f"Backend {type(self).__name__} does not support WorkerConfig(threaded_heartbeat=True). "
+            "Use a backend with threaded heartbeat support (InMemoryQueueBackend, EphemeralQueueBackend, "
+            "or SQLSpecQueueBackend) or disable threaded_heartbeat."
+        )
+        raise QueueConfigurationError(msg)
 
     async def requeue_stale_running(
         self, *, stale_after: "timedelta", limit: "int | None" = None

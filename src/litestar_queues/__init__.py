@@ -25,6 +25,7 @@ if TYPE_CHECKING:
         TaskDependencyProvider,
         TaskDependencyResolver,
         TaskErrorSanitizer,
+        TaskPayloadProtector,
         WorkerConfig,
         WorkerPlacement,
     )
@@ -113,6 +114,7 @@ if TYPE_CHECKING:
     from litestar_queues.plugin import QueuePlugin
     from litestar_queues.service import QueueService
     from litestar_queues.task import (
+        FinalFailureHandler,
         RetryBackoff,
         ScheduleConfig,
         Task,
@@ -143,6 +145,7 @@ __all__ = (
     "EventStreamConfig",
     "ExecutionBackendConfig",
     "ExecutionBackendConfigProtocol",
+    "FinalFailureHandler",
     "HeartbeatTouch",
     "HeartbeatTouchResult",
     "ImmediateExecutionBackend",
@@ -202,6 +205,7 @@ __all__ = (
     "TaskIdentityError",
     "TaskIdentityTooLargeError",
     "TaskListPage",
+    "TaskPayloadProtector",
     "TaskRequest",
     "TaskReservation",
     "TaskResult",
@@ -263,6 +267,7 @@ _EXPORTS = {
     "EventStreamConfig": "litestar_queues.events",
     "ExecutionBackendConfig": "litestar_queues.config",
     "ExecutionBackendConfigProtocol": "litestar_queues.config",
+    "FinalFailureHandler": "litestar_queues.task",
     "HeartbeatTouch": "litestar_queues.models",
     "HeartbeatTouchResult": "litestar_queues.models",
     "ImmediateExecutionBackend": "litestar_queues.execution",
@@ -308,6 +313,7 @@ _EXPORTS = {
     "TaskDependencyProvider": "litestar_queues.config",
     "TaskDependencyResolver": "litestar_queues.config",
     "TaskErrorSanitizer": "litestar_queues.config",
+    "TaskPayloadProtector": "litestar_queues.config",
     "TaskExecutionContext": "litestar_queues.events",
     "TaskExitCode": "litestar_queues.consumer",
     "TaskIdentityError": "litestar_queues.exceptions",
