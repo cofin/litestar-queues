@@ -63,7 +63,6 @@ def create_app() -> tuple[Litestar, QueuePlugin]:
 
     app = Litestar(route_handlers=[enqueue_greeting], plugins=[queue_plugin], lifespan=[dishka_lifespan])
     setup_dishka(container, app)
-    dependencies.bind(container)
     return app, queue_plugin
 
 

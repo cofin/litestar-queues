@@ -1,0 +1,38 @@
+<div class="lq-diagram lq-diagram--threaded-heartbeat">
+  <svg viewBox="0 0 900 225" role="img" aria-labelledby="lq-th-title lq-th-desc">
+    <title id="lq-th-title">Dedicated-Thread Heartbeat Isolation</title>
+    <desc id="lq-th-desc">When WorkerConfig.threaded_heartbeat is enabled, a dedicated daemon thread writes fenced heartbeats via ThreadedHeartbeater even when CPU-bound work blocks the main asyncio event loop, signaling claim loss back via call_soon_threadsafe.</desc>
+
+    <rect x="18" y="22" width="268" height="180" rx="12" fill="var(--lq-card)" stroke="var(--lq-blue)" stroke-width="2" />
+    <text x="152" y="52" text-anchor="middle" fill="var(--lq-text)" font-size="13.5" font-weight="700">Main Asyncio Event Loop</text>
+    <text x="152" y="74" text-anchor="middle" fill="var(--lq-blue)" font-size="11" font-family="monospace">Worker / consume_one()</text>
+    <text x="152" y="102" text-anchor="middle" fill="var(--lq-muted)" font-size="10.5">Runs task coroutine or sync work</text>
+    <text x="152" y="124" text-anchor="middle" fill="var(--lq-muted)" font-size="10.5">Records beat() progress under Lock</text>
+    <text x="152" y="146" text-anchor="middle" fill="var(--lq-rose)" font-size="10.5">May block on heavy CPU work</text>
+    <text x="152" y="172" text-anchor="middle" fill="var(--lq-emerald)" font-size="10.5">Receives claim loss via callback</text>
+
+    <line class="lq-diagram-flow" x1="286" y1="84" x2="344" y2="84" stroke="var(--lq-blue)" stroke-width="2.5" />
+    <text x="315" y="74" text-anchor="middle" fill="var(--lq-muted)" font-size="9.5">beats</text>
+
+    <line class="lq-diagram-flow" x1="344" y1="152" x2="286" y2="152" stroke="var(--lq-rose)" stroke-width="2.5" />
+    <text x="315" y="170" text-anchor="middle" fill="var(--lq-rose)" font-size="9.5">claim lost</text>
+
+    <rect x="344" y="22" width="252" height="180" rx="12" fill="var(--lq-card)" stroke="var(--lq-emerald)" stroke-width="2" />
+    <text x="470" y="52" text-anchor="middle" fill="var(--lq-text)" font-size="13.5" font-weight="700">Heartbeat Daemon Thread</text>
+    <text x="470" y="74" text-anchor="middle" fill="var(--lq-emerald)" font-size="11" font-family="monospace">ThreadedHeartbeater</text>
+    <text x="470" y="102" text-anchor="middle" fill="var(--lq-muted)" font-size="10.5">Owns touch_heartbeats() + close()</text>
+    <text x="470" y="124" text-anchor="middle" fill="var(--lq-muted)" font-size="10.5">Single-thread pool / loop affinity</text>
+    <text x="470" y="146" text-anchor="middle" fill="var(--lq-muted)" font-size="10.5">Unaffected by main loop stalls</text>
+    <text x="470" y="172" text-anchor="middle" fill="var(--lq-rose)" font-size="10.5" font-family="monospace">loop.call_soon_threadsafe()</text>
+
+    <line class="lq-diagram-flow" x1="596" y1="112" x2="652" y2="112" stroke="var(--lq-amber)" stroke-width="2.5" />
+
+    <rect x="652" y="22" width="230" height="180" rx="12" fill="var(--lq-card)" stroke="var(--lq-amber)" stroke-width="2" />
+    <text x="767" y="52" text-anchor="middle" fill="var(--lq-text)" font-size="13.5" font-weight="700">Queue Storage Backend</text>
+    <text x="767" y="74" text-anchor="middle" fill="var(--lq-amber)" font-size="11" font-family="monospace">Memory / Ephemeral / SQLSpec</text>
+    <text x="767" y="102" text-anchor="middle" fill="var(--lq-muted)" font-size="10.5">Fenced on expected_retry_count</text>
+    <text x="767" y="124" text-anchor="middle" fill="var(--lq-muted)" font-size="10.5">Sync SQLSpec: direct session</text>
+    <text x="767" y="146" text-anchor="middle" fill="var(--lq-muted)" font-size="10.5">Async SQLSpec: heartbeat_pool_config</text>
+    <text x="767" y="172" text-anchor="middle" fill="var(--lq-muted)" font-size="10.5">Returns missed_task_ids on drift</text>
+  </svg>
+</div>

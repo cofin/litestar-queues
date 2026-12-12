@@ -100,11 +100,13 @@ $$\text{task.timeout} + \text{response\_margin} \le \text{dispatch\_deadline} < 
 
 ## Cost Model & Scale-to-Zero Trade-Offs (2026)
 
-Each successful task execution performs two operations in Cloud Tasks (one create and one HTTP delivery), billed after the monthly free tier while letting the Cloud Run consumer service scale to zero idle instances (`--min-instances=0 --cpu-throttling`). Note that scaling the Cloud Run worker tier to zero removes idle compute charges for the worker container, not the always-on cost of the backing database (such as Cloud SQL or Memorystore) unless paired with a serverless database tier.
+Each successful task execution performs two operations in Cloud Tasks (one create and one HTTP delivery), billed after the monthly free tier while letting the Cloud Run consumer service scale to zero idle instances (`--min-instances=0 --cpu-throttling`). Scaling the Cloud Run worker tier to zero removes idle compute charges for the worker container. Always-on database charges (such as Cloud SQL or Memorystore) still apply unless paired with a serverless database tier.
 
 ## Hybrid Routing with Cloud Run Jobs
 
-Because Cloud Tasks caps `dispatch_deadline` at 30 minutes (`1800` seconds), combine `CloudTasksExecutionConfig` and `CloudRunExecutionConfig` in `QueueConfig.execution_backends` to run fast tasks over HTTP push and multi-hour or specialized jobs on Cloud Run Jobs:
+Because Cloud Tasks caps `dispatch_deadline` at 30 minutes (`1800` seconds), combine `CloudTasksExecutionConfig` and `CloudRunExecutionConfig` in `QueueConfig.execution_backends`. Fast tasks run over HTTP push, while multi-hour or specialized jobs run on Cloud Run Jobs.
+
+--8<-- "tools/docs/includes/diagram-cloud-overflow-deferred.html"
 
 ```python
 cloud_tasks_config = CloudTasksExecutionConfig(

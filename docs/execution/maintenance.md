@@ -19,7 +19,7 @@ Every maintenance run evaluates bounded phases in the fixed `PHASE_ORDER`:
 | 1 | `expire` | `expire_limit` (`1000`) | Always enabled | Transitions overdue `pending` and `scheduled` tasks whose `expires_at` has passed to `expired` |
 | 2 | `external` | `external_limit` (`100`) | Enabled when any configured execution backend has `is_external == True` | Repairs unfinished external dispatch reservations and reconciles running Cloud Tasks / Cloud Run Jobs / broker attempts |
 | 3 | `stale` | `stale_limit` (`100`) | `stale_after: float \| None = None` | Recovers `running` tasks whose `heartbeat_at` is older than `stale_after` seconds (requeuing or failing them according to retry policy) |
-| 4 | `schedules` | `schedules_limit` (`100`) | Enabled when `QueueConfig.initialize_schedules=True` and recurring `@task` schedules exist | Creates missing `scheduled:<task-name>` occurrences and repairs undispatched active occurrences |
+| 4 | `schedules` | `schedules_limit` (`100`) | Enabled when `QueueConfig.initialize_schedules=True` and non-resident recurring `@task` schedules exist | Creates missing `scheduled:<task-name>` occurrences and repairs undispatched active occurrences; skips `ScheduleConfig(resident_only=True)` schedules |
 | 5 | `terminal` | `terminal_limit` (`1000`) | `terminal_retention: float \| None = None` | Deletes terminal task records (`completed`, `failed`, `cancelled`, `expired`) older than `terminal_retention` seconds without touching `TaskReservation` |
 | 6 | `events` | `event_limit` (`1000`) | `event_retention_rules: tuple[QueueEventRetentionRule, ...] = ()` | Deletes durable `QueueEventLogRecord` rows matching ordered `QueueEventRetentionRule` age policies |
 
@@ -39,7 +39,7 @@ Before running any phase, `QueueMaintenanceService` acquires a token-fenced dist
 
 | Storage Backend | Coordination & Reservation Tables | Migration / Schema Provisioning |
 | :--- | :--- | :--- |
-| **SQLSpec (`SQLSpecBackendConfig`)** | `queue_maintenance`, `queue_task_reservation` | Provisioned by default SQLSpec extension schema reconciliation (`migration_mode="reconcile"` via `configure_queue_migration_extension`), versioned migration `0001_create_queue_tasks`, and `await backend.create_schema()` |
+| **SQLSpec (`SQLSpecBackendConfig`)** | `queue_maintenance` (or PostgreSQL session advisory locks when `maintenance_coordination="advisory_lock"`), `queue_task_reservation` | Provisioned by default SQLSpec extension schema reconciliation (`migration_mode="reconcile"` via `configure_queue_migration_extension`), versioned migration `0001_create_queue_tasks`, and `await backend.create_schema()`. Setting `maintenance_coordination="advisory_lock"` on PostgreSQL (`asyncpg`, `psycopg`, `psqlpy`) skips `queue_maintenance` DDL. |
 | **Advanced Alchemy (`SQLAlchemyBackendConfig`)** | `QueueMaintenanceModel` (`QueueMaintenanceModelMixin`), `QueueTaskReservationModel` (`QueueTaskReservationModelMixin`) | Managed via your application's Alembic migration history |
 | **Redis & Valkey (`RedisBackendConfig`, `ValkeyBackendConfig`)** | `{prefix}:maintenance:<name>`, `{prefix}:task_reservations` | Managed automatically via atomic Lua scripts |
 
@@ -68,7 +68,9 @@ For serverless deployments where triggering an authenticated HTTP request from a
 - `trust_platform_auth=True` when platform IAM already authenticates callers
 - `guards=(...)` with custom Litestar `Guard` callables
 
-The HTTP endpoint returns `200 OK` for `"completed"` / `"already_running"`, `207 Multi-Status` for `"partial"`, and `503 Service Unavailable` for `"failed"`.
+The route mounts with `opt={"exclude_from_csrf": True, "exclude_from_auth": True}`. Pass `QueueMaintenanceConfig(opt={...})` to merge extra Litestar route metadata over those defaults.
+
+The HTTP endpoint returns `200 OK` for `"completed"`, `"partial"`, and `"already_running"`, and `503 Service Unavailable` for `"failed"`.
 
 ## Recommended Scheduling Cadence & Launch Surfaces
 

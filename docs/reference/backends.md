@@ -31,12 +31,17 @@ API reference for the authoritative queue storage contract (`BaseQueueBackend`),
         - expire_overdue
         - requeue_stale_running
         - touch_heartbeats
+        - open_threaded_heartbeater
         - cleanup_terminal
         - reset_identity
         - get_task
         - get_tasks
         - list_tasks
         - get_statistics
+
+::: litestar_queues.backends.base.ThreadedHeartbeater
+    options:
+      inherited_members: false
 
 ## SQLSpec Backend
 
@@ -59,6 +64,7 @@ Set `SQLSpecBackendConfig(maintenance_coordination="advisory_lock")` (default `"
         - open
         - close
         - create_schema
+        - open_threaded_heartbeater
 
 ::: litestar_queues.backends.sqlspec.stores.base.SQLSpecQueueStore
     options:
@@ -145,6 +151,7 @@ Set `SQLSpecBackendConfig(maintenance_coordination="advisory_lock")` (default `"
         - __init__
         - open
         - close
+        - open_threaded_heartbeater
 
 ::: litestar_queues.backends.memory.backend.InMemoryQueueBackend
     options:
@@ -154,3 +161,4 @@ Set `SQLSpecBackendConfig(maintenance_coordination="advisory_lock")` (default `"
         - __init__
         - open
         - close
+        - open_threaded_heartbeater

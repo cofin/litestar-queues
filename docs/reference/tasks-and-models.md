@@ -24,6 +24,8 @@ API reference for task registration, recurring schedule configuration, dependenc
 
 ::: litestar_queues.task.TaskUniqueUntil
 
+::: litestar_queues.task.FinalFailureHandler
+
 ::: litestar_queues.config.TaskDependencyProvider
     options:
       inherited_members: false

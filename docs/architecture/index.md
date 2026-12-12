@@ -1,6 +1,6 @@
 # Interactive Visual Architecture
 
-This page provides an interactive visual breakdown of the six core architectural subsystems in `litestar-queues`. Use the tab switchers inside each diagram to inspect state transitions, wire contracts, fencing invariants, and deployment topologies.
+This page provides an interactive visual breakdown of the core architectural subsystems in `litestar-queues`. Use the tab switchers inside each diagram to inspect state transitions, wire contracts, fencing invariants, and deployment topologies.
 
 ## Decoupled Storage vs ID-Only Execution Transports
 
@@ -44,6 +44,24 @@ Explore how tasks transition from `pending` or `scheduled` through fenced `runni
 In serverless topologies, `QueueConfig` can register a default push lane (`CloudTasksExecutionConfig` for interactive tasks up to 30 minutes) alongside named batch lanes (`execution_backends=(CloudRunExecutionConfig(...),)` for multi-hour Cloud Run Jobs), backed by `QueueMaintenanceService`.
 
 --8<-- "tools/docs/includes/diagram-serverless-scale-to-zero.html"
+
+## Cloud Tasks Overflow & Deferred Cloud Run Wakeups
+
+Cloud Tasks can automatically overflow long-running or specialized tasks to Cloud Run Jobs, and Cloud Run Jobs can use Cloud Tasks as a deferred timer without an always-on polling dispatcher.
+
+--8<-- "tools/docs/includes/diagram-cloud-overflow-deferred.html"
+
+## Dedicated-Thread Heartbeats
+
+When CPU-heavy or blocking work can starve the main event loop, `WorkerConfig(threaded_heartbeat=True)` moves fenced heartbeat writes onto a dedicated daemon thread.
+
+--8<-- "tools/docs/includes/diagram-threaded-heartbeat.html"
+
+## At-Rest Payload Protection
+
+`QueueConfig.payload_protector` hashes plaintext arguments for deduplication, seals a copy before writing to storage, and unseals once on claim.
+
+--8<-- "tools/docs/includes/diagram-payload-protection.html"
 
 ## Realtime Event Pipeline & Cursor Replay
 

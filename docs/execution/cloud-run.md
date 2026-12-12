@@ -20,7 +20,9 @@
 
 ## Deferred Scheduling via Cloud Tasks
 
-Pair `CloudRunExecutionConfig(deferred_scheduler="cloudtasks")` with a typed `CloudTasksExecutionConfig` in `QueueConfig.execution_backends` to schedule delayed Cloud Run Jobs through Cloud Tasks without running an always-on polling dispatcher:
+Pair `CloudRunExecutionConfig(deferred_scheduler="cloudtasks")` with a typed `CloudTasksExecutionConfig` in `QueueConfig.execution_backends` to schedule delayed Cloud Run Jobs through Cloud Tasks without an always-on polling dispatcher.
+
+--8<-- "tools/docs/includes/diagram-cloud-overflow-deferred.html"
 
 ```python
 config = QueueConfig(
@@ -77,7 +79,7 @@ Grant the service account executing `QueueService.enqueue()` (and `QueueMaintena
 - `run.executions.get` (used by `reconcile_external_tasks()` to inspect execution completion or failure)
 - `run.executions.cancel` (used by `QueueService.cancel_task()` to terminate running job executions)
 
-When connecting both the web service and Cloud Run Jobs to Cloud SQL or Memorystore Redis/Valkey, attach the Cloud SQL Auth Proxy volume (`--add-cloudsql-instances`) or Direct VPC Egress (`--network` / `--subnet`) to both the Cloud Run Service and every target Cloud Run Job definition.
+When connecting both the web service and Cloud Run Jobs to Cloud SQL or Memorystore, attach the same network path to both. Use either the Cloud SQL Auth Proxy volume (`--add-cloudsql-instances`) or Direct VPC Egress (`--network` / `--subnet`) on the service and every target job definition.
 
 ## Dispatch Failure Handling & Deterministic Exit Codes
 

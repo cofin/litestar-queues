@@ -80,7 +80,9 @@ See [Execution Transports Overview](../execution/index.md) for multi-transport r
 
 ## At-Rest Payload Sealing
 
-Configure `QueueConfig.payload_protector` with a [`TaskPayloadProtector`](../reference/plugin-and-config.md#litestar_queues.config.TaskPayloadProtector) implementation to encrypt or redact task keyword arguments at rest while keeping plaintext arguments available during execution:
+Configure `QueueConfig.payload_protector` with a [`TaskPayloadProtector`](../reference/plugin-and-config.md#litestar_queues.config.TaskPayloadProtector) implementation to encrypt or redact task keyword arguments at rest while keeping plaintext arguments available during execution.
+
+--8<-- "tools/docs/includes/diagram-payload-protection.html"
 
 ```python
 from typing import Any

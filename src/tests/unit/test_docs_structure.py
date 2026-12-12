@@ -90,6 +90,9 @@ REQUIRED_DIAGRAM_INCLUDES: tuple[str, ...] = (
     "diagram-serverless-scale-to-zero.html",
     "diagram-events-and-streams.html",
     "diagram-wakeup-transports.html",
+    "diagram-cloud-overflow-deferred.html",
+    "diagram-threaded-heartbeat.html",
+    "diagram-payload-protection.html",
 )
 
 
