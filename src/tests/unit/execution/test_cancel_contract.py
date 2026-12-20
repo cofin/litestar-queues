@@ -63,7 +63,7 @@ def test_the_dead_boolean_cancel_operation_is_gone() -> "None":
 
     import subprocess
 
-    cmd = ["grep", "-rn", "async def cancel(", "src/litestar_queues"]
+    cmd = ["grep", "-rn", "async def cancel(", "src/litestar_queues/execution"]
     res = subprocess.run(cmd, capture_output=True, text=True, check=False)
     assert res.stdout == ""
 

@@ -6,7 +6,13 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
 
-from litestar_queues.events.models import QueueEvent, QueueEventActor, QueueEventEntityRef, QueueEventScope
+from litestar_queues.events.models import (
+    QueueEvent,
+    QueueEventActor,
+    QueueEventEntityRef,
+    QueueEventScope,
+    _progress_percent,
+)
 from litestar_queues.exceptions import JobCancelledError
 
 if TYPE_CHECKING:
@@ -29,19 +35,19 @@ __all__ = (
 )
 
 
+_current_task_context: 'ContextVar["TaskExecutionContext | None"]' = ContextVar(
+    "litestar_queues_task_context", default=None
+)
+_current_beat_sink: 'ContextVar["TaskBeatSink | None"]' = ContextVar("litestar_queues_beat_sink", default=None)
+_active_task_contexts: "dict[str, TaskExecutionContext]" = {}
+
+
 class TaskBeatSink(Protocol):
     """Receives last-value-wins beat progress for a running task."""
 
     def record_beat(self, task_id: "str", detail: "str | None") -> "None":
         """Record the latest beat detail reported by ``task_id``."""
         ...
-
-
-_current_task_context: 'ContextVar["TaskExecutionContext | None"]' = ContextVar(
-    "litestar_queues_task_context", default=None
-)
-_current_beat_sink: 'ContextVar["TaskBeatSink | None"]' = ContextVar("litestar_queues_beat_sink", default=None)
-_active_task_contexts: "dict[str, TaskExecutionContext]" = {}
 
 
 @dataclass(slots=True)
@@ -117,9 +123,7 @@ class TaskExecutionContext:
         immediate: "bool" = False,
     ) -> "None":
         """Publish a task progress event."""
-        progress_percent = percent
-        if progress_percent is None and current is not None and total:
-            progress_percent = float(current) / float(total) * 100
+        progress_percent = _progress_percent(current, total, percent)
         await self.publish(
             "task.progress",
             message=message,
@@ -371,12 +375,17 @@ def bind_task_context(context: "TaskExecutionContext") -> "Iterator[TaskExecutio
     Yields:
         The bound task execution context.
     """
+    previous = _active_task_contexts.get(context.task_id)
     _active_task_contexts[context.task_id] = context
     token = _current_task_context.set(context)
     try:
         yield context
     finally:
-        _active_task_contexts.pop(context.task_id, None)
+        if _active_task_contexts.get(context.task_id) is context:
+            if previous is None:
+                _active_task_contexts.pop(context.task_id, None)
+            else:
+                _active_task_contexts[context.task_id] = previous
         _current_task_context.reset(token)
 
 

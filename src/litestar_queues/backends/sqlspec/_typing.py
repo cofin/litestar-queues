@@ -1,5 +1,6 @@
 """Internal typing helpers for the SQLSpec queue backend."""
 
+import importlib
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, TypeAlias, cast
 
@@ -124,6 +125,12 @@ DEFAULT_MAINTENANCE_COORDINATION_MODE: "MaintenanceCoordinationMode" = "table"
 ADVISORY_LOCK_ADAPTERS: "frozenset[str]" = frozenset({"asyncpg", "psycopg", "psqlpy"})
 _ADAPTERS_MODULE_PREFIX = "sqlspec.adapters."
 _MIN_ADAPTER_MODULE_PARTS = 3
+try:
+    _sqlspec_resolve_adapter_name = getattr(
+        importlib.import_module("sqlspec.utils.adapters"), "resolve_adapter_name", None
+    )
+except ImportError:
+    _sqlspec_resolve_adapter_name = None
 
 
 def validate_migration_mode(migration_mode: "object") -> "ExtensionMigrationMode":
@@ -150,7 +157,8 @@ def validate_maintenance_coordination(mode: "object") -> "MaintenanceCoordinatio
 
 def _extract_bound_config(config_or_store: "object", target_cls: "type[object]") -> "object | None":
     has_slot = any("_config" in getattr(cls, "__slots__", ()) for cls in target_cls.__mro__)
-    has_attr = "_config" in getattr(config_or_store, "__dict__", {}) or has_slot
+    descriptor = next((cls.__dict__["_config"] for cls in target_cls.__mro__ if "_config" in cls.__dict__), None)
+    has_attr = "_config" in getattr(config_or_store, "__dict__", {}) or has_slot or isinstance(descriptor, property)
     if not has_attr:
         return None
     return getattr(config_or_store, "_config", None)
@@ -171,7 +179,31 @@ def _resolve_adapter_name_from_mro(target_cls: "type[object]") -> "str | None":
     return None
 
 
+def _has_config_cycle(config: "object") -> "bool":
+    seen: "set[int]" = set()
+    current: "object | None" = config
+    while current is not None and not isinstance(current, type):
+        current_id = id(current)
+        if current_id in seen:
+            return True
+        seen.add(current_id)
+        inner = _extract_bound_config(current, type(current))
+        if inner is current:
+            return True
+        current = inner
+    return False
+
+
 def _resolve_config_adapter_name(config: "object", *, _seen: "set[int] | None" = None) -> "str":
+    """Resolve the adapter name for a SQLSpec configuration or store.
+
+    Checks:
+        1. Explicit ``adapter_name`` attribute declared on any class in ``__mro__``,
+           or a module path starting with ``sqlspec.adapters.<name>``.
+        2. Upstream ``resolve_adapter_name`` when available in ``sqlspec.utils.adapters``
+           (on the initial non-cyclic lookup).
+        3. Explicit ``adapter_name`` attribute or inner ``_config`` attribute on instances.
+    """
     if config is None:
         return ""
     seen = _seen if _seen is not None else set()
@@ -183,13 +215,15 @@ def _resolve_config_adapter_name(config: "object", *, _seen: "set[int] | None" =
     resolved_mro = _resolve_adapter_name_from_mro(target_cls)
     if resolved_mro is not None:
         return resolved_mro
+    if _sqlspec_resolve_adapter_name is not None and len(seen) == 1 and not _has_config_cycle(config):
+        resolved = _sqlspec_resolve_adapter_name(config)
+        if isinstance(resolved, str) and resolved:
+            return resolved
     if not isinstance(config, type):
-        instance_dict = getattr(config, "__dict__", {})
-        is_mock = hasattr(config, "_mock_return_value")
-        val = instance_dict.get("adapter_name") if is_mock else getattr(config, "adapter_name", None)
+        val = getattr(config, "adapter_name", None)
         if isinstance(val, str) and val.strip():
             return val.strip()
-        inner_config = instance_dict.get("_config") if is_mock else _extract_bound_config(config, target_cls)
+        inner_config = _extract_bound_config(config, target_cls)
         if inner_config is not None and inner_config is not config:
             return _resolve_config_adapter_name(inner_config, _seen=seen)
     return ""

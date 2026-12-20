@@ -15,8 +15,9 @@ from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import MetaData, event
+from sqlalchemy import MetaData, event, select
 from sqlalchemy.dialects import mysql, oracle, postgresql, sqlite
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.schema import CreateIndex
 
 pytest.importorskip("advanced_alchemy")
@@ -31,6 +32,8 @@ from litestar_queues import HeartbeatTouch, QueueConfig, QueueService, WorkerCon
 from litestar_queues.backends import get_queue_backend_class, list_queue_backends
 from litestar_queues.backends.advanced_alchemy import QueueTaskModelMixin, SQLAlchemyBackend, SQLAlchemyBackendConfig
 from litestar_queues.backends.advanced_alchemy import service as advanced_alchemy_service_module
+from litestar_queues.backends.advanced_alchemy.models import QueueMaintenanceModel
+from litestar_queues.backends.advanced_alchemy.service import QueueTaskService, _serialize_json
 from litestar_queues.exceptions import QueueConfigurationError
 from litestar_queues.models import QueuedTaskRecord, TaskListPage, TaskRequest
 from litestar_queues.task import clear_task_registry
@@ -1389,3 +1392,370 @@ async def test_advanced_alchemy_list_tasks_orders_equal_timestamps_by_id_desc(
 
     combined = await advanced_alchemy_backend.list_tasks(task_name="tasks.equal_ts", limit=2, offset=0)
     assert [record.id for record in combined.items] == [UUID(int=2), UUID(int=1)]
+
+
+async def test_advanced_alchemy_touch_heartbeats_preserves_healthy_siblings(tmp_path: "Path") -> "None":
+    config = _sqlite_config(tmp_path / "hb-siblings.db")
+    await create_tables(config, ContractQueueTask)
+    backend = SQLAlchemyBackend(
+        backend_config=SQLAlchemyBackendConfig(sqlalchemy_config=config, model_class=ContractQueueTask)
+    )
+    await backend.open()
+    try:
+        healthy = await backend.enqueue("tasks.hb.healthy")
+        finished = await backend.enqueue("tasks.hb.finished")
+        healthy_claim = await backend.claim_task(healthy.id)
+        finished_claim = await backend.claim_task(finished.id)
+        assert healthy_claim is not None and finished_claim is not None
+        completed = await backend.complete_task(finished.id, expected_retry_count=finished_claim.retry_count)
+        assert completed is not None and completed.heartbeat_at is None
+
+        result = await backend.touch_heartbeats([
+            HeartbeatTouch(task_id=healthy.id, expected_retry_count=healthy_claim.retry_count),
+            HeartbeatTouch(task_id=finished.id, expected_retry_count=finished_claim.retry_count),
+        ])
+
+        assert result.touched_task_ids == {healthy.id}
+        assert result.missed_task_ids == {finished.id}
+    finally:
+        await backend.close()
+
+
+async def test_advanced_alchemy_claim_with_expired_checks_fences_before_expiring(tmp_path: "Path") -> "None":
+    config = _sqlite_config(tmp_path / "expiry-fence.db")
+    await create_tables(config, ContractQueueTask)
+    backend = SQLAlchemyBackend(
+        backend_config=SQLAlchemyBackendConfig(sqlalchemy_config=config, model_class=ContractQueueTask)
+    )
+    await backend.open()
+    try:
+        overdue = await backend.enqueue("tasks.overdue.fenced", expires_at=datetime.now(UTC) - timedelta(seconds=1))
+        assert await backend.claim_task_with_expired(overdue.id, expected_retry_count=99) == (None, None)
+        assert await backend.claim_task_with_expired(overdue.id, expected_execution_ref="other") == (None, None)
+        stored = await backend.get_task(overdue.id)
+        assert stored is not None and stored.status == "pending"
+    finally:
+        await backend.close()
+
+
+async def test_advanced_alchemy_terminal_transitions_and_retry_scheduling(tmp_path: "Path") -> "None":
+    config = _sqlite_config(tmp_path / "terminal-hb.db")
+    await create_tables(config, ContractQueueTask)
+    backend = SQLAlchemyBackend(
+        backend_config=SQLAlchemyBackendConfig(sqlalchemy_config=config, model_class=ContractQueueTask)
+    )
+    await backend.open()
+    try:
+        queued_at = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
+        task_record = await backend.enqueue("tasks.fail.immediate", max_retries=2)
+        assert await backend.claim_task(task_record.id) is not None
+        retried_now = await backend.fail_task(task_record.id, "boom", retry_at=queued_at, queued_at=queued_at)
+        assert retried_now is not None and retried_now.status == "pending"
+
+        assert await backend.claim_task(task_record.id) is not None
+        retried_later = await backend.fail_task(
+            task_record.id, "boom", retry_at=queued_at + timedelta(seconds=10), queued_at=queued_at
+        )
+        assert retried_later is not None and retried_later.status == "scheduled"
+
+        terminal = await backend.enqueue("tasks.fail.terminal", max_retries=0)
+        assert await backend.claim_task(terminal.id) is not None
+        failed = await backend.fail_task(terminal.id, "final", retry=False)
+        assert failed is not None and failed.heartbeat_at is None
+    finally:
+        await backend.close()
+
+
+async def test_advanced_alchemy_get_tasks_chunks_and_preserves_order(tmp_path: "Path") -> "None":
+    config = _sqlite_config(tmp_path / "get-tasks.db")
+    await create_tables(config, ContractQueueTask)
+    backend = SQLAlchemyBackend(
+        backend_config=SQLAlchemyBackendConfig(sqlalchemy_config=config, model_class=ContractQueueTask)
+    )
+    await backend.open()
+    try:
+        records = await backend.enqueue_many([TaskRequest(f"tasks.chunk.{index}") for index in range(505)])
+        missing_id = uuid4()
+        requested = [records[504].id, missing_id, records[0].id, records[504].id]
+        found = await backend.get_tasks(requested)
+        assert [record.id for record in found] == [records[504].id, records[0].id, records[504].id]
+        assert len(await backend.get_tasks([record.id for record in records])) == 505
+        assert await backend.get_tasks([]) == []
+    finally:
+        await backend.close()
+
+
+async def test_advanced_alchemy_expire_overdue_chunks_large_batches(tmp_path: "Path") -> "None":
+    config = _sqlite_config(tmp_path / "expire-chunks.db")
+    await create_tables(config, ContractQueueTask)
+    backend = SQLAlchemyBackend(
+        backend_config=SQLAlchemyBackendConfig(sqlalchemy_config=config, model_class=ContractQueueTask)
+    )
+    await backend.open()
+    try:
+        past = datetime.now(UTC) - timedelta(seconds=5)
+        await backend.enqueue_many([TaskRequest(f"tasks.exp.{index}", expires_at=past) for index in range(505)])
+        expired = await backend.expire_overdue()
+        assert len(expired) == 505
+        assert all(record.status == "expired" and record.execution_ref is None for record in expired)
+    finally:
+        await backend.close()
+
+
+async def test_advanced_alchemy_maintenance_renews_same_token_and_requires_open(tmp_path: "Path") -> "None":
+    config = _sqlite_config(tmp_path / "maint-token.db")
+    await create_tables(config, ContractQueueTask)
+    await create_tables(config, QueueMaintenanceModel)
+    backend = SQLAlchemyBackend(
+        backend_config=SQLAlchemyBackendConfig(sqlalchemy_config=config, model_class=ContractQueueTask)
+    )
+    with pytest.raises(RuntimeError, match="open"):
+        await backend.acquire_maintenance("job", "tok-1", ttl=timedelta(seconds=30))
+    with pytest.raises(RuntimeError, match="open"):
+        await backend.release_maintenance("job", "tok-1")
+
+    await backend.open()
+    try:
+        assert await backend.acquire_maintenance("job", "tok-1", ttl=timedelta(seconds=30)) is True
+        async with backend._session() as session:
+            initial_expires_at = (
+                await session.execute(
+                    select(QueueMaintenanceModel.expires_at).where(QueueMaintenanceModel.name == "job")
+                )
+            ).scalar_one()
+        assert await backend.acquire_maintenance("job", "tok-1", ttl=timedelta(seconds=60)) is True
+        async with backend._session() as session:
+            renewed_expires_at = (
+                await session.execute(
+                    select(QueueMaintenanceModel.expires_at).where(QueueMaintenanceModel.name == "job")
+                )
+            ).scalar_one()
+        assert renewed_expires_at > initial_expires_at
+        assert await backend.acquire_maintenance("job", "tok-2", ttl=timedelta(seconds=60)) is False
+        assert await backend.release_maintenance("job", "tok-1") is True
+    finally:
+        await backend.close()
+
+
+async def test_advanced_alchemy_cancel_tasks_bulk_and_null_heartbeats_empty(tmp_path: "Path") -> "None":
+    config = _sqlite_config(tmp_path / "bulk-cancel.db")
+    await create_tables(config, ContractQueueTask)
+    backend = _CountingSQLAlchemyBackend(
+        backend_config=SQLAlchemyBackendConfig(sqlalchemy_config=config, model_class=ContractQueueTask)
+    )
+    await backend.open()
+    try:
+        await backend.null_heartbeats([])
+        assert backend.operation_count == 0
+        await backend.enqueue_many([
+            TaskRequest("tasks.cancel.a", queue="q1"),
+            TaskRequest("tasks.cancel.a", queue="q1"),
+            TaskRequest("tasks.cancel.b", queue="q2"),
+        ])
+        assert await backend.cancel_tasks(task_name="tasks.cancel.a", queue="q1") == 2
+        stats = await backend.get_statistics()
+        assert stats.cancelled == 2
+        assert stats.pending == 1
+    finally:
+        await backend.close()
+
+
+async def test_advanced_alchemy_wait_for_wakeups_caps_poll_interval_with_timeout() -> "None":
+    backend = _FakeListenerSQLAlchemyBackend(
+        backend_config=SQLAlchemyBackendConfig(
+            sqlalchemy_config=SQLAlchemyAsyncConfig(connection_string="postgresql+asyncpg://user:pass@localhost/db"),
+            model_class=ContractQueueTask,
+            worker_wakeups=True,
+            wakeup_poll_interval=30.0,
+        )
+    )
+    backend.listener.due_on_reconcile = False
+    await backend.wait_for_wakeups(timeout=0.05)
+    assert backend.listener.waits == [0.05]
+    await backend.close()
+
+
+async def test_advanced_alchemy_insert_task_record_raises_if_keyed_row_vanishes(
+    tmp_path: "Path", monkeypatch: "pytest.MonkeyPatch"
+) -> "None":
+    config = _sqlite_config(tmp_path / "vanish.db")
+    await create_tables(config, ContractQueueTask)
+    backend = SQLAlchemyBackend(
+        backend_config=SQLAlchemyBackendConfig(sqlalchemy_config=config, model_class=ContractQueueTask)
+    )
+
+    async def _noop_execute(self: "Any", *args: "Any", **kwargs: "Any") -> "Any":
+        return None
+
+    async def _always_none(self: "Any", *args: "Any", **kwargs: "Any") -> "None":
+        return None
+
+    monkeypatch.setattr(QueueTaskService, "_dialect_name", lambda _self: "postgresql")
+    monkeypatch.setattr(QueueTaskService, "_select_task", _always_none)
+    monkeypatch.setattr(QueueTaskService, "_select_task_by_key", _always_none)
+
+    await backend.open()
+    try:
+        async with backend._operation() as service:
+            monkeypatch.setattr(
+                service.repository.session, "execute", _noop_execute.__get__(service.repository.session)
+            )
+            with pytest.raises(RuntimeError, match=r"did not persist"):
+                await service._insert_task_record(QueuedTaskRecord(task_name="tasks.vanish", key="k"), key="k")
+    finally:
+        await backend.close()
+
+
+async def test_advanced_alchemy_enqueue_reraises_integrity_error_for_terminal_existing(
+    tmp_path: "Path", monkeypatch: "pytest.MonkeyPatch"
+) -> "None":
+    config = _sqlite_config(tmp_path / "integrity-terminal.db")
+    await create_tables(config, ContractQueueTask)
+    backend = SQLAlchemyBackend(
+        backend_config=SQLAlchemyBackendConfig(sqlalchemy_config=config, model_class=ContractQueueTask)
+    )
+    await backend.open()
+    try:
+        task_record = await backend.enqueue("tasks.dup.term", key="term:1")
+        completed = await backend.complete_task(task_record.id)
+        assert completed is not None and completed.is_terminal
+
+        async def _raise_integrity(self: "Any", *args: "Any", **kwargs: "Any") -> "Any":
+            statement = "INSERT"
+            raise IntegrityError(statement, {}, RuntimeError("duplicate"))
+
+        monkeypatch.setattr(QueueTaskService, "enqueue", _raise_integrity)
+        with pytest.raises(IntegrityError):
+            await backend.enqueue("tasks.dup.term", key="term:1")
+    finally:
+        await backend.close()
+
+
+async def test_advanced_alchemy_interrupt_task_copies_metadata_and_uses_expected_retry(tmp_path: "Path") -> "None":
+    config = _sqlite_config(tmp_path / "interrupt-copy.db")
+    await create_tables(config, ContractQueueTask)
+    backend = SQLAlchemyBackend(
+        backend_config=SQLAlchemyBackendConfig(sqlalchemy_config=config, model_class=ContractQueueTask)
+    )
+    await backend.open()
+    try:
+        record = await backend.enqueue("tasks.interrupt.copy", metadata={"keep": True})
+        claimed = await backend.claim_task(record.id)
+        assert claimed is not None
+        assigned = await backend.assign_worker(record.id, worker_id="w-1", expected_retry_count=claimed.retry_count)
+        assert assigned is not None
+
+        requeued = await backend.interrupt_task(
+            record.id, expected_retry_count=claimed.retry_count, worker_id="w-1", queued_at=datetime.now(UTC)
+        )
+        assert requeued is not None
+        assert requeued.retry_count == claimed.retry_count + 1
+        assert requeued.metadata == {"keep": True, "interruptions": 1}
+    finally:
+        await backend.close()
+
+
+def test_advanced_alchemy_serialize_json_returns_fresh_empty_containers() -> "None":
+    raw_list: "list[Any]" = []
+    raw_dict: "dict[str, Any]" = {}
+
+    encoded_list = _serialize_json(raw_list)
+    encoded_dict = _serialize_json(raw_dict)
+
+    assert encoded_list == []
+    assert encoded_list is not raw_list
+    assert encoded_dict == {}
+    assert encoded_dict is not raw_dict
+    assert _serialize_json(1.5) == 1.5
+    assert _serialize_json(float("inf")) is None
+
+
+@pytest.mark.parametrize("dialect_name", ["mysql", "mariadb"])
+async def test_advanced_alchemy_touch_heartbeat_rows_reselects_on_negative_rowcount_with_share_lock(
+    tmp_path: "Path", monkeypatch: "pytest.MonkeyPatch", dialect_name: "str"
+) -> "None":
+    config = _sqlite_config(tmp_path / f"hb-neg-{dialect_name}.db")
+    await create_tables(config, ContractQueueTask)
+    backend = SQLAlchemyBackend(
+        backend_config=SQLAlchemyBackendConfig(sqlalchemy_config=config, model_class=ContractQueueTask)
+    )
+    await backend.open()
+    try:
+        touched_rec = await backend.enqueue("tasks.hb.alive")
+        missed_rec = await backend.enqueue("tasks.hb.gone")
+        claimed_rec = await backend.claim_task(touched_rec.id)
+        assert claimed_rec is not None
+        statements: "list[Any]" = []
+
+        async with backend._operation() as service:
+            real_execute = service.repository.session.execute
+
+            async def wrapped_execute(statement: "Any", *args: "Any", **kwargs: "Any") -> "Any":
+                statements.append(statement)
+                result = await real_execute(statement, *args, **kwargs)
+                if statement.is_update:
+
+                    class _NegativeRowcountResult:
+                        rowcount = -1
+
+                    return _NegativeRowcountResult()
+                return result
+
+            monkeypatch.setattr(service.repository.session.get_bind().dialect, "update_returning", False)
+            monkeypatch.setattr(service, "_dialect_name", lambda: dialect_name)
+            monkeypatch.setattr(service.repository.session, "execute", wrapped_execute)
+            hb_result = await service.touch_heartbeats([
+                HeartbeatTouch(task_id=touched_rec.id, expected_retry_count=claimed_rec.retry_count),
+                HeartbeatTouch(task_id=missed_rec.id, expected_retry_count=claimed_rec.retry_count),
+            ])
+
+        assert hb_result.touched_task_ids == {touched_rec.id}
+        assert hb_result.missed_task_ids == {missed_rec.id}
+        assert statements[1]._for_update_arg is not None
+        assert statements[1]._for_update_arg.read is True
+    finally:
+        await backend.close()
+
+
+@pytest.mark.parametrize("dialect_name", ["mysql", "mariadb"])
+async def test_advanced_alchemy_insert_task_record_locks_fallback_lookup_on_mysql_family(
+    tmp_path: "Path", monkeypatch: "pytest.MonkeyPatch", dialect_name: "str"
+) -> "None":
+    config = _sqlite_config(tmp_path / f"keyed-lock-{dialect_name}.db")
+    await create_tables(config, ContractQueueTask)
+    backend = SQLAlchemyBackend(
+        backend_config=SQLAlchemyBackendConfig(sqlalchemy_config=config, model_class=ContractQueueTask)
+    )
+    await backend.open()
+    try:
+        existing = await backend.enqueue("tasks.keyed.existing", key="dup-key")
+        lock_flags: "list[bool]" = []
+
+        async with backend._operation() as service:
+            existing_model = await service.repository.get_one_or_none(task_key="dup-key")
+
+            async def _noop_execute(self: "Any", *args: "Any", **kwargs: "Any") -> "Any":
+                return None
+
+            async def _no_task(self: "Any", *args: "Any", **kwargs: "Any") -> "None":
+                return None
+
+            async def _capture_by_key(self: "Any", key: "str", *, with_for_update: "bool" = False) -> "Any":
+                del key
+                lock_flags.append(with_for_update)
+                return existing_model
+
+            monkeypatch.setattr(QueueTaskService, "_dialect_name", lambda _self: dialect_name)
+            monkeypatch.setattr(QueueTaskService, "_select_task", _no_task)
+            monkeypatch.setattr(QueueTaskService, "_select_task_by_key", _capture_by_key)
+            monkeypatch.setattr(
+                service.repository.session, "execute", _noop_execute.__get__(service.repository.session)
+            )
+            resolved = await service._insert_task_record(
+                QueuedTaskRecord(task_name="tasks.keyed.new", key="dup-key"), key="dup-key"
+            )
+
+        assert resolved.id == existing.id
+        assert lock_flags == [True]
+    finally:
+        await backend.close()

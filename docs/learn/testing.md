@@ -56,4 +56,4 @@ assert handle.status == "completed"
 
 ## Isolating the Task Registry in Pytest Suites
 
-If tests dynamically register temporary `@task` definitions, snapshot and restore the task registry or call `clear_task_registry()` in a fixture so temporary task names do not leak across test modules. For event assertions with `InMemoryQueueEventSink` and `EventCapture`, see [Testing Queue Events](../events/testing.md).
+If tests dynamically register temporary `@task` definitions, snapshot and restore the task registry or call `clear_task_registry()` in a fixture so temporary task names do not leak across test modules. For event assertions with `InMemoryQueueEventSink`, see [Testing Queue Events](../events/testing.md).

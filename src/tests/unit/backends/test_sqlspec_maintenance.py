@@ -558,3 +558,44 @@ async def test_advisory_lock_runtime_lifecycle_ttl_expiry_and_close() -> "None":
     assert active_sessions == 0
     assert held_keys == set()
     assert closed_pools == 0
+
+
+@pytest.mark.anyio
+async def test_maintenance_acquire_update_extends_same_token_and_uses_dialect_for_tsql() -> "None":
+    """Same-token re-acquire extends expires_at and T-SQL detection uses dialect rather than quote style."""
+    store = create_maintenance_store(_sqlite_config(), queue_table_name="queue_task")
+    built = store.acquire_update(name="sweep", token="tok-1", expires_at="2026-01-02", now="2026-01-01").build(
+        dialect="sqlite"
+    )
+    assert '"token" = :coordination_token' in built.sql
+    assert '"expires_at" <= :coordination_now' in built.sql
+
+    oracle_store = create_maintenance_store(_oracle_config(), queue_table_name="queue_task")
+    mssql_store = create_maintenance_store(_pymssql_config(), queue_table_name="queue_task")
+    assert oracle_store._is_tsql() is False
+    assert mssql_store._is_tsql() is True
+    assert "OBJECT_ID" not in oracle_store.create_table_statement()
+    assert "OBJECT_ID" in mssql_store.create_table_statement()
+
+    backend = SQLSpecQueueBackend(
+        backend_config=SQLSpecBackendConfig(
+            sqlspec_config=AiosqliteConfig(connection_config={"database": ":memory:"}), worker_wakeups=None
+        )
+    )
+    await backend.open()
+    try:
+        await backend.create_schema()
+        assert await backend.acquire_maintenance("sweep", "tok-1", ttl=timedelta(seconds=5)) is True
+        async with backend._session() as driver:
+            first_row = await driver.select_one_or_none("SELECT expires_at FROM queue_maintenance WHERE name = 'sweep'")
+        assert first_row is not None
+        assert await backend.acquire_maintenance("sweep", "tok-1", ttl=timedelta(seconds=60)) is True
+        async with backend._session() as driver:
+            renewed_row = await driver.select_one_or_none(
+                "SELECT expires_at FROM queue_maintenance WHERE name = 'sweep'"
+            )
+        assert renewed_row is not None
+        assert str(renewed_row["expires_at"]) > str(first_row["expires_at"])
+        assert await backend.acquire_maintenance("sweep", "tok-2", ttl=timedelta(seconds=60)) is False
+    finally:
+        await backend.close()

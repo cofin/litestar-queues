@@ -72,7 +72,7 @@ litestar --app my_app.main:app queues run
 litestar --app my_app.main:app queues run-consumer --backend pubsub --max-concurrency 16
 ```
 
-While a task is executing, the consumer automatically sends `modify_ack_deadline` requests every `ack_extension_interval` seconds so long-running tasks are not redelivered by Pub/Sub prematurely, while the storage backend remains the sole authority for fenced task state transitions.
+While a task executes, the consumer sends `modify_ack_deadline` requests every `ack_extension_interval` seconds so Pub/Sub does not redeliver the message early. Each message carries `str(record.id).encode()` in `data` and the attempt reference in `attributes["litestar_queues_attempt"]`. Injected `PubSubPublisherClient` and `PubSubSubscriberClient` instances omit `close()`; owned clients close via `__aexit__`.
 
 ## Required IAM Permissions & Local Emulator Testing
 

@@ -1,7 +1,9 @@
 import pytest
 
+from litestar_queues import QueueConfig
 from litestar_queues.exceptions import QueueConfigurationError
 from litestar_queues.execution.sqs import SqsExecutionConfig
+from litestar_queues.execution.sqs.config import _execution_config_from_queue_config
 
 
 @pytest.mark.parametrize(
@@ -31,3 +33,10 @@ def test_sqs_config_defaults_match_long_poll_consumer_contract() -> "None":
     assert config.visibility_extension_interval == 30
     assert config.dispatch_stale_after == 60
     assert config.api_timeout == 30
+
+
+def test_sqs_config_resolves_from_execution_backends_mapping() -> "None":
+    execution_config = SqsExecutionConfig(queue_url="https://sqs.us-east-1.amazonaws.com/123/queue")
+    queue_config = QueueConfig(execution_backend="local", execution_backends={"sqs": execution_config})
+
+    assert _execution_config_from_queue_config(queue_config) is execution_config

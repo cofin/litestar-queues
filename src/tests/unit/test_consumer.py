@@ -1,24 +1,39 @@
 """Unit tests for the click-free external-executor consumer core."""
 
 import asyncio
+import logging
+import os
+import subprocess
 import sys
-from datetime import UTC
+from datetime import UTC, datetime, timedelta
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
 import pytest
 
-from litestar_queues import WorkerConfig
+from litestar_queues import QueueConfig, QueueService, WorkerConfig, consumer, task
 from litestar_queues.backends import InMemoryQueueBackend
+from litestar_queues.consumer import (
+    TaskExitCode,
+    _completed_cleanly,
+    _env_name,
+    _heartbeat_loop,
+    _recover_and_claim_stale_record,
+    consume_one,
+    run_task,
+)
+from litestar_queues.events import EventDeliveryConfig, InMemoryQueueEventSink, QueueEventsConfig
+from litestar_queues.exceptions import QueueDispatchError
+from litestar_queues.execution.cloudrun import CloudRunExecutionConfig
+from litestar_queues.models import HeartbeatTouchResult, QueuedTaskRecord
+from litestar_queues.worker.heartbeat import SingleTaskBeatSink
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence
-    from datetime import datetime
     from uuid import UUID
 
-    from litestar_queues.models import HeartbeatTouch, HeartbeatTouchResult, QueuedTaskRecord
-    from litestar_queues.service import QueueService
+    from litestar_queues.models import HeartbeatTouch
 
 pytestmark = pytest.mark.anyio
 
@@ -967,3 +982,332 @@ async def test_consume_one_resident_only_schedule_reschedule_behavior(
 
     assert exit_code == TaskExitCode.SUCCESS
     assert len(all_records.items) == expected_count
+
+
+def test_consumer_main_parses_flags_and_returns_int_exit_code(monkeypatch: "pytest.MonkeyPatch") -> "None":
+    captured: "dict[str, object]" = {}
+
+    async def fake_run_task(
+        *,
+        task_id: "str | None" = None,
+        config_factory: "str | None" = None,
+        task_modules: "str | None" = None,
+        env: "object" = None,
+    ) -> "TaskExitCode":
+        captured["task_id"] = task_id
+        captured["config_factory"] = config_factory
+        captured["task_modules"] = task_modules
+        captured["has_env"] = env is not None
+        return TaskExitCode.SUCCESS
+
+    monkeypatch.setattr(consumer, "run_task", fake_run_task)
+    code = consumer.main([
+        "--task-id",
+        "00000000-0000-0000-0000-000000000001",
+        "--config-factory",
+        "pkg.mod:build",
+        "--task-modules",
+        "pkg.tasks_a,pkg.tasks_b",
+    ])
+
+    assert code == 0
+    assert captured == {
+        "task_id": "00000000-0000-0000-0000-000000000001",
+        "config_factory": "pkg.mod:build",
+        "task_modules": "pkg.tasks_a,pkg.tasks_b",
+        "has_env": True,
+    }
+
+
+def test_consumer_module_entrypoint_is_click_free() -> "None":
+    clean_env = {k: v for k, v in os.environ.items() if k not in {"QUEUES_TASK_ID", "QUEUES_CONFIG_FACTORY"}}
+    main_result = subprocess.run(
+        [sys.executable, "-m", "litestar_queues.consumer"], check=False, capture_output=True, text=True, env=clean_env
+    )
+    assert main_result.returncode == int(TaskExitCode.MISSING_TASK_ID), main_result.stderr
+
+    click_check = subprocess.run(
+        [sys.executable, "-c", "import sys; import litestar_queues.consumer; raise SystemExit('click' in sys.modules)"],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=clean_env,
+    )
+    assert click_check.returncode == 0, click_check.stderr
+
+
+async def test_run_task_explicit_empty_env_does_not_fall_back_to_os_environ(
+    monkeypatch: "pytest.MonkeyPatch",
+) -> "None":
+    monkeypatch.setenv("QUEUES_CONFIG_FACTORY", "does_not_exist:factory")
+    monkeypatch.setenv("QUEUES_TASK_ID", str(uuid4()))
+
+    missing_task = await run_task(env={})
+    missing_factory = await run_task(task_id=str(uuid4()), env={})
+
+    assert missing_task == TaskExitCode.MISSING_TASK_ID
+    assert missing_factory == TaskExitCode.MISSING_CONFIG_FACTORY
+
+
+async def test_recover_and_claim_stale_record_skips_schedule_for_running_and_redispatches_siblings(
+    monkeypatch: "pytest.MonkeyPatch",
+) -> "None":
+    @task("tasks.consumer_stale_sibling", retries=1)
+    async def stale_sibling() -> "str":
+        return "ok"
+
+    backend = InMemoryQueueBackend()
+    async with QueueService(
+        QueueConfig(
+            worker=WorkerConfig(placement="external", stale_after=30.0),
+            queue_backend="memory",
+            execution_backend="cloudrun",
+        ),
+        queue_backend=backend,
+    ) as service:
+        primary = await service.enqueue(stale_sibling.using(execution_backend="cloudrun"))
+        sibling = await service.enqueue(stale_sibling.using(execution_backend="cloudrun"))
+        claimed_primary, _ = await service.claim_task(primary.id)
+        claimed_sibling, _ = await service.claim_task(sibling.id)
+        assert claimed_primary is not None
+        assert claimed_sibling is not None
+        stale_time = datetime.now(UTC) - timedelta(seconds=60)
+        stored_primary = await backend.get_task(primary.id)
+        stored_sibling = await backend.get_task(sibling.id)
+        assert stored_primary is not None
+        assert stored_sibling is not None
+        stored_primary.heartbeat_at = stale_time
+        stored_sibling.heartbeat_at = stale_time
+
+        redispatched: "list[list[UUID]]" = []
+        scheduled: "list[UUID]" = []
+
+        async def fake_redispatch(self: "QueueService", task_ids: "Sequence[UUID]") -> "None":
+            del self
+            redispatched.append(list(task_ids))
+
+        async def fake_schedule(self: "QueueService", record: "QueuedTaskRecord") -> "QueuedTaskRecord":
+            del self
+            scheduled.append(record.id)
+            return record
+
+        original_get_task = service.get_task
+
+        async def get_task_as_running(self: "QueueService", task_id: "UUID") -> "QueuedTaskRecord | None":
+            del self
+            record = await original_get_task(task_id)
+            if record is not None and task_id == primary.id and record.status == "pending":
+                record.status = "running"
+                record.scheduled_at = datetime.now(UTC) + timedelta(minutes=5)
+            return record
+
+        monkeypatch.setattr(QueueService, "_redispatch_requeued_tasks", fake_redispatch)
+        monkeypatch.setattr(QueueService, "schedule_persisted", fake_schedule)
+        monkeypatch.setattr(QueueService, "get_task", get_task_as_running)
+        claimed, exit_code = await _recover_and_claim_stale_record(
+            service, claimed_primary, expected_retry_count=None, expected_execution_ref=None
+        )
+
+    assert redispatched == [[sibling.id]]
+    assert scheduled == []
+    assert claimed is None
+    assert exit_code is None
+
+
+async def test_consumer_heartbeat_loop_logs_and_continues_after_transient_error(
+    caplog: "pytest.LogCaptureFixture",
+) -> "None":
+    task_id = uuid4()
+    attempts = 0
+
+    class _FlakyHeartbeatBackend(InMemoryQueueBackend):
+        async def touch_heartbeats(self, touches: "Sequence[HeartbeatTouch]") -> "HeartbeatTouchResult":
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                msg = "transient db blip"
+                raise RuntimeError(msg)
+            return HeartbeatTouchResult(missed_task_ids={touches[0].task_id})
+
+    backend = _FlakyHeartbeatBackend()
+    sink = SingleTaskBeatSink(task_id)
+    sink.record_beat(str(task_id), "still-here")
+    async with QueueService(
+        QueueConfig(worker=WorkerConfig(placement="external", heartbeat_interval=0.01), queue_backend="memory"),
+        queue_backend=backend,
+    ) as service:
+        with caplog.at_level(logging.WARNING, logger="queues.consumer"):
+            lost = not await asyncio.wait_for(
+                _heartbeat_loop(service, task_id, expected_retry_count=0, beat_sink=sink), timeout=1.0
+            )
+
+    assert lost is True
+    assert attempts == 2
+    assert sink.peek_detail() == "still-here"
+    assert "Consumer heartbeat touch failed" in caplog.text
+
+
+@pytest.mark.parametrize("threaded", [False, True])
+async def test_consume_one_does_not_report_claim_lost_when_execution_completed_cleanly(
+    threaded: "bool", monkeypatch: "pytest.MonkeyPatch"
+) -> "None":
+    @task("tasks.consumer_clean_race")
+    async def clean_race() -> "str":
+        return "done"
+
+    class _InstantLossBackend(InMemoryQueueBackend):
+        async def touch_heartbeats(self, touches: "Sequence[HeartbeatTouch]") -> "HeartbeatTouchResult":
+            return HeartbeatTouchResult(missed_task_ids={touch.task_id for touch in touches})
+
+        def open_threaded_heartbeater(self) -> "Any":
+            class _LossHeartbeater:
+                def touch_heartbeats(self, touches: "Sequence[HeartbeatTouch]") -> "HeartbeatTouchResult":
+                    return HeartbeatTouchResult(missed_task_ids={touch.task_id for touch in touches})
+
+                def close(self) -> "None":
+                    return None
+
+            return _LossHeartbeater()
+
+    async def fake_heartbeat_loop(*_args: "object", **_kwargs: "object") -> "bool":
+        return False
+
+    original_wait = asyncio.wait
+
+    async def wait_for_all(
+        fs: "Any", timeout: "float | None" = None, return_when: "str" = asyncio.ALL_COMPLETED
+    ) -> "Any":
+        del return_when
+        return await original_wait(fs, timeout=timeout, return_when=asyncio.ALL_COMPLETED)
+
+    monkeypatch.setattr(consumer, "_heartbeat_loop", fake_heartbeat_loop)
+    monkeypatch.setattr(asyncio, "wait", wait_for_all)
+
+    backend = _InstantLossBackend()
+    async with QueueService(
+        QueueConfig(
+            worker=WorkerConfig(placement="external", heartbeat_interval=0.001, threaded_heartbeat=threaded),
+            queue_backend="memory",
+            execution_backend="cloudrun",
+        ),
+        queue_backend=backend,
+    ) as service:
+        result = await service.enqueue(clean_race.using(execution_backend="cloudrun"))
+        exit_code = await consume_one(service, result.id)
+        await result.refresh()
+
+    assert exit_code == TaskExitCode.SUCCESS
+    assert result.status == "completed"
+
+
+@pytest.mark.parametrize(("returned_status", "expected"), [("running", False), ("completed", True), ("pending", True)])
+async def test_completed_cleanly_rejects_non_terminal_running_record(
+    returned_status: "str", expected: "bool"
+) -> "None":
+    record = QueuedTaskRecord(task_name="tasks.status_check", status=cast("Any", returned_status))
+
+    async def produce() -> "QueuedTaskRecord":
+        return record
+
+    execution_task = asyncio.create_task(produce())
+    await execution_task
+
+    assert _completed_cleanly(execution_task) is expected
+
+
+def test_consumer_env_name_checks_secondary_cloudrun_backend() -> "None":
+    config = QueueConfig(
+        queue_backend="memory",
+        execution_backend="local",
+        execution_backends=(
+            CloudRunExecutionConfig(
+                project_id="test-project", job_name="worker", env_prefix="SECONDARY", schedules_on_enqueue=False
+            ),
+        ),
+        worker=WorkerConfig(placement="external"),
+    )
+
+    assert _env_name(config, "TASK_MODULES") == "SECONDARY_TASK_MODULES"
+    assert _env_name(config, "TASK_ID") == "QUEUES_TASK_ID"
+
+
+class _FailingUnsealProtector:
+    def seal(self, task_name: "str", kwargs: "dict[str, Any]") -> "dict[str, Any]":
+        del task_name
+        return dict(kwargs)
+
+    def unseal(self, task_name: "str", kwargs: "dict[str, Any]") -> "dict[str, Any]":
+        del task_name, kwargs
+        msg = "unseal failed"
+        raise RuntimeError(msg)
+
+
+async def test_consume_one_unseal_failure_returns_failure_without_claim_lost() -> "None":
+    @task("tasks.consumer_unseal_fail", interval=60, resident_only=True)
+    async def consumer_unseal_fail() -> "str":
+        return "ok"
+
+    sink = InMemoryQueueEventSink()
+    backend = InMemoryQueueBackend()
+    async with QueueService(
+        QueueConfig(
+            worker=WorkerConfig(placement="external"),
+            queue_backend="memory",
+            execution_backend="cloudrun",
+            payload_protector=_FailingUnsealProtector(),
+            events=QueueEventsConfig(delivery=EventDeliveryConfig(sinks=(sink,))),
+        ),
+        queue_backend=backend,
+    ) as service:
+        scheduled = await service.initialize_schedules(include_resident_only=True)
+        assert len(scheduled) == 1
+        pending = await backend.get_task(scheduled[0].id)
+        assert pending is not None
+        pending.scheduled_at = datetime.now(UTC) - timedelta(seconds=1)
+        exit_code = await consume_one(service, scheduled[0].id)
+        stored = await backend.get_task(scheduled[0].id)
+        page = await service.list_tasks(task_name="tasks.consumer_unseal_fail")
+
+    assert exit_code == TaskExitCode.FAILURE
+    assert stored is not None
+    assert stored.status == "failed"
+    assert page.total == 1
+    event_types = [event.type for event in sink.events]
+    assert "task.claim_lost" not in event_types
+    assert "task.failed" in event_types
+
+
+async def test_consume_one_unseal_failure_propagates_retry_dispatch_error(monkeypatch: "pytest.MonkeyPatch") -> "None":
+    @task("tasks.consumer_unseal_retry_dispatch", retries=1)
+    async def consumer_unseal_retry_dispatch(value: "str") -> "str":
+        return value
+
+    sink = InMemoryQueueEventSink()
+    backend = InMemoryQueueBackend()
+    async with QueueService(
+        QueueConfig(
+            worker=WorkerConfig(placement="external"),
+            queue_backend="memory",
+            execution_backend="cloudrun",
+            payload_protector=_FailingUnsealProtector(),
+            events=QueueEventsConfig(delivery=EventDeliveryConfig(sinks=(sink,))),
+        ),
+        queue_backend=backend,
+    ) as service:
+        result = await service.enqueue(
+            consumer_unseal_retry_dispatch.using(execution_backend="cloudrun"), value="secret"
+        )
+
+        async def fail_dispatch(self: "QueueService", record: "QueuedTaskRecord") -> "QueuedTaskRecord":
+            msg = "retry dispatch failed"
+            raise QueueDispatchError(msg, task_id=record.id, committed=True)
+
+        monkeypatch.setattr(QueueService, "schedule_persisted", fail_dispatch)
+        with pytest.raises(QueueDispatchError, match="retry dispatch failed"):
+            await consume_one(service, result.id)
+        stored = await backend.get_task(result.id)
+
+    assert stored is not None
+    assert stored.status in {"pending", "scheduled"}
+    assert stored.retry_count == 1
+    assert "task.claim_lost" not in [event.type for event in sink.events]

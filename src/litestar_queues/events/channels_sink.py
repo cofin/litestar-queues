@@ -9,16 +9,11 @@ from litestar_queues.events.chunking import estimate_event_payload_bytes, split_
 from litestar_queues.events.sinks import _call_optional_lifecycle
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Awaitable, Callable, Sequence
 
     from litestar_queues.events.chunking import QueueEventSizeEstimator
     from litestar_queues.events.models import QueueEvent
-    from litestar_queues.events.typing import (
-        ChannelsLike,
-        ChannelsPublishBackend,
-        ChannelsPublishManyBackend,
-        ChannelsWaitPublishedBackend,
-    )
+    from litestar_queues.events.typing import ChannelsLike, ChannelsPublishBackend
 
 __all__ = ("ChannelsQueueEventSink",)
 
@@ -33,6 +28,8 @@ class ChannelsQueueEventSink:
         "_manage_lifecycle",
         "_max_payload_bytes",
         "_payload_size_estimator",
+        "_publish_many_fn",
+        "_wait_published_fn",
     )
 
     def __init__(
@@ -49,6 +46,16 @@ class ChannelsQueueEventSink:
         self._lifecycle_resource: "object | None" = None
         self._max_payload_bytes = max_payload_bytes
         self._payload_size_estimator = payload_size_estimator
+        publish_many = getattr(channels_backend, "publish_many", None)
+        self._publish_many_fn: "Callable[[Sequence[bytes | str], list[str]], Awaitable[None]] | None" = (
+            cast("Callable[[Sequence[bytes | str], list[str]], Awaitable[None]]", publish_many)
+            if callable(publish_many)
+            else None
+        )
+        wait_published = getattr(channels_backend, "wait_published", None)
+        self._wait_published_fn: "Callable[[bytes | str, list[str]], object] | None" = (
+            cast("Callable[[bytes | str, list[str]], object]", wait_published) if callable(wait_published) else None
+        )
 
     @property
     def channels_backend(self) -> "ChannelsLike":
@@ -59,6 +66,11 @@ class ChannelsQueueEventSink:
     def manages_lifecycle(self) -> "bool":
         """Whether this sink owns its Channels target lifecycle."""
         return self._manage_lifecycle
+
+    @property
+    def wraps_channels_plugin(self) -> "bool":
+        """Whether the wrapped target is a Litestar ``ChannelsPlugin``."""
+        return isinstance(self._channels_backend, ChannelsPlugin)
 
     async def open(self) -> "None":
         """Open a worker-owned Channels lifecycle when configured."""
@@ -106,18 +118,16 @@ class ChannelsQueueEventSink:
         return split_event_batch_by_size(event, max_bytes=self._max_payload_bytes, size_estimator=estimator)
 
     async def _publish_group(self, events: "Sequence[QueueEvent]", *, channels: "Sequence[str]") -> "None":
-        if hasattr(self._channels_backend, "publish_many"):
-            batch_backend = cast("ChannelsPublishManyBackend", self._channels_backend)
-            await batch_backend.publish_many([event.to_json() for event in events], list(channels))
+        if self._publish_many_fn is not None:
+            await self._publish_many_fn([event.to_json() for event in events], list(channels))
             return
         for event in events:
             await self._publish_one(event, channels=channels)
 
     async def _publish_one(self, event: "QueueEvent", *, channels: "Sequence[str]") -> "None":
         data = event.to_json()
-        if hasattr(self._channels_backend, "wait_published"):
-            wait_backend = cast("ChannelsWaitPublishedBackend", self._channels_backend)
-            result = wait_backend.wait_published(data, list(channels))
+        if self._wait_published_fn is not None:
+            result = self._wait_published_fn(data, list(channels))
         else:
             publish_backend = cast("ChannelsPublishBackend", self._channels_backend)
             result = publish_backend.publish(data, list(channels))

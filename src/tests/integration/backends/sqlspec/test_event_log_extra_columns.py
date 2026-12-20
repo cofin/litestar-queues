@@ -8,13 +8,24 @@ import pytest
 
 pytest.importorskip("sqlspec")
 
-from datetime import UTC
+from datetime import UTC, datetime
+
+from msgspec.structs import replace as replace_event
 
 from litestar_queues import QueueConfig, QueueService, WorkerConfig, task
-from litestar_queues.backends.sqlspec import SQLSpecBackendConfig
+from litestar_queues.backends.sqlspec import SQLSpecBackendConfig, SQLSpecQueueBackend
 from litestar_queues.backends.sqlspec.event_log import create_event_log_store
 from litestar_queues.backends.sqlspec.extension import QUEUE_EXTENSION_NAME, configure_queue_migration_extension
-from litestar_queues.events import EventHistoryConfig, EventHistoryExtraColumn, QueueEventsConfig, publish_task_log
+from litestar_queues.events import (
+    EventHistoryConfig,
+    EventHistoryExtraColumn,
+    QueueEvent,
+    QueueEventActor,
+    QueueEventEntityRef,
+    QueueEventsConfig,
+    publish_task_log,
+)
+from litestar_queues.events._log_records import event_entity_key
 from litestar_queues.events.query import QueueEventQuery
 from litestar_queues.exceptions import QueueConfigurationError
 from litestar_queues.task import clear_task_registry
@@ -180,14 +191,6 @@ async def test_packaged_migration_ddl_includes_dimensions(
 async def test_filtered_history_total_precedes_page_window(
     aiosqlite_history_config: "Any", *, descending: bool, offset: int, limit: "int | None"
 ) -> None:
-    from datetime import datetime
-
-    from msgspec.structs import replace as replace_event
-
-    from litestar_queues.backends.sqlspec import SQLSpecQueueBackend
-    from litestar_queues.events import QueueEvent, QueueEventActor, QueueEventEntityRef
-    from litestar_queues.events._log_records import event_entity_key
-
     backend_config = SQLSpecBackendConfig(
         sqlspec_config=aiosqlite_history_config, event_history_extra_columns=(_TENANT_COLUMN,)
     )
@@ -254,5 +257,181 @@ async def test_filtered_history_total_precedes_page_window(
         assert empty.items == []
         with pytest.raises(QueueConfigurationError):
             await log.query_events(query, extra={"undeclared": "value"})
+    finally:
+        await backend.close()
+
+
+@pytest.mark.parametrize("adapter_name", ["asyncpg", "cockroach_asyncpg"])
+@pytest.mark.parametrize(("codecs_enabled", "expected_type"), [(True, bytes), (False, str)])
+def test_event_log_serialize_detail_matches_json_codec_setting(
+    adapter_name: "str", codecs_enabled: "bool", expected_type: "type[object]"
+) -> "None":
+    """Asyncpg and cockroach_asyncpg encode detail as UTF-8 bytes when JSON codecs are enabled."""
+    config_cls = type(
+        f"Fake{adapter_name}Config",
+        (SimpleNamespace,),
+        {"__module__": f"sqlspec.adapters.{adapter_name}.config", "is_async": True},
+    )
+    config = config_cls(
+        extension_config={},
+        statement_config=SimpleNamespace(dialect="postgres"),
+        driver_features={"enable_json_codecs": codecs_enabled},
+    )
+    store = create_event_log_store(cast("Any", config), queue_table_name="queue_task")
+    encoded = store.serialize_detail({"ok": True})
+    assert isinstance(encoded, expected_type)
+
+
+def test_spanner_event_log_serialize_detail_uses_native_json() -> "None":
+    """SpannerQueueEventLogStore delegates detail serialization to native Spanner JSON."""
+    pytest.importorskip("google.cloud.spanner_v1")
+    from sqlspec.adapters.spanner import SpannerSyncConfig
+
+    config = SpannerSyncConfig(connection_config={"project": "p", "instance": "i", "database": "d"})
+    store = create_event_log_store(config, queue_table_name="queue_task")
+    encoded = store.serialize_detail({"ok": True})
+    assert store.deserialize_detail(encoded) == {"ok": True}
+
+
+async def test_get_event_log_preserves_and_inherits_extra_columns(tmp_path: "Path") -> "None":
+    """get_event_log preserves configured extra columns, inherits empty defaults, and rejects live changes."""
+    pytest.importorskip("aiosqlite")
+    from sqlspec.adapters.aiosqlite import AiosqliteConfig
+
+    db_path = tmp_path / "extra-inherit.db"
+    backend = SQLSpecQueueBackend(
+        backend_config=SQLSpecBackendConfig(
+            sqlspec_config=AiosqliteConfig(connection_config={"database": str(db_path)}),
+            event_history_extra_columns=(_TENANT_COLUMN,),
+            worker_wakeups=None,
+        )
+    )
+    await backend.open()
+    try:
+        log = backend.get_event_log(EventHistoryConfig(batch_size=5))
+        assert log is not None
+        assert getattr(log, "extra_columns", ()) == (_TENANT_COLUMN,)
+        assert backend.get_event_log(EventHistoryConfig(batch_size=5)) is log
+        other = EventHistoryExtraColumn(name="project_id", source="project_id")
+        with pytest.raises(QueueConfigurationError, match="extra_columns"):
+            backend.get_event_log(EventHistoryConfig(extra_columns=(other,)))
+    finally:
+        await backend.close()
+
+    inherited_backend = SQLSpecQueueBackend(
+        backend_config=SQLSpecBackendConfig(
+            sqlspec_config=AiosqliteConfig(connection_config={"database": str(db_path)}), worker_wakeups=None
+        )
+    )
+    await inherited_backend.open()
+    try:
+        inherited_log = inherited_backend.get_event_log(EventHistoryConfig(extra_columns=(_TENANT_COLUMN,)))
+        assert inherited_log is not None
+        assert getattr(inherited_log, "extra_columns", ()) == (_TENANT_COLUMN,)
+        assert inherited_backend.get_event_log(EventHistoryConfig()) is inherited_log
+    finally:
+        await inherited_backend.close()
+
+    queue_config = QueueConfig(
+        queue_backend=SQLSpecBackendConfig(
+            sqlspec_config=AiosqliteConfig(connection_config={"database": str(db_path)}), worker_wakeups=None
+        ),
+        events=QueueEventsConfig(history=EventHistoryConfig(extra_columns=(_TENANT_COLUMN,))),
+    )
+    store_backend = SQLSpecQueueBackend(
+        config=queue_config, backend_config=cast("SQLSpecBackendConfig", queue_config.queue_backend)
+    )
+    assert store_backend._get_event_log_store().extra_columns == (_TENANT_COLUMN,)
+    assert store_backend._get_event_log_store().table_name == "queue_task_event_history"
+
+
+async def test_sqlspec_event_log_sql_summarize_stages_and_cleanup_semantics(aiosqlite_history_config: "Any") -> "None":
+    """summarize_stages aggregates in SQL and cleanup_events pushes NULL-safe exclusions and sequence ordering."""
+    backend_config = SQLSpecBackendConfig(sqlspec_config=aiosqlite_history_config, worker_wakeups=None)
+    await bootstrap_queue_schema(backend_config, event_history_enabled=True)
+    backend = SQLSpecQueueBackend(backend_config=backend_config)
+    await backend.open()
+    try:
+        log = backend.get_event_log(EventHistoryConfig(batch_size=10, strict=True))
+        assert log is not None
+        base_time = datetime(2026, 1, 1, tzinfo=UTC)
+        events = (
+            QueueEvent(
+                id="e1",
+                type="task.log",
+                scope="task",
+                task_name=None,
+                level="trace",
+                message="first",
+                payload={"stage": "load", "duration_ms": 2.5},
+                occurred_at=base_time,
+                sequence=None,
+            ),
+            QueueEvent(
+                id="e2",
+                type="task.log",
+                scope="task",
+                task_name="keep",
+                level="notice",
+                message="second",
+                payload={"stage": "load", "duration_ms": 3.5},
+                occurred_at=base_time,
+                sequence=2,
+            ),
+            QueueEvent(
+                id="e3",
+                type="task.log",
+                scope="task",
+                task_name=None,
+                level=None,
+                message="unstaged",
+                payload={},
+                occurred_at=base_time,
+                sequence=1,
+            ),
+        )
+        for event in events:
+            await log.publish_event(event)
+        empty_page = await log.query_events(QueueEventQuery(task_name="missing"))
+        assert empty_page.total == 0
+        assert empty_page.limit == 0
+        ordered_ids = [record.event_id for record in (await log.query_events(QueueEventQuery())).items]
+        assert ordered_ids == ["e1", "e3", "e2"]
+
+        summaries = await log.summarize_stages()
+        assert [summary.stage for summary in summaries] == [None, "load"]
+        load = summaries[1]
+        assert load.event_count == 2
+        assert load.total_duration_ms == 6.0
+        assert load.latest_sequence == 2
+        assert load.latest_message == "second"
+        assert load.worst_level == "notice"
+        assert summaries[0].worst_level is None
+
+        with pytest.raises(QueueConfigurationError):
+            await log.summarize_stages(QueueEventQuery(limit=1))
+
+        cutoff = datetime(2026, 1, 2, tzinfo=UTC)
+        await log.publish_event(
+            QueueEvent(
+                id="e4",
+                type="task.log",
+                scope="task",
+                task_name=None,
+                level="",
+                message="empty level",
+                payload={},
+                occurred_at=base_time,
+                sequence=3,
+            )
+        )
+        assert await log.cleanup_events(before=cutoff, exclude=(QueueEventQuery(),)) == 0
+        assert len((await log.query_events(QueueEventQuery())).items) == 4
+        deleted = await log.cleanup_events(before=cutoff, exclude=(QueueEventQuery(task_name="keep"),), limit=1)
+        assert deleted == 1
+        remaining = [record.event_id for record in (await log.query_events(QueueEventQuery())).items]
+        assert remaining == ["e3", "e2", "e4"]
+        empty_level_summaries = await log.summarize_stages()
+        assert empty_level_summaries[0].worst_level is None
     finally:
         await backend.close()

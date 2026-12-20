@@ -118,7 +118,7 @@ def test_enabled_without_auth_logs_single_warning(caplog: pytest.LogCaptureFixtu
     ]
     assert len(records) == 1
     assert "scopes" not in records[0].message
-    assert "docs/usage/event-streams.rst" in records[0].message
+    assert "docs/events/streams.md" in records[0].message
     assert _stream_paths(app)
 
 
@@ -204,13 +204,14 @@ def test_bare_channels_plugin_without_arbitrary_channels_raises() -> None:
     channels = _channels_fixed()
     plugin = QueuePlugin(
         QueueConfig(
+            namespace="myapp",
             worker=WorkerConfig(placement="external"),
             queue_backend="memory",
             events=QueueEventsConfig(stream=EventStreamConfig()),
         )
     )
 
-    with pytest.raises(QueueConfigurationError, match="arbitrary_channels_allowed=True"):
+    with pytest.raises(QueueConfigurationError, match=r"arbitrary_channels_allowed=True.*myapp:task:<id>:events"):
         Litestar(plugins=[channels, plugin], openapi_config=None)
 
 

@@ -59,11 +59,14 @@ async def down(context: "MigrationContext | None" = None) -> "list[str]":
 
 
 def _load_queue_store(context: "MigrationContext | None") -> "SQLSpecQueueStore":
-    if context is None or context.config is None:
-        msg = "Migration context with SQLSpec adapter configuration is required"
-        raise SQLSpecError(msg)
-    config = cast("Any", context.config)
-    return create_queue_store(config, manage_schema=True)
+    config, queue_settings, queue_table_name = _migration_settings(context)
+    return create_queue_store(
+        config,
+        table_name=queue_table_name,
+        manage_schema=True,
+        native_uuid_id=queue_settings.get("native_uuid_id", False),
+        queue_store_class=queue_settings.get("queue_store_class"),
+    )
 
 
 def _load_event_log_store(context: "MigrationContext | None") -> "SQLSpecQueueEventLogStore | None":
@@ -95,7 +98,11 @@ def _load_maintenance_store(context: "MigrationContext | None") -> "SQLSpecMaint
     configured = queue_settings.get("maintenance_table_name")
     maintenance_table_name = str(configured) if configured is not None else None
     return create_maintenance_store(
-        config, queue_table_name=queue_table_name, maintenance_table_name=maintenance_table_name, manage_schema=True
+        config,
+        queue_table_name=queue_table_name,
+        maintenance_table_name=maintenance_table_name,
+        manage_schema=True,
+        queue_store_class=queue_settings.get("queue_store_class"),
     )
 
 

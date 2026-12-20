@@ -1,19 +1,17 @@
 """Google Cloud Pub/Sub ID-only execution dispatch and pull-consumer backend."""
 
 import asyncio
-import inspect
-import time
 from contextlib import suppress
 from importlib import import_module
-from typing import TYPE_CHECKING, Any, cast
-from uuid import UUID, uuid4
+from typing import TYPE_CHECKING, Any, ClassVar, cast
+from uuid import UUID
 
 from litestar_queues.consumer import TaskExitCode, consume_one
+from litestar_queues.events.sinks import _select_lifecycle_error
 from litestar_queues.exceptions import MissingDependencyError, QueueDispatchError
 from litestar_queues.execution.base import (
     BaseConsumerExecutionBackend,
-    DispatchRepairResult,
-    _queue_metric_attributes,
+    _close_owned_client,
     _queue_observability_attributes,
 )
 from litestar_queues.execution.pubsub.config import PubSubExecutionConfig, _execution_config_from_queue_config
@@ -33,6 +31,8 @@ class PubSubExecutionBackend(BaseConsumerExecutionBackend):
     """Dispatch bare task identifiers through Google Cloud Pub/Sub."""
 
     __slots__ = ("_execution_config", "_owns_publisher", "_owns_subscriber", "_publisher", "_subscriber")
+
+    backend_name: "ClassVar[str]" = "pubsub"
 
     def __init__(
         self,
@@ -61,13 +61,17 @@ class PubSubExecutionBackend(BaseConsumerExecutionBackend):
             self._execution_config = _execution_config_from_queue_config(self.config)
         return self._execution_config
 
+    @property
+    def _dispatch_stale_after(self) -> "float":
+        return self.execution_config.dispatch_stale_after
+
     async def dispatch(self, service: "QueueService", record: "QueuedTaskRecord") -> "str | None":
         """Reserve and publish one task-id delivery."""
         runtime = service.observability_runtime
         attributes = _queue_observability_attributes("dispatch", record)
         attributes["messaging.message.id"] = str(record.id)
         span = runtime.start_span("litestar_queues.dispatch", kind="producer", attributes=attributes)
-        attempt_ref = _new_attempt(record.retry_count)
+        attempt_ref = self._new_attempt(record.retry_count)
         try:
             reserved = await service.get_queue_backend().reserve_external_dispatch(
                 record.id,
@@ -77,16 +81,16 @@ class PubSubExecutionBackend(BaseConsumerExecutionBackend):
                 expected_retry_count=record.retry_count,
             )
             if reserved is None:
-                _record_metric(service, record, "dispatch", "skipped")
+                self._record_metric(service, record, "dispatch", "skipped")
                 return None
             await self._send(service, reserved, attempt_ref)
-            _record_metric(service, reserved, "dispatch", "dispatched")
+            self._record_metric(service, reserved, "dispatch", "dispatched")
         except asyncio.CancelledError:
-            _record_metric(service, record, "dispatch", "cancelled")
+            self._record_metric(service, record, "dispatch", "cancelled")
             raise
         except Exception:
             runtime.set_status_error(span, "pubsub.dispatch_failed")
-            _record_metric(service, record, "dispatch", "error")
+            self._record_metric(service, record, "dispatch", "error")
             raise
         else:
             return attempt_ref
@@ -111,53 +115,6 @@ class PubSubExecutionBackend(BaseConsumerExecutionBackend):
             msg = "Pub/Sub dispatch outcome is unknown"
             raise QueueDispatchError(msg, task_id=record.id, committed=True) from exc
 
-    async def repair(self, service: "QueueService", *, limit: "int") -> "DispatchRepairResult":
-        """Rotate and republish stale attempt references."""
-        if limit <= 0:
-            return DispatchRepairResult()
-        records = await service.get_queue_backend().list_running_external(limit=limit)
-        examined = len(records)
-        changed = 0
-        now_ms = int(time.time() * 1000)
-        stale_ms = self.execution_config.dispatch_stale_after * 1000
-        for record in records:
-            old_ref = record.execution_ref
-            parsed = _parse_attempt(old_ref)
-            if old_ref is None or parsed is None:
-                continue
-            attempt_retry, attempt_ms = parsed
-            if attempt_retry == record.retry_count and now_ms - attempt_ms < stale_ms:
-                continue
-            new_ref = _new_attempt(record.retry_count)
-            rotated = await service.get_queue_backend().replace_execution_ref(
-                record.id, record.retry_count, old_ref, new_ref
-            )
-            if rotated is None:
-                continue
-            try:
-                await self._send(service, rotated, new_ref)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                self._logger.warning(
-                    "Pub/Sub delivery repair failed",
-                    exc_info=True,
-                    extra={"queue_task_id": str(record.id), "queue_task_queue": record.queue},
-                )
-                _record_metric(service, rotated, "repair", "error")
-            else:
-                _record_metric(service, rotated, "repair", "republished")
-                changed += 1
-        return DispatchRepairResult(examined=examined, changed=changed)
-
-    async def execute(
-        self, service: "QueueService", record: "QueuedTaskRecord", *, worker_id: "str | None" = None
-    ) -> "QueuedTaskRecord":
-        """Dispatch a record and return its latest persisted state."""
-        del worker_id
-        await self.dispatch(service, record)
-        return await service.get_queue_backend().get_task(record.id) or record
-
     async def _get_publisher(self) -> "PubSubPublisherClient":
         if self._publisher is None:
             publisher_module = _pubsub_module("google.pubsub_v1.services.publisher")
@@ -180,42 +137,51 @@ class PubSubExecutionBackend(BaseConsumerExecutionBackend):
 
     async def close(self) -> "None":
         """Close clients created by this backend."""
-        if self._owns_subscriber and self._subscriber is not None:
-            await _close_client(self._subscriber)
-        if self._owns_publisher and self._publisher is not None:
-            await _close_client(self._publisher)
-        self._subscriber = None
-        self._publisher = None
-        self._owns_subscriber = False
-        self._owns_publisher = False
+        errors: "list[BaseException]" = []
+        if self._owns_subscriber:
+            subscriber = self._subscriber
+            self._subscriber = None
+            self._owns_subscriber = False
+            if subscriber is not None:
+                try:
+                    await _close_owned_client(subscriber)
+                except BaseException as exc:  # noqa: BLE001 -- re-raised via _select_lifecycle_error after sibling closes
+                    errors.append(exc)
+        if self._owns_publisher:
+            publisher = self._publisher
+            self._publisher = None
+            self._owns_publisher = False
+            if publisher is not None:
+                try:
+                    await _close_owned_client(publisher)
+                except BaseException as exc:  # noqa: BLE001 -- re-raised via _select_lifecycle_error after sibling closes
+                    errors.append(exc)
+        error = _select_lifecycle_error(errors)
+        if error is not None:
+            raise error
 
     async def run_consumer(self, service: "QueueService", *, max_concurrency: "int", drain_timeout: "float") -> "None":
         """Consume streaming-pull deliveries until cancelled."""
         request_stream = _StreamingPullRequests(self.execution_config, max_concurrency)
         subscriber = await self._get_subscriber()
-        responses = await subscriber.streaming_pull(requests=request_stream)
         semaphore = asyncio.Semaphore(max_concurrency)
         running: "set[asyncio.Task[None]]" = set()
+        stream_closed = False
         try:
+            responses = await subscriber.streaming_pull(requests=request_stream)
             async for response in responses:
                 for received in response.received_messages:
                     task = asyncio.create_task(self._consume_message(service, received, request_stream, semaphore))
                     running.add(task)
-                    task.add_done_callback(lambda completed: _consumer_task_done(running, completed, self._logger))
+                    task.add_done_callback(lambda completed: self._consumer_task_done(running, completed))
         except asyncio.CancelledError:
             await request_stream.close()
-            if running:
-                try:
-                    done, pending = await asyncio.wait(running, timeout=drain_timeout)
-                except asyncio.CancelledError:
-                    for task in running:
-                        task.cancel()
-                    await asyncio.gather(*running, return_exceptions=True)
-                    raise
-                for task in pending:
-                    task.cancel()
-                await asyncio.gather(*done, *pending, return_exceptions=True)
+            stream_closed = True
+            await self._drain_tasks(running, drain_timeout)
             raise
+        finally:
+            if not stream_closed:
+                await request_stream.close()
 
     async def _consume_message(
         self,
@@ -228,28 +194,28 @@ class PubSubExecutionBackend(BaseConsumerExecutionBackend):
             ack_id = received.ack_id
             message = received.message
             attempt = message.attributes.get(ATTEMPT_ATTRIBUTE)
-            parsed = _parse_attempt(attempt)
+            parsed = self._parse_attempt(attempt)
             try:
                 task_id = UUID(message.data.decode())
             except (ValueError, UnicodeDecodeError, AttributeError):
                 task_id = None
             if task_id is None or parsed is None:
-                _record_delivery_metric(service, "poison")
+                self._record_delivery_metric(service, "poison")
                 await requests.ack(ack_id)
                 return
             retry_count, _attempt_ms = parsed
             try:
                 current = await service.get_task(task_id)
             except Exception:  # noqa: BLE001 -- storage failures must be retried by Pub/Sub
-                _record_delivery_metric(service, "storage_error")
+                self._record_delivery_metric(service, "storage_error")
                 await requests.nack(ack_id)
                 return
             if current is None:
-                _record_delivery_metric(service, "missing")
+                self._record_delivery_metric(service, "missing")
                 await requests.ack(ack_id)
                 return
             if current.is_terminal:
-                _record_delivery_metric(service, "terminal")
+                self._record_delivery_metric(service, "terminal")
                 await requests.ack(ack_id)
                 return
             extension_task = asyncio.create_task(requests.extend(ack_id))
@@ -258,11 +224,11 @@ class PubSubExecutionBackend(BaseConsumerExecutionBackend):
                     service, task_id, expected_retry_count=retry_count, expected_execution_ref=attempt
                 )
             except asyncio.CancelledError:
-                _record_delivery_metric(service, "cancelled")
+                self._record_delivery_metric(service, "cancelled")
                 await requests.nack(ack_id)
                 raise
             except Exception:  # noqa: BLE001 -- infrastructure failures must be retried by Pub/Sub
-                _record_delivery_metric(service, "execution_error")
+                self._record_delivery_metric(service, "execution_error")
                 await requests.nack(ack_id)
                 return
             finally:
@@ -278,11 +244,11 @@ class PubSubExecutionBackend(BaseConsumerExecutionBackend):
                         task_id, latest.retry_count, attempt
                     )
                     if cleared is None:
-                        _record_delivery_metric(service, "retry_clear_lost")
+                        self._record_delivery_metric(service, "retry_clear_lost")
                         await requests.nack(ack_id)
                         return
             await requests.ack(ack_id)
-            _record_delivery_metric(service, "acked")
+            self._record_delivery_metric(service, "acked")
 
 
 def _pubsub_module(module: "str") -> "Any":
@@ -314,32 +280,6 @@ def _definitive_publish_error(exc: "BaseException") -> "bool":
         "PermissionDenied",
         "Unauthenticated",
     }
-
-
-def _new_attempt(retry_count: "int") -> "str":
-    return f"pubsub:{retry_count}:{int(time.time() * 1000)}:{uuid4()}"
-
-
-def _parse_attempt(value: "object") -> "tuple[int, int] | None":
-    if not isinstance(value, str):
-        return None
-    parts = value.split(":")
-    if len(parts) != 4 or parts[0] != "pubsub":  # noqa: PLR2004
-        return None
-    try:
-        retry_count = int(parts[1])
-        timestamp = int(parts[2])
-        UUID(parts[3])
-    except (ValueError, TypeError):
-        return None
-    return (retry_count, timestamp) if retry_count >= 0 and timestamp >= 0 else None
-
-
-def _record_metric(service: "QueueService", record: "QueuedTaskRecord", operation: "str", outcome: "str") -> "None":
-    label = "queue.repair.outcome" if operation == "repair" else "queue.execution.status"
-    service.observability_runtime.record_counter(
-        f"litestar_queues.execution.{operation}", attributes={**_queue_metric_attributes(record), label: outcome}
-    )
 
 
 class _StreamingPullRequests:
@@ -390,24 +330,3 @@ class _StreamingPullRequests:
         await self._queue.put(
             pubsub.StreamingPullRequest(modify_deadline_ack_ids=[ack_id], modify_deadline_seconds=[seconds])
         )
-
-
-def _consumer_task_done(running: "set[asyncio.Task[None]]", task: "asyncio.Task[None]", logger: "Any") -> "None":
-    running.discard(task)
-    if not task.cancelled() and task.exception() is not None:
-        logger.error("Pub/Sub consumer task failed", exc_info=task.exception())
-
-
-async def _close_client(client: "Any") -> "None":
-    close = getattr(client, "close", None)
-    if close is None:
-        close = client.transport.close
-    result = close()
-    if inspect.isawaitable(result):
-        await result
-
-
-def _record_delivery_metric(service: "QueueService", outcome: "str") -> "None":
-    service.observability_runtime.record_counter(
-        "litestar_queues.execution.delivery", attributes={"queue.delivery.outcome": outcome}
-    )

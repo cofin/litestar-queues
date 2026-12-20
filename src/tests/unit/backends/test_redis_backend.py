@@ -9,7 +9,12 @@ import pytest
 
 from litestar_queues import HeartbeatTouch, TaskRequest
 from litestar_queues.backends.redis import RedisBackendConfig, RedisQueueBackend
+from litestar_queues.backends.redis import backend as redis_backend_module
+from litestar_queues.backends.redis._codec import script_sha
+from litestar_queues.backends.redis.event_log import _INITIALIZE_EVENT_SCRIPT
 from litestar_queues.backends.valkey import ValkeyBackendConfig
+from litestar_queues.events import EventHistoryConfig, QueueEvent
+from litestar_queues.events.query import QueueEventQuery
 from litestar_queues.exceptions import QueueConfigurationError
 from litestar_queues.models import QueuedTaskRecord, TaskListPage, TaskStatus
 
@@ -218,9 +223,9 @@ async def test_redis_backend_touch_heartbeats_rechecks_status_inside_pipeline_wr
 
 
 @pytest.mark.parametrize("config_cls", [RedisBackendConfig, ValkeyBackendConfig])
-@pytest.mark.parametrize("invalid_ttl", [0.0, -10.0])
-async def test_redis_and_valkey_config_reject_non_positive_terminal_ttl(
-    config_cls: "type[RedisBackendConfig]", invalid_ttl: "float"
+@pytest.mark.parametrize("invalid_ttl", [0.0, -10.0, float("inf"), float("-inf"), float("nan"), True, False, "10"])
+async def test_redis_and_valkey_config_reject_invalid_terminal_ttl(
+    config_cls: "type[RedisBackendConfig]", invalid_ttl: "Any"
 ) -> "None":
     with pytest.raises(QueueConfigurationError, match="terminal_ttl must be greater than 0"):
         config_cls(terminal_ttl=invalid_ttl)
@@ -234,9 +239,9 @@ async def test_redis_statistics_prunes_expired_terminal_entries_when_terminal_tt
     statistics = await backend.get_statistics()
 
     assert statistics.completed == 1
-    assert len(client.eval_calls) == 1
-    script, numkeys, *args = client.eval_calls[0]
-    assert "ZRANGEBYSCORE" in script
+    assert len(client.evalsha_calls) == 1
+    sha, numkeys, *args = client.evalsha_calls[0]
+    assert sha == script_sha(redis_backend_module._PRUNE_EXPIRED_TERMINAL_SCRIPT)
     assert numkeys == 0
     assert args[0] == "litestar_queues"
 
@@ -290,6 +295,321 @@ async def test_redis_rebuild_maintenance_indexes_populates_terminal_meta() -> "N
         "queue_index_key": backend._queue_index_key("default"),
         "status": "completed",
     }
+
+
+async def test_redis_evalsha_falls_back_on_noscript_for_single_and_pipeline() -> "None":
+    client = _CountingRedisClient(preload_scripts=False)
+    backend = RedisQueueBackend(backend_config=RedisBackendConfig(client=cast("Any", client)))
+
+    assert await backend.acquire_maintenance("sweep", "tok-1", ttl=timedelta(seconds=30)) is True
+    assert len(client.evalsha_calls) == 1
+    assert len(client.eval_calls) == 1
+    assert await backend.acquire_maintenance("sweep", "tok-1", ttl=timedelta(seconds=30)) is True
+    assert len(client.evalsha_calls) == 2
+    assert len(client.eval_calls) == 1
+
+    records = await backend.enqueue_many([TaskRequest(task_name="tasks.redis.noscript")])
+    assert len(records) == 1
+    assert script_sha(redis_backend_module._ENQUEUE_SCRIPT) in client.loaded_scripts
+
+
+async def test_redis_open_closes_created_client_on_error_only(monkeypatch: "pytest.MonkeyPatch") -> "None":
+    created_client = _CountingRedisClient()
+    injected_client = _CountingRedisClient()
+
+    async def fail_indexes(self: "RedisQueueBackend") -> "None":
+        msg = "missing indexes"
+        raise QueueConfigurationError(msg)
+
+    monkeypatch.setattr(RedisQueueBackend, "_create_client", lambda _self, _url: cast("Any", created_client))
+    monkeypatch.setattr(RedisQueueBackend, "_require_maintenance_indexes", fail_indexes)
+
+    owned_backend = RedisQueueBackend(backend_config=RedisBackendConfig(url="redis://unused:6379/0"))
+    with pytest.raises(QueueConfigurationError, match="missing indexes"):
+        await owned_backend.open()
+    assert owned_backend._client is None
+    assert created_client.aclose_calls == 1
+
+    injected_backend = RedisQueueBackend(backend_config=RedisBackendConfig(client=cast("Any", injected_client)))
+    with pytest.raises(QueueConfigurationError, match="missing indexes"):
+        await injected_backend.open()
+    assert injected_backend._client is cast("Any", injected_client)
+    assert injected_client.aclose_calls == 0
+
+
+@pytest.mark.parametrize("control", [False, True])
+async def test_redis_get_pubsub_closes_and_discards_when_subscribe_fails(control: "bool") -> "None":
+    client = _CountingRedisClient()
+    client.fail_subscribe = True
+    backend = RedisQueueBackend(backend_config=RedisBackendConfig(client=cast("Any", client), worker_wakeups=True))
+
+    with pytest.raises(RuntimeError, match="subscribe failed"):
+        await backend._get_pubsub(control=control)
+
+    assert len(client.pubsubs) == 1
+    assert client.pubsubs[0].close_calls == 1
+    assert (backend._control_pubsub if control else backend._pubsub) is None
+
+
+async def test_redis_ensure_completion_subscriber_cleans_prior_and_failed_subscribe() -> "None":
+    client = _CountingRedisClient()
+    backend = RedisQueueBackend(backend_config=RedisBackendConfig(client=cast("Any", client), worker_wakeups=True))
+    prior_pubsub = _CountingPubSub()
+
+    async def boom() -> "None":
+        msg = "reader crashed"
+        raise RuntimeError(msg)
+
+    prior_task: "asyncio.Task[None]" = asyncio.create_task(boom())
+    await asyncio.sleep(0)
+    backend._completion_pubsub = cast("Any", prior_pubsub)
+    backend._completion_reader_task = prior_task
+    client.fail_subscribe = True
+
+    with pytest.raises(RuntimeError, match="subscribe failed"):
+        await backend._ensure_completion_subscriber()
+
+    assert prior_pubsub.close_calls == 1
+    assert client.pubsubs[0].close_calls == 1
+    assert backend._completion_pubsub is None
+    assert backend._completion_reader_task is None
+
+
+async def test_redis_get_tasks_preserves_order_and_duplicates_and_skips_missing() -> "None":
+    client = _CountingRedisClient()
+    backend = RedisQueueBackend(backend_config=RedisBackendConfig(client=cast("Any", client)))
+    first = QueuedTaskRecord(task_name="tasks.one")
+    second = QueuedTaskRecord(task_name="tasks.two")
+    missing_id = uuid4()
+    client.hashes[backend._task_key(first.id)] = backend._record_to_mapping(first)
+    client.hashes[backend._task_key(second.id)] = backend._record_to_mapping(second)
+
+    fetched = await backend.get_tasks([second.id, missing_id, first.id, second.id])
+
+    assert [record.id for record in fetched] == [second.id, first.id, second.id]
+    assert client.pipeline_calls == 1
+    assert client.hgetall_calls == 0
+
+
+async def test_redis_claim_next_delegates_to_claim_many(monkeypatch: "pytest.MonkeyPatch") -> "None":
+    client = _CountingRedisClient()
+    backend = RedisQueueBackend(backend_config=RedisBackendConfig(client=cast("Any", client)))
+    expected = QueuedTaskRecord(task_name="tasks.claimed", status="running")
+    captured: "dict[str, Any]" = {}
+
+    async def fake_claim_many(
+        self: "RedisQueueBackend",
+        *,
+        limit: "int",
+        queues: "tuple[str, ...]" = (),
+        execution_backend: "str | None" = None,
+        queue_limits: "Any" = None,
+    ) -> "list[QueuedTaskRecord]":
+        del self, queue_limits
+        captured["limit"] = limit
+        captured["queues"] = queues
+        captured["execution_backend"] = execution_backend
+        return [expected]
+
+    monkeypatch.setattr(RedisQueueBackend, "claim_many", fake_claim_many)
+
+    claimed = await backend.claim_next(queues=("alpha",), execution_backend="local")
+
+    assert claimed is expected
+    assert captured == {"limit": 1, "queues": ("alpha",), "execution_backend": "local"}
+
+
+async def test_redis_time_until_next_due_uses_withscores_without_hgetall() -> "None":
+    client = _CountingRedisClient()
+    backend = RedisQueueBackend(backend_config=RedisBackendConfig(client=cast("Any", client)))
+    future_ms = (datetime.now(UTC) + timedelta(seconds=30)).timestamp() * 1000.0
+    client.zsets[backend._scheduled_key] = {"task-1": future_ms}
+
+    delay = await backend.time_until_next_due()
+
+    assert delay is not None
+    assert 20.0 <= delay <= 31.0
+    assert client.hgetall_calls == 0
+    assert client.pipeline_calls == 0
+
+
+async def test_redis_list_pending_pages_ready_without_unbounded_zrange() -> "None":
+    client = _CountingRedisClient()
+    backend = RedisQueueBackend(backend_config=RedisBackendConfig(client=cast("Any", client)))
+    base = datetime.now(UTC) - timedelta(seconds=10)
+    for index in range(150):
+        record = QueuedTaskRecord(task_name="tasks.page", created_at=base + timedelta(milliseconds=index))
+        task_id = str(record.id)
+        client.hashes[backend._task_key(record.id)] = backend._record_to_mapping(record)
+        client.zsets.setdefault(backend._ready_key, {})[task_id] = float(index)
+
+    pending = await backend.list_pending(limit=2)
+
+    assert len(pending) == 2
+    assert client.zrange_calls == [(backend._ready_key, 0, 63, False)]
+
+
+async def test_redis_cancel_task_retries_across_status_transitions() -> "None":
+    client = _CountingRedisClient()
+    backend = RedisQueueBackend(backend_config=RedisBackendConfig(client=cast("Any", client)))
+    record = QueuedTaskRecord(task_name="tasks.cancel", status="scheduled")
+    task_key = backend._task_key(record.id)
+    client.hashes[task_key] = backend._record_to_mapping(record)
+    observed: "list[str]" = []
+    transitions = iter(["pending", "running"])
+
+    def advance_status() -> "None":
+        observed.append(client.hashes[task_key]["status"])
+        next_status = next(transitions, None)
+        if next_status is None:
+            client.before_transition_eval = None
+            return
+        client.hashes[task_key]["status"] = next_status
+
+    client.before_transition_eval = advance_status
+
+    cancelled = await backend.cancel_task(record.id, include_running=True)
+
+    assert cancelled is True
+    assert observed == ["scheduled", "pending", "running"]
+    assert client.hashes[task_key]["status"] == "cancelled"
+
+
+async def test_redis_cancel_tasks_intersects_queue_index_without_second_get_task() -> "None":
+    client = _CountingRedisClient()
+    backend = RedisQueueBackend(backend_config=RedisBackendConfig(client=cast("Any", client)))
+    emails = QueuedTaskRecord(task_name="tasks.send", status="pending", queue="emails")
+    reports = QueuedTaskRecord(task_name="tasks.send", status="pending", queue="reports")
+    _seed_listing_tasks(client, backend, (emails, reports))
+
+    cancelled = await backend.cancel_tasks(queue="emails")
+
+    assert cancelled == 1
+    assert client.sinter_calls == 2
+    assert client.hgetall_calls == 0
+    assert client.hashes[backend._task_key(emails.id)]["status"] == "cancelled"
+    assert client.hashes[backend._task_key(reports.id)]["status"] == "pending"
+
+
+async def test_redis_null_heartbeats_and_cleanup_terminal_are_pipelined() -> "None":
+    client = _CountingRedisClient()
+    backend = RedisQueueBackend(backend_config=RedisBackendConfig(client=cast("Any", client), terminal_ttl=60.0))
+    client.strings[backend._maintenance_index_version_key] = "3"
+    now = datetime.now(UTC)
+    running = [
+        QueuedTaskRecord(task_name="tasks.hb", status="running", heartbeat_at=now),
+        QueuedTaskRecord(task_name="tasks.hb", status="running", heartbeat_at=now),
+    ]
+    for record in running:
+        client.hashes[backend._task_key(record.id)] = backend._record_to_mapping(record)
+
+    await backend.null_heartbeats([record.id for record in running])
+    assert client.pipeline_execute_calls == 1
+    for record in running:
+        assert client.hashes[backend._task_key(record.id)]["heartbeat_at"] == ""
+
+    done = [
+        QueuedTaskRecord(task_name="tasks.done", status="completed", completed_at=now - timedelta(seconds=10)),
+        QueuedTaskRecord(task_name="tasks.done", status="completed", completed_at=now - timedelta(seconds=5)),
+    ]
+    for record in done:
+        client.hashes[backend._task_key(record.id)] = backend._record_to_mapping(record)
+        client.zsets.setdefault(backend._maintenance_terminal_key, {})[str(record.id)] = (
+            record.completed_at.timestamp() * 1000.0 if record.completed_at else 0.0
+        )
+
+    before_calls = client.pipeline_execute_calls
+    deleted = await backend.cleanup_terminal(now, limit=2)
+    assert deleted == 2
+    assert client.pipeline_execute_calls == before_calls + 2
+
+
+async def test_redis_maintenance_orphan_removal_and_external_backend_fence() -> "None":
+    client = _CountingRedisClient()
+    backend = RedisQueueBackend(backend_config=RedisBackendConfig(client=cast("Any", client), worker_wakeups=True))
+    client.strings[backend._maintenance_index_version_key] = "3"
+    orphan_running = str(uuid4())
+    orphan_expiry = str(uuid4())
+    orphan_external = str(uuid4())
+    dispatched = QueuedTaskRecord(
+        task_name="tasks.ext",
+        status="pending",
+        expires_at=datetime.now(UTC) - timedelta(seconds=5),
+        execution_ref="cloudtasks:job-1",
+    )
+    client.hashes[backend._task_key(dispatched.id)] = backend._record_to_mapping(dispatched)
+    client.zsets[backend._maintenance_running_key] = {orphan_running: 1.0}
+    client.zsets[backend._maintenance_expiry_key] = {orphan_expiry: 1.0, str(dispatched.id): 2.0}
+    client.zsets[backend._maintenance_external_key] = {orphan_external: 1.0}
+
+    await backend.requeue_stale_running(stale_after=timedelta(seconds=1), limit=5)
+    assert orphan_running not in client.zsets[backend._maintenance_running_key]
+
+    expired = await backend.expire_overdue(limit=5)
+    assert expired == []
+    assert orphan_expiry not in client.zsets[backend._maintenance_expiry_key]
+    assert str(dispatched.id) not in client.zsets[backend._maintenance_expiry_key]
+
+    external = await backend.list_running_external(limit=5)
+    assert external == []
+    assert orphan_external not in client.zsets[backend._maintenance_external_key]
+
+    record = QueuedTaskRecord(task_name="tasks.eb", status="pending")
+    client.hashes[backend._task_key(record.id)] = backend._record_to_mapping(record)
+    client.force_transition_fail = True
+    assert await backend.set_execution_backend(record.id, "cloudrun") is None
+
+
+async def test_redis_enqueue_keyed_retries_when_hash_vanishes() -> "None":
+    client = _CountingRedisClient()
+    backend = RedisQueueBackend(backend_config=RedisBackendConfig(client=cast("Any", client)))
+    record = QueuedTaskRecord(task_name="tasks.keyed", key="dedup-retry")
+    client.missing_keyed_hashes = 1
+
+    persisted = await backend._enqueue_keyed(record, "dedup-retry", publish=True)
+
+    assert persisted.id == record.id
+    assert client.hashes[backend._task_key(record.id)]["key"] == "dedup-retry"
+
+    client.missing_keyed_hashes = 10
+    with pytest.raises(RuntimeError, match="repeatedly pointed to a missing task record"):
+        await backend._enqueue_keyed(
+            QueuedTaskRecord(task_name="tasks.keyed", key="dedup-miss"), "dedup-miss", publish=False
+        )
+
+
+async def test_redis_event_log_cleanup_removes_secondary_orphans_and_counts_deletes() -> "None":
+    client = _CountingRedisClient()
+    backend = RedisQueueBackend(backend_config=RedisBackendConfig(client=cast("Any", client)))
+    event_log = backend.get_event_log(EventHistoryConfig(batch_size=10, flush_interval=60))
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    event = QueueEvent(
+        id="evt-live",
+        type="task.event",
+        scope="task",
+        task_id="task-1",
+        task_name="tasks.ev",
+        queue="default",
+        sequence=1,
+        occurred_at=now,
+    )
+    await event_log.publish_event(event)
+    await event_log.flush_events()
+    assert client.hashes[backend._event_log_event_key("evt-live")]["event_id"] == "evt-live"
+
+    task_index = backend._event_log_task_key("task-1")
+    global_index = backend._event_log_global_key()
+    client.zsets[task_index]["evt-orphan"] = now.timestamp() - 10
+    client.zsets[global_index]["evt-orphan"] = now.timestamp() - 10
+    client.delete_returns_zero = True
+
+    deleted = await event_log.cleanup_events(
+        before=now + timedelta(seconds=1), match=QueueEventQuery(task_id="task-1"), limit=5
+    )
+
+    assert deleted == 0
+    assert "evt-orphan" not in client.zsets[task_index]
+    assert "evt-orphan" not in client.zsets[global_index]
 
 
 def _seed_listing_tasks(
@@ -580,18 +900,68 @@ async def test_redis_list_tasks_handles_resp2_list_and_none_replies(
     assert page.total == len(expected_ids)
 
 
+class _NoScriptError(Exception):
+    pass
+
+
+_KNOWN_SCRIPTS = (
+    redis_backend_module._DISPATCH_REPAIR_CANDIDATES_SCRIPT,
+    redis_backend_module._RESERVE_SCHEDULED_EXECUTION_REF_SCRIPT,
+    redis_backend_module._TOUCH_HEARTBEAT_SCRIPT,
+    redis_backend_module._CLAIM_SCRIPT,
+    redis_backend_module._CLAIM_TASK_SCRIPT,
+    redis_backend_module._CLEAR_EXECUTION_REF_SCRIPT,
+    redis_backend_module._REPLACE_EXECUTION_REF_SCRIPT,
+    redis_backend_module._COMPLETE_SCRIPT,
+    redis_backend_module._FAIL_SCRIPT,
+    redis_backend_module._ENQUEUE_SCRIPT,
+    redis_backend_module._ENQUEUE_KEYED_SCRIPT,
+    redis_backend_module._TRANSITION_SCRIPT,
+    redis_backend_module._DELETE_TERMINAL_SCRIPT,
+    redis_backend_module._PRUNE_EXPIRED_TERMINAL_SCRIPT,
+    redis_backend_module._QUEUE_STATISTICS_SCRIPT,
+    redis_backend_module._RESERVE_IDENTITY_SCRIPT,
+    redis_backend_module._RESET_IDENTITY_SCRIPT,
+    redis_backend_module._RESERVE_EXTERNAL_DISPATCH_SCRIPT,
+    redis_backend_module._RELEASE_EXTERNAL_DISPATCH_SCRIPT,
+    redis_backend_module._FINALIZE_EXTERNAL_DISPATCH_SCRIPT,
+    redis_backend_module._ACQUIRE_MAINTENANCE_SCRIPT,
+    redis_backend_module._RELEASE_MAINTENANCE_SCRIPT,
+    redis_backend_module._CHECK_MAINTENANCE_INDEX_SCRIPT,
+    redis_backend_module._PRUNE_STALE_EXPIRY_SCRIPT,
+    redis_backend_module._REBUILD_TASK_SCRIPT,
+    _INITIALIZE_EVENT_SCRIPT,
+)
+_SCRIPT_BY_SHA = {script_sha(script): script for script in _KNOWN_SCRIPTS}
+
+
 class _CountingRedisClient:
-    def __init__(self, *, resp2_list_replies: "bool" = False, simulate_missing_hmget_none: "bool" = False) -> "None":
+    def __init__(
+        self,
+        *,
+        resp2_list_replies: "bool" = False,
+        simulate_missing_hmget_none: "bool" = False,
+        preload_scripts: "bool" = True,
+    ) -> "None":
         self.resp2_list_replies = resp2_list_replies
         self.simulate_missing_hmget_none = simulate_missing_hmget_none
         self.hashes: "dict[str, dict[str, str]]" = {}
         self.sets: "dict[str, builtins.set[str]]" = {}
         self.strings: "dict[str, str]" = {}
         self.zsets: "dict[str, dict[str, float]]" = {}
+        self.loaded_scripts: "builtins.set[str]" = set(_SCRIPT_BY_SHA) if preload_scripts else set()
         self.after_hmget_execute: "Callable[[], None] | None" = None
         self.after_hgetall_execute: "Callable[[], None] | None" = None
         self.before_touch_eval: "Callable[[], None] | None" = None
+        self.before_transition_eval: "Callable[[], None] | None" = None
+        self.fail_subscribe = False
+        self.force_transition_fail = False
+        self.missing_keyed_hashes = 0
+        self.delete_returns_zero = False
+        self.aclose_calls = 0
         self.eval_calls: "list[tuple[Any, ...]]" = []
+        self.evalsha_calls: "list[tuple[Any, ...]]" = []
+        self.pipeline_evalsha_calls: "list[str]" = []
         self.hgetall_calls = 0
         self.pipeline_calls = 0
         self.pipeline_execute_calls = 0
@@ -604,6 +974,7 @@ class _CountingRedisClient:
         self.sinter_calls = 0
         self.smembers_calls = 0
         self.sunion_calls = 0
+        self.zrange_calls: "list[tuple[str, int, int, bool]]" = []
         self.pubsubs: "list[_CountingPubSub]" = []
 
     async def hgetall(self, key: "str") -> "dict[str, str]":
@@ -695,34 +1066,192 @@ class _CountingRedisClient:
         start: "int | None" = None,
         num: "int | None" = None,
     ) -> "list[str]":
-        del minimum
         zset = self.zsets.get(name, {})
+        min_str = str(minimum)
+        min_exclusive = min_str.startswith("(")
+        min_val = float("-inf") if min_str in {"-inf", "inf"} else float(min_str[1:] if min_exclusive else min_str)
         max_str = str(maximum)
         exclusive = max_str.startswith("(")
         max_val = float("inf") if max_str in {"+inf", "inf"} else float(max_str[1:] if exclusive else max_str)
         members = [
             member
             for member, score in sorted(zset.items(), key=lambda item: (item[1], item[0]))
-            if (score < max_val if exclusive else score <= max_val)
+            if (score > min_val if min_exclusive else score >= min_val)
+            and (score < max_val if exclusive else score <= max_val)
         ]
         if start is not None and num is not None:
             return members[start : start + num]
         return members
 
-    async def eval(self, script: "str", numkeys: "int", *keys_and_args: "str") -> "list[Any]":
+    async def zrange(self, name: "str", start: "int", end: "int", *, withscores: "bool" = False) -> "list[Any]":
+        self.zrange_calls.append((name, start, end, withscores))
+        zset = self.zsets.get(name, {})
+        ordered = sorted(zset.items(), key=lambda item: (item[1], item[0]))
+        slice_end = None if end == -1 else end + 1
+        selected = ordered[start:slice_end]
+        if withscores:
+            return selected
+        return [member for member, _ in selected]
+
+    async def zrem(self, name: "str", *values: "str") -> "int":
+        zset = self.zsets.get(name, {})
+        removed = 0
+        for value in values:
+            if value in zset:
+                del zset[value]
+                removed += 1
+        return removed
+
+    async def script_load(self, script: "str") -> "str":
+        digest = script_sha(script)
+        _SCRIPT_BY_SHA[digest] = script
+        self.loaded_scripts.add(digest)
+        return digest
+
+    async def evalsha(self, sha: "str", numkeys: "int", *keys_and_args: "str") -> "Any":
+        self.evalsha_calls.append((sha, numkeys, *keys_and_args))
+        if sha not in self.loaded_scripts:
+            msg = "NOSCRIPT No matching script. Please use EVAL."
+            raise _NoScriptError(msg)
+        return self._run_script(_SCRIPT_BY_SHA[sha], numkeys, keys_and_args)
+
+    async def eval(self, script: "str", numkeys: "int", *keys_and_args: "str") -> "Any":
         self.eval_calls.append((script, numkeys, *keys_and_args))
+        digest = script_sha(script)
+        _SCRIPT_BY_SHA[digest] = script
+        self.loaded_scripts.add(digest)
+        return self._run_script(script, numkeys, keys_and_args)
+
+    def _run_script(self, script: "str", numkeys: "int", keys_and_args: "tuple[str, ...]") -> "Any":
         keys = keys_and_args[:numkeys]
         args = keys_and_args[numkeys:]
-        if "SCARD" in script and len(keys) == 2:
+        if script is redis_backend_module._CHECK_MAINTENANCE_INDEX_SCRIPT:
             version = self.strings.get(keys[0])
             if version:
                 return [version]
             if not self.sets.get(keys[1]):
                 return [args[0]]
             return [""]
-        if "return {delete_terminal_entry(ARGV[1], ARGV[2])}" in script:
+        if script is redis_backend_module._DELETE_TERMINAL_SCRIPT:
             return [self._delete_terminal_entry(args[0], args[1])]
+        if script is redis_backend_module._ACQUIRE_MAINTENANCE_SCRIPT:
+            current = self.strings.get(keys[0])
+            if current is None or current == args[0]:
+                self.strings[keys[0]] = args[0]
+                return [1]
+            return [0]
+        if script is redis_backend_module._TOUCH_HEARTBEAT_SCRIPT:
+            return self._exec_touch_heartbeat(keys, args)
+        if script is redis_backend_module._TRANSITION_SCRIPT:
+            return self._exec_transition(keys, args)
+        if script is redis_backend_module._ENQUEUE_SCRIPT:
+            return self._exec_enqueue(keys, args)
+        if script is redis_backend_module._ENQUEUE_KEYED_SCRIPT:
+            return self._exec_enqueue_keyed(keys, args)
+        if script is redis_backend_module._REBUILD_TASK_SCRIPT:
+            return self._exec_rebuild_task(keys, args)
+        if script is redis_backend_module._PRUNE_STALE_EXPIRY_SCRIPT:
+            return self._exec_prune_stale_expiry(keys, args)
+        if script is _INITIALIZE_EVENT_SCRIPT:
+            if keys[0] not in self.hashes:
+                self.hashes[keys[0]] = {args[i]: args[i + 1] for i in range(0, len(args), 2)}
+                return None
+            return [item for pair in self.hashes[keys[0]].items() for item in pair]
         return [0]
+
+    def _exec_touch_heartbeat(self, keys: "tuple[str, ...]", args: "tuple[str, ...]") -> "int":
+        hook = self.before_touch_eval
+        self.before_touch_eval = None
+        if hook is not None:
+            hook()
+        mapping = self.hashes.get(keys[0])
+        if not mapping or mapping.get("status") != "running":
+            return 0
+        expected_retry_count, heartbeat_at, metadata_patch = args[0], args[1], args[2]
+        if expected_retry_count and mapping.get("retry_count") != expected_retry_count:
+            return 0
+        mapping["heartbeat_at"] = heartbeat_at
+        if metadata_patch:
+            metadata = json.loads(mapping.get("metadata") or "{}")
+            metadata.update(json.loads(metadata_patch))
+            mapping["metadata"] = json.dumps(metadata, separators=(",", ":"), sort_keys=True)
+        return 1
+
+    def _exec_prune_stale_expiry(self, keys: "tuple[str, ...]", args: "tuple[str, ...]") -> "list[int]":
+        mapping = self.hashes.get(keys[0])
+        if not mapping:
+            return [self._remove_zset_member(keys[1], args[0])]
+        status = mapping.get("status")
+        expires_score = float(mapping.get("expires_score") or 0)
+        execution_ref = mapping.get("execution_ref") or ""
+        if status not in {"pending", "scheduled"} or expires_score <= 0 or execution_ref:
+            return [self._remove_zset_member(keys[1], args[0])]
+        return [0]
+
+    def _remove_zset_member(self, name: "str", member: "str") -> "int":
+        zset = self.zsets.get(name, {})
+        if member in zset:
+            del zset[member]
+            return 1
+        return 0
+
+    def _exec_transition(self, keys: "tuple[str, ...]", args: "tuple[str, ...]") -> "list[int]":
+        if self.before_transition_eval is not None:
+            self.before_transition_eval()
+        if self.force_transition_fail:
+            return [0]
+        mapping = self.hashes.get(keys[0])
+        if not mapping:
+            return [0]
+        expected_status, expected_retry, new_status = args[2], args[3], args[4]
+        if expected_status and mapping.get("status") != expected_status:
+            return [0]
+        if expected_retry and mapping.get("retry_count") != expected_retry:
+            return [0]
+        if new_status:
+            mapping["status"] = new_status
+        for idx in range(13, len(args), 2):
+            mapping[args[idx]] = args[idx + 1]
+        return [1]
+
+    def _exec_enqueue(self, keys: "tuple[str, ...]", args: "tuple[str, ...]") -> "list[int]":
+        prefix, task_id, status = args[0], args[1], args[2]
+        mapping = {args[i]: args[i + 1] for i in range(9, len(args), 2)}
+        self.hashes[f"{prefix}:task:{task_id}"] = mapping
+        self.sets.setdefault(f"{prefix}:tasks", builtins.set()).add(task_id)
+        self.sets.setdefault(f"{prefix}:status:{status}", builtins.set()).add(task_id)
+        self.sets.setdefault(keys[2], builtins.set()).add(task_id)
+        return [1]
+
+    def _exec_enqueue_keyed(self, keys: "tuple[str, ...]", args: "tuple[str, ...]") -> "list[Any]":
+        prefix, task_id, status, dedup_key = args[0], args[1], args[2], args[8]
+        if self.missing_keyed_hashes > 0:
+            self.missing_keyed_hashes -= 1
+            return [0, str(uuid4()), []]
+        keys_hash = self.hashes.setdefault(f"{prefix}:keys", {})
+        existing_id = keys_hash.get(dedup_key)
+        if existing_id:
+            existing_hash = self.hashes.get(f"{prefix}:task:{existing_id}", {})
+            if existing_hash.get("status") in {"pending", "scheduled", "running"}:
+                return [0, existing_id, [item for pair in existing_hash.items() for item in pair]]
+        keys_hash[dedup_key] = task_id
+        mapping = {args[i]: args[i + 1] for i in range(10, len(args), 2)}
+        self.hashes[f"{prefix}:task:{task_id}"] = mapping
+        self.sets.setdefault(f"{prefix}:tasks", builtins.set()).add(task_id)
+        self.sets.setdefault(f"{prefix}:status:{status}", builtins.set()).add(task_id)
+        self.sets.setdefault(keys[2], builtins.set()).add(task_id)
+        return [1, task_id]
+
+    def _exec_rebuild_task(self, keys: "tuple[str, ...]", args: "tuple[str, ...]") -> "list[int]":
+        mapping = self.hashes.get(keys[0])
+        if mapping is None:
+            return [0]
+        prefix, task_id, terminal_meta = args[0], args[1], args[2]
+        for idx in range(4, len(args), 2):
+            mapping[args[idx]] = args[idx + 1]
+        if terminal_meta:
+            self.hashes.setdefault(f"{prefix}:terminal_meta", {})[task_id] = terminal_meta
+        return [1]
 
     def _delete_terminal_entry(self, prefix: "str", task_id: "str") -> "int":
         task_key = f"{prefix}:task:{task_id}"
@@ -750,11 +1279,12 @@ class _CountingRedisClient:
 
     def pubsub(self) -> "_CountingPubSub":
         self.pubsub_calls += 1
-        pubsub = _CountingPubSub()
+        pubsub = _CountingPubSub(fail_subscribe=self.fail_subscribe)
         self.pubsubs.append(pubsub)
         return pubsub
 
     async def aclose(self) -> "None":
+        self.aclose_calls += 1
         return None
 
 
@@ -774,6 +1304,10 @@ class _CountingPipeline:
 
     def eval(self, script: "str", numkeys: "int", *keys_and_args: "str") -> "_CountingPipeline":
         self.operations.append(("eval", (script, numkeys, *keys_and_args), {}))
+        return self
+
+    def evalsha(self, sha: "str", numkeys: "int", *keys_and_args: "str") -> "_CountingPipeline":
+        self.operations.append(("evalsha", (sha, numkeys, *keys_and_args), {}))
         return self
 
     def hset(
@@ -819,13 +1353,18 @@ class _CountingPipeline:
         self.operations.append(("sinter", keys, {}))
         return self
 
-    async def execute(self) -> "list[Any]":
+    async def execute(self, raise_on_error: "bool" = True) -> "list[Any]":
         self.client.pipeline_execute_calls += 1
         results: "list[Any]" = []
         operations = list(self.operations)
         self.operations.clear()
         for operation, args, kwargs in operations:
-            results.append(self._execute_operation(operation, args, kwargs))
+            try:
+                results.append(self._execute_operation(operation, args, kwargs))
+            except Exception as exc:
+                if raise_on_error:
+                    raise
+                results.append(exc)
         if operations and all(operation == "hmget" for operation, _, _ in operations):
             hook = self.client.after_hmget_execute
             self.client.after_hmget_execute = None
@@ -842,13 +1381,15 @@ class _CountingPipeline:
         if operation == "hgetall":
             key = cast("str", args[0])
             self.client.pipeline_hgetall_keys.append(key)
-            return self.client.hashes.get(key, {})
+            return dict(self.client.hashes.get(key, {}))
         if operation == "hmget":
             key = cast("str", args[0])
             self.client.pipeline_hmget_keys.append(key)
             return self.client._hmget_values(key, cast("list[str]", args[1]))
         if operation == "eval":
             return self._execute_eval(args)
+        if operation == "evalsha":
+            return self._execute_evalsha(args)
         if operation == "hset":
             return self._execute_hset(args, kwargs)
         if operation == "sadd":
@@ -856,9 +1397,11 @@ class _CountingPipeline:
         if operation == "srem":
             return self._execute_srem(args)
         if operation == "zadd":
-            return len(cast("dict[str, float]", kwargs["mapping"]))
+            mapping = cast("dict[str, float]", kwargs["mapping"])
+            self.client.zsets.setdefault(cast("str", args[0]), {}).update(mapping)
+            return len(mapping)
         if operation == "zrem":
-            return len(args) - 1
+            return self._execute_zrem(args)
         if operation == "delete":
             return self._execute_delete(args)
         if operation == "scard":
@@ -875,26 +1418,19 @@ class _CountingPipeline:
             return sorted(members) if self.client.resp2_list_replies else members
         return None
 
-    def _execute_eval(self, args: "tuple[Any, ...]") -> "int":
-        hook = self.client.before_touch_eval
-        self.client.before_touch_eval = None
-        if hook is not None:
-            hook()
-        key = cast("str", args[2])
-        expected_retry_count = cast("str", args[3])
-        heartbeat_at = cast("str", args[4])
-        metadata_patch = cast("str", args[5])
-        mapping = self.client.hashes.get(key)
-        if not mapping or mapping.get("status") != "running":
-            return 0
-        if expected_retry_count and mapping.get("retry_count") != expected_retry_count:
-            return 0
-        mapping["heartbeat_at"] = heartbeat_at
-        if metadata_patch:
-            metadata = json.loads(mapping.get("metadata") or "{}")
-            metadata.update(json.loads(metadata_patch))
-            mapping["metadata"] = json.dumps(metadata, separators=(",", ":"), sort_keys=True)
-        return 1
+    def _execute_eval(self, args: "tuple[Any, ...]") -> "Any":
+        script = cast("str", args[0])
+        numkeys = cast("int", args[1])
+        return self.client._run_script(script, numkeys, cast("tuple[str, ...]", args[2:]))
+
+    def _execute_evalsha(self, args: "tuple[Any, ...]") -> "Any":
+        sha = cast("str", args[0])
+        numkeys = cast("int", args[1])
+        self.client.pipeline_evalsha_calls.append(sha)
+        if sha not in self.client.loaded_scripts:
+            msg = "NOSCRIPT No matching script. Please use EVAL."
+            raise _NoScriptError(msg)
+        return self.client._run_script(_SCRIPT_BY_SHA[sha], numkeys, cast("tuple[str, ...]", args[2:]))
 
     def _execute_hset(self, args: "tuple[Any, ...]", kwargs: "dict[str, Any]") -> "int":
         name = cast("str", args[0])
@@ -922,7 +1458,18 @@ class _CountingPipeline:
         set_target.difference_update(str(value) for value in args[1:])
         return before - len(set_target)
 
+    def _execute_zrem(self, args: "tuple[Any, ...]") -> "int":
+        zset = self.client.zsets.get(cast("str", args[0]), {})
+        removed = 0
+        for value in args[1:]:
+            if value in zset:
+                del zset[value]
+                removed += 1
+        return removed
+
     def _execute_delete(self, keys: "tuple[Any, ...]") -> "int":
+        if self.client.delete_returns_zero:
+            return 0
         deleted = 0
         for key in keys:
             key = cast("str", key)
@@ -936,7 +1483,8 @@ class _CountingPipeline:
 
 
 class _CountingPubSub:
-    def __init__(self) -> "None":
+    def __init__(self, *, fail_subscribe: "bool" = False) -> "None":
+        self.fail_subscribe = fail_subscribe
         self.close_calls = 0
         self.subscribe_calls = 0
         self.unsubscribe_calls = 0
@@ -945,6 +1493,9 @@ class _CountingPubSub:
         self._message: "asyncio.Queue[object]" = asyncio.Queue()
 
     async def subscribe(self, channel: "str") -> "None":
+        if self.fail_subscribe:
+            msg = "subscribe failed"
+            raise RuntimeError(msg)
         self.channels.append(channel)
         self.subscribe_calls += 1
 
@@ -967,3 +1518,54 @@ class _CountingPubSub:
 
     async def aclose(self) -> "None":
         self.close_calls += 1
+
+
+async def test_redis_enqueue_many_retries_only_noscript_indices() -> "None":
+    client = _CountingRedisClient()
+    keyed_sha = script_sha(redis_backend_module._ENQUEUE_KEYED_SCRIPT)
+    plain_sha = script_sha(redis_backend_module._ENQUEUE_SCRIPT)
+    client.loaded_scripts.discard(keyed_sha)
+    backend = RedisQueueBackend(backend_config=RedisBackendConfig(client=cast("Any", client)))
+
+    records = await backend.enqueue_many([TaskRequest("tasks.plain"), TaskRequest("tasks.keyed", key="dedup-1")])
+
+    assert len(records) == 2
+    assert client.pipeline_evalsha_calls == [plain_sha, keyed_sha, keyed_sha]
+    assert client.pipeline_execute_calls == 2
+
+
+async def test_redis_event_log_cleanup_handles_empty_exclude_and_tie_drain() -> "None":
+    client = _CountingRedisClient()
+    backend = RedisQueueBackend(backend_config=RedisBackendConfig(client=cast("Any", client)))
+    log = backend.get_event_log(EventHistoryConfig())
+    base = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
+    for index in range(65):
+        event_id = f"ev-{64 - index:03d}"
+        await log.publish_event(QueueEvent(id=event_id, type="task.log", scope="task", task_id="t-1", occurred_at=base))
+    await log.flush_events()
+
+    assert await log.cleanup_events(before=base + timedelta(seconds=1), exclude=(QueueEventQuery(),)) == 0
+    assert await log.cleanup_events(before=base + timedelta(seconds=1), limit=1) == 1
+    remaining = await log.query_events()
+    assert remaining.total == 64
+    assert "ev-000" not in {record.event_id for record in remaining.items}
+
+
+async def test_redis_expire_overdue_conditional_prune_preserves_released_task() -> "None":
+    client = _CountingRedisClient()
+    backend = RedisQueueBackend(backend_config=RedisBackendConfig(client=cast("Any", client)))
+    client.strings[backend._maintenance_index_version_key] = "3"
+    past = datetime.now(UTC) - timedelta(seconds=5)
+    record = QueuedTaskRecord(task_name="tasks.exp", status="pending", expires_at=past, execution_ref="res:1")
+    task_key = backend._task_key(record.id)
+    client.hashes[task_key] = backend._record_to_mapping(record)
+    client.zsets[backend._maintenance_expiry_key] = {str(record.id): past.timestamp() * 1000.0}
+
+    def release_ref() -> "None":
+        client.hashes[task_key]["execution_ref"] = ""
+
+    client.after_hgetall_execute = release_ref
+    expired = await backend.expire_overdue(limit=1)
+
+    assert expired == []
+    assert str(record.id) in client.zsets[backend._maintenance_expiry_key]

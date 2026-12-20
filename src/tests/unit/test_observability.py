@@ -1,16 +1,20 @@
 import asyncio
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, fields
+from threading import Barrier
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
 from litestar_queues import QueueConfig, QueueService, Worker, WorkerConfig, task
+from litestar_queues.observability import ObservabilityConfig, QueueObservabilityRuntime
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from litestar_queues.execution.cloudrun.typing import CloudRunExecutionLike, CloudRunOperation
-    from litestar_queues.observability import ObservabilityConfig
 
 pytestmark = pytest.mark.anyio
 
@@ -252,9 +256,10 @@ async def test_runtime_rewrites_package_metric_names_from_queue_namespace() -> "
         ObservabilityConfig(enable_prometheus=True, prometheus_registry=registry), namespace="myapp"
     )
 
-    runtime.record_counter("litestar_queues.wakeup.emitted", attributes={"queue.backend": "memory"})
+    attributes = {"queue.backend": "memory", "queue.transport": "polling"}
+    runtime.record_counter("litestar_queues.wakeup.emitted", attributes=attributes)
 
-    assert registry.get_sample_value("myapp_wakeup_emitted_total", labels={"queue.backend": "memory"}) == 1.0
+    assert registry.get_sample_value("myapp_wakeup_emitted_total", labels=attributes) == 1.0
 
 
 async def test_runtime_records_and_caches_value_histograms_with_explicit_units(
@@ -1017,3 +1022,114 @@ async def test_execution_backends_never_share_a_metric_name_with_different_label
         )
         == 1.0
     )
+
+
+@pytest.mark.parametrize("namespace", [None, "myapp"])
+def test_custom_metric_prefix_replaces_default_or_namespace_prefix(namespace: "str | None") -> "None":
+    prometheus_client = pytest.importorskip("prometheus_client")
+    pytest.importorskip("opentelemetry.sdk")
+    from opentelemetry.sdk.metrics import MeterProvider
+    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+
+    registry = prometheus_client.CollectorRegistry()
+    reader = InMemoryMetricReader()
+    meter_provider = MeterProvider(metric_readers=[reader])
+    runtime = QueueObservabilityRuntime(
+        ObservabilityConfig(
+            enable_prometheus=True,
+            prometheus_registry=registry,
+            enable_otel=True,
+            meter_provider=meter_provider,
+            metric_prefix="billing_queues",
+        ),
+        namespace=namespace,
+    )
+    barrier = Barrier(4)
+
+    def _record_concurrent(_idx: "int") -> "None":
+        barrier.wait(timeout=5.0)
+        runtime.record_counter("litestar_queues.enqueue", attributes={"queue.backend": "memory"})
+        runtime.record_gauge_delta("litestar_queues.stream.active", 1, attributes={"scope": "task"})
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        list(executor.map(_record_concurrent, range(4)))
+
+    assert registry.get_sample_value("billing_queues_enqueue_total", labels={"queue.backend": "memory"}) == 4.0
+    assert registry.get_sample_value("billing_queues_stream_active", labels={"scope": "task"}) == 4.0
+
+    expected_gauge_name = f"{namespace or 'litestar_queues'}.stream.active"
+    assert expected_gauge_name in runtime._gauges
+    assert all(not key.startswith("updown:") for key in runtime._gauges)
+    data = reader.get_metrics_data()
+    assert data is not None
+    exported_names = {
+        metric.name
+        for resource_metric in data.resource_metrics
+        for scope_metric in resource_metric.scope_metrics
+        for metric in scope_metric.metrics
+    }
+    assert expected_gauge_name in exported_names
+    assert all(not name.startswith("updown:") for name in exported_names)
+
+
+def test_end_span_still_ends_span_when_detach_raises(monkeypatch: "pytest.MonkeyPatch") -> "None":
+    pytest.importorskip("opentelemetry.sdk")
+
+    from opentelemetry.sdk.trace import TracerProvider
+
+    runtime = QueueObservabilityRuntime(ObservabilityConfig(enable_otel=True, tracer_provider=TracerProvider()))
+    span = runtime.start_span("litestar_queues.process", kind="consumer", attributes={})
+    assert span is not None
+
+    ended = False
+    original_end = span.span.end
+
+    def _track_end() -> "None":
+        nonlocal ended
+        ended = True
+        original_end()
+
+    def _fail_detach(_token: "object") -> "None":
+        msg = "detach failed"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(span.span, "end", _track_end)
+    monkeypatch.setattr("litestar_queues.typing.otel_context.detach", _fail_detach)
+
+    with pytest.raises(RuntimeError, match="detach failed"):
+        runtime.end_span(span)
+
+    assert ended is True
+
+
+def test_observability_runtime_access_stays_free_of_optional_packages() -> "None":
+    """Accessing ``service.observability_runtime`` must not import optional packages."""
+    code = (
+        "import sys; "
+        "from litestar_queues import QueueConfig, QueueService; "
+        "service = QueueService(QueueConfig(queue_backend='memory')); "
+        "_ = service.observability_runtime; "
+        "targets = ('opentelemetry', 'prometheus_client', 'sqlspec', 'litestar_queues.execution.cloudtasks'); "
+        "print([m for m in targets if m in sys.modules])"
+    )
+    completed = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+
+    assert completed.stdout.strip() == "[]"
+
+
+def test_transport_metric_validation_applies_to_counter_and_duration_when_enabled() -> "None":
+    prometheus_client = pytest.importorskip("prometheus_client")
+
+    disabled = QueueObservabilityRuntime(ObservabilityConfig(enable_prometheus=False, enable_otel=False))
+    disabled.record_counter("litestar_queues.wakeup.emitted", attributes={})
+    disabled.record_duration("litestar_queues.worker.wait.duration", 0.1, attributes={})
+    disabled.record_gauge_delta("litestar_queues.stream.active", 1, attributes={})
+
+    registry = prometheus_client.CollectorRegistry()
+    enabled = QueueObservabilityRuntime(ObservabilityConfig(enable_prometheus=True, prometheus_registry=registry))
+    with pytest.raises(ValueError, match="attributes"):
+        enabled.record_counter("litestar_queues.wakeup.emitted", attributes={})
+    with pytest.raises(ValueError, match="attributes"):
+        enabled.record_duration("litestar_queues.worker.wait.duration", 0.1, attributes={})
+    with pytest.raises(ValueError, match="kind"):
+        enabled.record_counter("litestar_queues.worker.wait.duration", attributes={})

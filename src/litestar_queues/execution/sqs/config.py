@@ -67,7 +67,11 @@ class SqsExecutionConfig:
 
 
 def _execution_config_from_queue_config(config: "QueueConfig | None") -> "SqsExecutionConfig":
-    if config is not None and isinstance(config.execution_backend, SqsExecutionConfig):
-        return config.execution_backend
+    if config is not None:
+        if isinstance(config.execution_backend, SqsExecutionConfig):
+            return config.execution_backend
+        resolved = config.resolved_execution_backends().get("sqs")
+        if isinstance(resolved, SqsExecutionConfig):
+            return resolved
     msg = "SQS execution requires QueueConfig.execution_backend=SqsExecutionConfig(...)."
     raise QueueConfigurationError(msg)

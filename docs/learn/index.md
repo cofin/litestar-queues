@@ -68,7 +68,7 @@ This section covers the runtime primitives for defining, scheduling, executing, 
 
     [:octicons-arrow-right-24: Post-Response Background Tasks](background-responses.md)
 
--   :material-Sliders:{ .lg .middle } **Plugin & Service Configuration**
+-   :material-cog-outline:{ .lg .middle } **Plugin & Service Configuration**
 
     ---
 

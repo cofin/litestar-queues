@@ -112,7 +112,20 @@ def test_history_requires_finite_deadline(interval: float) -> None:
         EventHistoryConfig(flush_interval=interval)
 
 
-@pytest.mark.parametrize("capacity", [0, 19])
+@pytest.mark.parametrize("capacity", [0, 19, True])
 def test_history_capacity_covers_one_batch(capacity: int) -> None:
     with pytest.raises(QueueConfigurationError, match="max_pending"):
         EventHistoryConfig(batch_size=20, max_pending=capacity)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"batch_size": True}, "batch_size"),
+        ({"flush_interval": True}, "flush_interval"),
+        ({"memory_capacity": True}, "memory_capacity"),
+    ],
+)
+def test_history_rejects_boolean_bounds(kwargs: "dict[str, object]", match: "str") -> None:
+    with pytest.raises(QueueConfigurationError, match=match):
+        EventHistoryConfig(**kwargs)  # type: ignore[arg-type]

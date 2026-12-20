@@ -18,7 +18,9 @@ pytest.importorskip("redis")
 
 from litestar_queues import TaskRequest
 from litestar_queues.backends import get_queue_backend_class, list_queue_backends
+from litestar_queues.backends.redis import RedisBackendConfig
 from litestar_queues.backends.redis import backend as redis_backend_module
+from litestar_queues.backends.redis._codec import eval_script_raw, script_sha, serialize_datetime
 from litestar_queues.models import HeartbeatTouch
 from tests.helpers._timing import MutableClock
 from tests.helpers.redis_protocol import wait_for_channel_subscribers
@@ -341,7 +343,7 @@ async def test_redis_backend_rejects_unserializable_results(redis_backend: "Redi
     claimed = await redis_backend.claim_task(record.id)
 
     assert claimed is not None
-    with pytest.raises(TypeError, match="not JSON serializable"):
+    with pytest.raises(TypeError, match="Unsupported type"):
         await redis_backend.complete_task(record.id, result=object())
 
     stored = await redis_backend.get_task(record.id)
@@ -741,7 +743,6 @@ async def test_redis_dispatch_repair_candidates(redis_backend: "RedisQueueBacken
 
 
 async def test_redis_scheduled_execution_ref_contenders(redis_backend: "RedisQueueBackend") -> "None":
-    from litestar_queues.backends.redis import RedisBackendConfig
     from tests.integration.backends._dispatch_repair_asserts import assert_scheduled_execution_ref_contenders
 
     second = type(redis_backend)(
@@ -764,3 +765,161 @@ async def test_redis_backend_list_tasks_filters_tie_breaks_and_paginates(
     redis_backend: "RedisQueueBackend", monkeypatch: "pytest.MonkeyPatch"
 ) -> "None":
     await assert_list_tasks_filters_tie_breaks_and_paginates(redis_backend, monkeypatch, redis_backend_module)
+
+
+async def test_redis_touch_heartbeat_preserves_empty_containers_and_rejects_malformed_json(
+    redis_backend: "RedisQueueBackend",
+) -> "None":
+    record = await redis_backend.enqueue("tasks.hb.json", metadata={"arr": [], "obj": {}})
+    claimed = await redis_backend.claim_task(record.id)
+    assert claimed is not None
+
+    result = await redis_backend.touch_heartbeats([
+        HeartbeatTouch(task_id=record.id, expected_retry_count=claimed.retry_count, metadata_patch={"ok": True})
+    ])
+    assert result.touched_task_ids == {record.id}
+    updated = await redis_backend.get_task(record.id)
+    assert updated is not None
+    assert updated.metadata == {"arr": [], "obj": {}, "ok": True}
+
+    client = cast("Any", await redis_backend._get_client())
+    now = datetime.now(UTC)
+    raw_bad = await eval_script_raw(
+        client,
+        redis_backend_module._TOUCH_HEARTBEAT_SCRIPT,
+        [redis_backend._task_key(record.id)],
+        [
+            str(claimed.retry_count),
+            serialize_datetime(now),
+            '{"broken": [}',
+            repr(now.timestamp() * 1000.0),
+            redis_backend._key_prefix,
+            str(record.id),
+        ],
+    )
+    assert int(raw_bad) == 1
+    after_bad = await redis_backend.get_task(record.id)
+    assert after_bad is not None
+    assert after_bad.metadata == {"arr": [], "obj": {}, "ok": True}
+
+    await client.hset(redis_backend._task_key(record.id), "metadata", "[]")
+    await redis_backend.touch_heartbeats([
+        HeartbeatTouch(task_id=record.id, expected_retry_count=claimed.retry_count, metadata_patch={"fresh": 1})
+    ])
+    after_array = await redis_backend.get_task(record.id)
+    assert after_array is not None
+    assert after_array.metadata == {"fresh": 1}
+
+
+async def test_redis_claim_many_skips_overdue_finalized_and_avoids_due_limit_starvation(
+    redis_backend: "RedisQueueBackend",
+) -> "None":
+    now = datetime.now(UTC)
+    past = now - timedelta(seconds=5)
+    future = now + timedelta(minutes=5)
+    client = cast("Any", await redis_backend._get_client())
+
+    overdue_ready = await redis_backend.enqueue(
+        "tasks.overdue.ready", queue="target", execution_backend="cloudrun", expires_at=past
+    )
+    assert await redis_backend.set_execution_ref(overdue_ready.id, "cloudrun", "ops/ready-finalized") is not None
+
+    overdue_sched = await redis_backend.enqueue(
+        "tasks.overdue.sched", queue="target", execution_backend="cloudrun", scheduled_at=future, expires_at=past
+    )
+    assert overdue_sched.status == "scheduled"
+    assert await redis_backend.set_execution_ref(overdue_sched.id, "cloudrun", "ops/sched-finalized") is not None
+    await client.zadd(redis_backend._scheduled_key, {str(overdue_sched.id): past.timestamp() * 1000.0})
+
+    claimed_overdue, expired_overdue = await redis_backend.claim_many_with_expired(
+        limit=10, queues=("target",), execution_backend="cloudrun"
+    )
+    assert claimed_overdue == []
+    assert expired_overdue == []
+    stored_sched = await redis_backend.get_task(overdue_sched.id)
+    assert stored_sched is not None
+    assert stored_sched.status == "scheduled"
+    assert await client.zscore(redis_backend._ready_key, str(overdue_sched.id)) is None
+
+    await redis_backend.enqueue_many([
+        TaskRequest("tasks.other.due", queue="other", scheduled_at=future) for _ in range(520)
+    ])
+    other_ids = await client.zrange(redis_backend._scheduled_key, 0, -1)
+    pipe = client.pipeline(transaction=False)
+    for raw_id in other_ids:
+        if str(raw_id) != str(overdue_sched.id):
+            pipe.zadd(redis_backend._scheduled_key, {str(raw_id): (past - timedelta(seconds=10)).timestamp() * 1000.0})
+    await pipe.execute()
+    target = await redis_backend.enqueue("tasks.target.due", queue="starve-target", scheduled_at=future)
+    await client.zadd(redis_backend._scheduled_key, {str(target.id): past.timestamp() * 1000.0})
+    claimed = await redis_backend.claim_many(limit=1, queues=("starve-target",))
+    assert [record.id for record in claimed] == [target.id]
+
+
+async def test_redis_fail_script_clamps_attempts_preserves_retry_at_and_reindexes_expiry(
+    redis_backend: "RedisQueueBackend",
+) -> "None":
+    clamped = await redis_backend.enqueue("tasks.fail.clamped", max_retries=0, metadata={"interruptions": 2})
+    assert await redis_backend.claim_task(clamped.id) is not None
+    failed = await redis_backend.fail_task(clamped.id, "boom", retry=True, expected_retry_count=0)
+    assert failed is not None
+    assert failed.status == "failed"
+
+    now = datetime.now(UTC)
+    past_retry_at = now - timedelta(seconds=5)
+    expires_at = now + timedelta(minutes=10)
+    retried_src = await redis_backend.enqueue("tasks.fail.retry", max_retries=2, expires_at=expires_at)
+    assert await redis_backend.claim_task(retried_src.id) is not None
+    retried = await redis_backend.fail_task(
+        retried_src.id, "retry-now", retry=True, expected_retry_count=0, retry_at=past_retry_at, queued_at=now
+    )
+    assert retried is not None
+    assert retried.status == "pending"
+    assert retried.scheduled_at is not None
+    assert abs((retried.scheduled_at - past_retry_at).total_seconds()) < 0.001
+    client = cast("Any", await redis_backend._get_client())
+    assert await client.zscore(redis_backend._maintenance_expiry_key, str(retried.id)) is not None
+
+
+async def test_redis_lua_dispatch_clear_maintenance_rebuild_and_partial_noscript(
+    redis_backend: "RedisQueueBackend",
+) -> "None":
+    client = cast("Any", await redis_backend._get_client())
+    future_due = datetime.now(UTC) + timedelta(minutes=5)
+    scheduled = await redis_backend.enqueue(
+        "tasks.reserve.future", execution_backend="cloudrun", scheduled_at=future_due
+    )
+    assert await redis_backend.reserve_external_dispatch(scheduled.id, "cloudrun", "res:future") is None
+
+    expiring = await redis_backend.enqueue(
+        "tasks.clear.ref", execution_backend="cloudrun", expires_at=datetime.now(UTC) + timedelta(minutes=5)
+    )
+    assert await redis_backend.reserve_external_dispatch(expiring.id, "cloudrun", "res:clear") is not None
+    assert await client.zscore(redis_backend._maintenance_external_key, str(expiring.id)) is not None
+    assert await client.zscore(redis_backend._maintenance_expiry_key, str(expiring.id)) is None
+    cleared = await redis_backend.clear_execution_ref(expiring.id, 0, "res:clear")
+    assert cleared is not None
+    assert await client.zscore(redis_backend._maintenance_external_key, str(expiring.id)) is None
+    assert await client.zscore(redis_backend._maintenance_expiry_key, str(expiring.id)) is not None
+
+    assert await redis_backend.acquire_maintenance("job", "tok-1", ttl=timedelta(seconds=5)) is True
+    assert await redis_backend.acquire_maintenance("job", "tok-1", ttl=timedelta(seconds=60)) is True
+    assert int(await client.pttl(redis_backend._maintenance_key("job"))) > 10_000
+
+    pre_index = await redis_backend.enqueue("tasks.rebuild.exp", expires_at=datetime.now(UTC) - timedelta(seconds=2))
+    await client.hdel(redis_backend._task_key(pre_index.id), "expires_score")
+    await client.zrem(redis_backend._maintenance_expiry_key, str(pre_index.id))
+    rebuilt = await redis_backend.rebuild_maintenance_indexes()
+    assert rebuilt >= 1
+    assert await client.zscore(redis_backend._maintenance_expiry_key, str(pre_index.id)) is not None
+
+    await client.script_flush()
+    plain_sha = script_sha(redis_backend_module._ENQUEUE_SCRIPT)
+    await client.script_load(redis_backend_module._ENQUEUE_SCRIPT)
+    loaded = await redis_backend.enqueue_many([
+        TaskRequest("tasks.partial.plain"),
+        TaskRequest("tasks.partial.keyed", key=f"k-{plain_sha[:8]}"),
+    ])
+    assert len(loaded) == 2
+    assert await redis_backend.get_task(loaded[0].id) is not None
+    assert await redis_backend.get_task(loaded[1].id) is not None

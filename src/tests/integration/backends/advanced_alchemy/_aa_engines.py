@@ -55,12 +55,13 @@ def _config_postgres_psycopg(ctx: "FixtureCtx") -> "SQLAlchemyAsyncConfig":
 
 
 def _config_mysql_asyncmy(ctx: "FixtureCtx") -> "SQLAlchemyAsyncConfig":
-    from advanced_alchemy.extensions.litestar import SQLAlchemyAsyncConfig
+    from advanced_alchemy.extensions.litestar import EngineConfig, SQLAlchemyAsyncConfig
 
     svc = cast("MySQLService", ctx.service)
     assert svc is not None
     return SQLAlchemyAsyncConfig(
-        connection_string=f"mysql+asyncmy://{svc.user}:{svc.password}@{svc.host}:{svc.port}/{svc.db}"
+        connection_string=f"mysql+asyncmy://{svc.user}:{svc.password}@{svc.host}:{svc.port}/{svc.db}",
+        engine_config=EngineConfig(connect_args={"allow_public_key_retrieval": True}),
     )
 
 

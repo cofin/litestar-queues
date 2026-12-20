@@ -28,15 +28,22 @@ When `QueueService.enqueue()` or `enqueue_many()` persists a `QueuedTaskRecord`:
 
 ## Google SQLCommenter Query Attribution
 
-When `enable_sqlcommenter` resolves to `True` on the SQLSpec storage backend, `SQLSpecQueueBackend` enables SQLCommenter annotations on its managed adapter configuration so database slow-query logs and `pg_stat_statements` attribute queue SQL statements to the active task and trace context. If your application supplies a shared `SQLSpec` instance with its own custom observability configuration, `litestar-queues` coexists cleanly without overwriting adopter-configured telemetry hooks.
+When `enable_sqlcommenter` resolves to `True` on the SQLSpec storage backend, `SQLSpecQueueBackend` enables SQLCommenter annotations on its managed adapter configuration so database slow-query logs and `pg_stat_statements` attribute queue SQL statements to the active task and trace context. If your application supplies a shared `SQLSpec` instance with its own observability configuration, `litestar-queues` leaves those hooks intact.
+
+## Custom Metric Prefix & Thread Safety
+
+Set `ObservabilityConfig.metric_prefix` to customize exported Prometheus metric names. The prefix replaces the leading namespace root (`litestar_queues` by default) instead of doubling it.
+
+Prometheus collector registration and OpenTelemetry tracer, meter, and instrument caches are guarded by locks so `WorkerConfig(threaded_heartbeat=True)` can record metrics safely from the heartbeat thread.
 
 ## Exported Metrics & Bounded Cardinality
 
-All OpenTelemetry and Prometheus metrics strictly bound label cardinality—high-cardinality identifiers (`task_id`, `worker_id`, raw error strings, and arguments) are recorded only on trace spans and structured logs, never as metric labels.
+All OpenTelemetry and Prometheus metrics bound label cardinality. High-cardinality values (`task_id`, `worker_id`, raw error strings, and arguments) belong on trace spans and structured logs, never on metric labels.
 
 | Metric Name | Kind | Unit | Labels | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `litestar_queues.task.enqueue` | Counter | `1` | `messaging.destination.name`, `queue.task.name`, `queue.execution.backend`, `queue.execution.profile` | Count of enqueued task records |
+| `litestar_queues.enqueue` | Counter | `1` | `queue.backend`, `queue.task.name`, `messaging.destination.name`, `queue.execution.backend`, `queue.execution.profile` | Count of enqueued task records |
+| `litestar_queues.enqueue.duration` | Histogram | `s` | `queue.backend`, `queue.task.name`, `messaging.destination.name`, `queue.execution.backend`, `queue.execution.profile` | Enqueue latency in seconds |
 | `litestar_queues.task.execution` | Counter | `1` | `messaging.destination.name`, `queue.task.name`, `queue.execution.backend`, `queue.execution.profile`, `queue.task.status` | Count of task execution attempts by outcome status |
 | `litestar_queues.task.execution.duration` | Histogram | `s` | `messaging.destination.name`, `queue.task.name`, `queue.execution.backend`, `queue.execution.profile`, `queue.task.status` | Task execution attempt duration in seconds (`DEFAULT_DURATION_BUCKETS`: `5ms` to `1800s`) |
 | `litestar_queues.enqueue.batch.size` | Histogram | `records` | `queue.backend`, `queue.operation` | Batch size distribution for `enqueue_many` calls |

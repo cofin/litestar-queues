@@ -27,15 +27,12 @@ UnauthenticatedAccess = Literal["warn", "allow", "error"]
 
 _DEFAULT_STREAM_SCOPES: "tuple[QueueEventScope, ...]" = ("task", "queue", "worker", "global", "custom")
 _DEFAULT_STREAM_PATH = cast("str", object())
-
-
-def _default_stream_scopes() -> "set[QueueEventScope]":
-    return set(_DEFAULT_STREAM_SCOPES)
+_VALID_UNAUTHENTICATED_ACCESS = frozenset({"warn", "allow", "error"})
 
 
 @dataclass(slots=True)
 class EventStreamConfig:
-    """Configuration for plugin-registered WebSocket queue-event streaming."""
+    """Configuration for plugin-registered SSE and WebSocket queue-event streaming."""
 
     transports: "set[EventStreamTransport]" = field(default_factory=lambda: {"sse", "websocket"})
     """Enabled browser stream transports."""
@@ -54,7 +51,7 @@ class EventStreamConfig:
     unauthenticated_access: "UnauthenticatedAccess" = "warn"
     """Policy used when stream endpoints have neither guards nor an authorizer."""
 
-    scopes: set[QueueEventScope] = field(default_factory=_default_stream_scopes)
+    scopes: set[QueueEventScope] = field(default_factory=lambda: set(_DEFAULT_STREAM_SCOPES))
     """Task-event scopes clients may subscribe to."""
 
     heartbeat_interval: "float" = 25.0
@@ -89,21 +86,32 @@ class EventStreamConfig:
         if not self.scopes or not self.scopes <= set(_DEFAULT_STREAM_SCOPES):
             msg = "EventStreamConfig.scopes must contain supported queue event scopes."
             raise QueueConfigurationError(msg)
-        if self.heartbeat_interval < 0:
-            msg = "EventStreamConfig.heartbeat_interval must be greater than or equal to 0."
+        if self.unauthenticated_access not in _VALID_UNAUTHENTICATED_ACCESS:
+            msg = "EventStreamConfig.unauthenticated_access must be one of 'warn', 'allow', or 'error'."
             raise QueueConfigurationError(msg)
-        if self.replay_limit < 0:
-            msg = "EventStreamConfig.replay_limit must be greater than or equal to 0."
+        if (
+            isinstance(self.heartbeat_interval, bool)
+            or not isinstance(self.heartbeat_interval, (int, float))
+            or not math.isfinite(self.heartbeat_interval)
+            or self.heartbeat_interval < 0
+        ):
+            msg = "EventStreamConfig.heartbeat_interval must be a finite number greater than or equal to 0."
+            raise QueueConfigurationError(msg)
+        if isinstance(self.replay_limit, bool) or not isinstance(self.replay_limit, int) or self.replay_limit < 0:
+            msg = "EventStreamConfig.replay_limit must be an integer greater than or equal to 0."
             raise QueueConfigurationError(msg)
         if self.max_stream_duration is not None and (
             isinstance(self.max_stream_duration, bool)
+            or not isinstance(self.max_stream_duration, (int, float))
             or not math.isfinite(self.max_stream_duration)
             or self.max_stream_duration <= 0
         ):
             msg = "EventStreamConfig.max_stream_duration must be a finite number greater than 0."
             raise QueueConfigurationError(msg)
-        if self.retry_ms is not None and (isinstance(self.retry_ms, bool) or self.retry_ms <= 0):
-            msg = "EventStreamConfig.retry_ms must be greater than 0."
+        if self.retry_ms is not None and (
+            isinstance(self.retry_ms, bool) or not isinstance(self.retry_ms, int) or self.retry_ms <= 0
+        ):
+            msg = "EventStreamConfig.retry_ms must be a positive integer."
             raise QueueConfigurationError(msg)
 
     def resolve(self, namespace: "QueueNamespace | None" = None) -> "EventStreamConfig":

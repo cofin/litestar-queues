@@ -164,6 +164,40 @@ async def test_single_oversized_batch_item_raises_and_publisher_strict_controls_
         await QueueEventPublisher(sink, strict=True).publish(event, channels=["events"])
 
 
+def test_split_event_batch_by_size_default_estimator_matches_encoded_sizes() -> None:
+    items = [{"index": index, "text": "x" * 20} for index in range(15)]
+    event = QueueEvent(
+        type="task.event", scope="task", task_id="task-1", payload={"batch": True, "count": len(items), "items": items}
+    )
+    probe_ten = QueueEvent(
+        type="task.event",
+        scope="task",
+        task_id="task-1",
+        occurred_at=event.occurred_at,
+        payload={"batch": True, "count": 10, "items": items[:10]},
+    )
+    max_bytes = estimate_event_payload_bytes(probe_ten)
+
+    chunks = split_event_batch_by_size(event, max_bytes=max_bytes)
+
+    assert len(chunks) == 2
+    assert [len(chunk.payload["items"]) for chunk in chunks] == [10, 5]
+    assert [item for chunk in chunks for item in chunk.payload["items"]] == items
+    assert all(estimate_event_payload_bytes(chunk) <= max_bytes for chunk in chunks)
+    assert all(chunk.payload["count"] == len(chunk.payload["items"]) for chunk in chunks)
+
+
+def test_split_event_batch_by_size_preserves_oversized_empty_batch() -> None:
+    event = QueueEvent(
+        type="task.event",
+        scope="task",
+        task_id="task-1",
+        message="m" * 100,
+        payload={"batch": True, "count": 0, "items": []},
+    )
+    assert split_event_batch_by_size(event, max_bytes=10) == (event,)
+
+
 def _estimate_wrapped_event_bytes(event: QueueEvent) -> int:
     payload = {
         "payload": {"data_b64": base64.b64encode(event.to_json()).decode("ascii")},

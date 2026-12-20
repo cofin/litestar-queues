@@ -11,21 +11,27 @@ The client is always injected. ``google-cloud-tasks`` is never imported here --
 the request has to be ordinary Python data or these assertions could not exist.
 """
 
+import asyncio
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, cast
+from unittest.mock import AsyncMock, create_autospec
 
 import pytest
 
 from litestar_queues import QueueConfig, QueueService, WorkerConfig
 from litestar_queues.events import EventDeliveryConfig, InMemoryQueueEventSink, QueueEventsConfig
 from litestar_queues.exceptions import QueueDispatchError
+from litestar_queues.execution.cloudtasks import CloudTasksExecutionBackend
+from litestar_queues.execution.cloudtasks import backend as backend_module
+from litestar_queues.execution.cloudtasks.backend import _delivery_name
+from litestar_queues.models import QueuedTaskRecord
 from tests.unit.execution.cloudtasks._fakes import AlreadyExists, FakeCloudTasksClient, ServiceUnavailable
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
 
-    from litestar_queues.execution.cloudtasks import CloudTasksExecutionBackend, CloudTasksExecutionConfig
-    from litestar_queues.models import QueuedTaskRecord
+    from litestar_queues.execution.cloudtasks import CloudTasksExecutionConfig
     from tests.unit.execution.cloudtasks._fakes import CreateCall
 
 pytestmark = pytest.mark.anyio
@@ -88,8 +94,6 @@ async def harness(
     Yields:
         A factory taking Cloud Tasks config overrides.
     """
-    from litestar_queues.execution.cloudtasks import CloudTasksExecutionBackend
-
     opened: "list[QueueService]" = []
 
     async def build(**config_overrides: "Any") -> "Harness":
@@ -508,8 +512,6 @@ async def test_a_record_absent_from_storage_is_never_delivered(harness: "Callabl
     Delivering an id storage does not hold would hand the consumer something it
     can never resolve, and it would retry until the delivery expired.
     """
-    from litestar_queues.models import QueuedTaskRecord
-
     live = await harness()
     never_persisted = QueuedTaskRecord(task_name=TASK_NAME, execution_backend="cloudtasks")
 
@@ -543,11 +545,6 @@ async def test_a_record_naming_another_backend_is_refused(harness: "Callable[...
 
 async def test_close_releases_a_client_the_backend_created(monkeypatch: "pytest.MonkeyPatch") -> "None":
     """An owned transport leaks a connection pool per process if it is not closed."""
-    from types import SimpleNamespace
-
-    from litestar_queues.execution.cloudtasks import CloudTasksExecutionBackend
-    from litestar_queues.execution.cloudtasks import backend as backend_module
-
     client = FakeCloudTasksClient()
     monkeypatch.setattr(
         backend_module, "import_module", lambda _: SimpleNamespace(CloudTasksAsyncClient=lambda: client)
@@ -558,14 +555,155 @@ async def test_close_releases_a_client_the_backend_created(monkeypatch: "pytest.
     await backend.close()
 
     assert client.close_calls == 1
+    assert backend.client is None
+    assert backend._owns_client is False
+
+
+async def test_close_with_autospecced_google_client(monkeypatch: "pytest.MonkeyPatch") -> "None":
+    """Owned Google async clients close via __aexit__, never a nonexistent close() method."""
+    tasks_v2 = pytest.importorskip("google.cloud.tasks_v2")
+    client = create_autospec(tasks_v2.CloudTasksAsyncClient, instance=True, spec_set=True)
+    client.__aexit__ = AsyncMock(return_value=None)
+    monkeypatch.setattr(
+        backend_module, "import_module", lambda _: SimpleNamespace(CloudTasksAsyncClient=lambda: client)
+    )
+    backend = CloudTasksExecutionBackend()
+
+    assert await backend._get_client() is client
+    await backend.close()
+
+    cast("Any", client).__aexit__.assert_awaited_once_with(None, None, None)
+    assert backend.client is None
+    assert backend._owns_client is False
+
+
+async def test_close_with_real_cloud_tasks_async_client(monkeypatch: "pytest.MonkeyPatch") -> "None":
+    """A real CloudTasksAsyncClient constructed by the backend closes cleanly."""
+    tasks_v2 = pytest.importorskip("google.cloud.tasks_v2")
+    credentials_mod = pytest.importorskip("google.auth.credentials")
+    monkeypatch.setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+    client = tasks_v2.CloudTasksAsyncClient(credentials=credentials_mod.AnonymousCredentials())
+    monkeypatch.setattr(
+        backend_module, "import_module", lambda _: SimpleNamespace(CloudTasksAsyncClient=lambda: client)
+    )
+    backend = CloudTasksExecutionBackend()
+
+    assert await backend._get_client() is client
+    await backend.close()
+
+    assert backend.client is None
+    assert backend._owns_client is False
+
+
+async def test_close_resets_state_when_client_aexit_raises(monkeypatch: "pytest.MonkeyPatch") -> "None":
+    """A failing __aexit__ still clears owned references so subsequent closes are safe."""
+
+    class _FailingClient(FakeCloudTasksClient):
+        async def __aexit__(self, exc_type: "object", exc_val: "object", exc_tb: "object") -> "None":
+            del exc_type, exc_val, exc_tb
+            self.close_calls += 1
+            msg = "transport close failed"
+            raise RuntimeError(msg)
+
+    client = _FailingClient()
+    monkeypatch.setattr(
+        backend_module, "import_module", lambda _: SimpleNamespace(CloudTasksAsyncClient=lambda: client)
+    )
+    backend = CloudTasksExecutionBackend()
+
+    assert await backend._get_client() is client
+    with pytest.raises(RuntimeError, match="transport close failed"):
+        await backend.close()
+
+    assert client.close_calls == 1
+    assert backend.client is None
+    assert backend._owns_client is False
 
 
 async def test_close_leaves_an_injected_client_to_its_owner() -> "None":
     """Whoever built the client controls its lifetime; this backend borrows it."""
-    from litestar_queues.execution.cloudtasks import CloudTasksExecutionBackend
-
     client = FakeCloudTasksClient()
+    backend = CloudTasksExecutionBackend(client=client)
 
-    await CloudTasksExecutionBackend(client=client).close()
+    await backend.close()
 
     assert client.close_calls == 0
+    assert backend.client is client
+
+
+def test_execution_config_is_cached_on_backend(
+    cloud_tasks_config: "Callable[..., CloudTasksExecutionConfig]",
+) -> "None":
+    execution_config = cloud_tasks_config()
+    queue_config = QueueConfig(
+        namespace="myapp",
+        queue_backend="redis",
+        execution_backend=execution_config,
+        worker=WorkerConfig(placement="external"),
+    )
+    backend = CloudTasksExecutionBackend(config=queue_config)
+
+    first = backend.execution_config
+    second = backend.execution_config
+
+    assert first is second
+
+
+async def test_already_reserved_expired_record_is_not_delivered_without_recheck(
+    harness: "Callable[..., Any]", monkeypatch: "pytest.MonkeyPatch"
+) -> "None":
+    live = await harness()
+    record = await live.enqueue(expires_at=datetime.now(UTC) + timedelta(seconds=30))
+    delivery_name = _delivery_name(live.execution_config, record)
+    reserved = await live.service.get_queue_backend().reserve_scheduled_execution_ref(
+        record.id, "cloudtasks", delivery_name, expected_retry_count=record.retry_count, expected_execution_ref=None
+    )
+    assert reserved is not None
+    future_now = datetime.now(UTC) + timedelta(seconds=60)
+
+    class _LaterDatetime(datetime):
+        @classmethod
+        def now(cls, tz: "Any" = None) -> "_LaterDatetime":
+            return cls.fromtimestamp(future_now.timestamp(), tz)
+
+    get_calls = 0
+    original_get_task = live.service.get_queue_backend().get_task
+
+    async def counting_get_task(task_id: "Any") -> "QueuedTaskRecord | None":
+        nonlocal get_calls
+        get_calls += 1
+        result: "QueuedTaskRecord | None" = await original_get_task(task_id)
+        return result
+
+    monkeypatch.setattr(backend_module, "datetime", _LaterDatetime)
+    monkeypatch.setattr(live.service.get_queue_backend(), "get_task", counting_get_task)
+    assert await live.schedule(reserved) is None
+    assert get_calls == 1
+    assert live.client.create_calls == []
+
+
+async def test_concurrent_close_closes_owned_client_once(monkeypatch: "pytest.MonkeyPatch") -> "None":
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    class _SlowClient(FakeCloudTasksClient):
+        async def __aexit__(self, exc_type: "object", exc_val: "object", exc_tb: "object") -> "None":
+            del exc_type, exc_val, exc_tb
+            self.close_calls += 1
+            entered.set()
+            await release.wait()
+
+    client = _SlowClient()
+    monkeypatch.setattr(
+        backend_module, "import_module", lambda _: SimpleNamespace(CloudTasksAsyncClient=lambda: client)
+    )
+    backend = CloudTasksExecutionBackend()
+    assert await backend._get_client() is client
+
+    first = asyncio.create_task(backend.close())
+    await entered.wait()
+    await backend.close()
+    release.set()
+    await first
+
+    assert client.close_calls == 1

@@ -1,4 +1,5 @@
 from datetime import UTC, datetime
+from typing import cast
 from uuid import uuid4
 
 import pytest
@@ -40,7 +41,7 @@ async def test_cloudtasks_cancel_execution_deletes_the_stored_delivery() -> "Non
         kwargs={},
         execution_profile=None,
     )
-    result = await backend.cancel_execution(None, record)  # type: ignore
+    result = await backend.cancel_execution(cast("QueueService", None), record)
     assert result.status == "accepted"
     assert client.delete_calls == [task_name]
     assert client.get_calls == []
@@ -74,7 +75,7 @@ async def test_cloudtasks_cancel_execution_missing_delivery_is_idempotent() -> "
         kwargs={},
         execution_profile=None,
     )
-    result = await backend.cancel_execution(None, record)  # type: ignore
+    result = await backend.cancel_execution(cast("QueueService", None), record)
     assert result.status == "already_cancelled"
     assert client.delete_calls == [task_name]
 
@@ -113,7 +114,7 @@ async def test_cloudtasks_cancel_execution_api_error_is_retryable() -> "None":
         kwargs={},
         execution_profile=None,
     )
-    result = await backend.cancel_execution(None, record)  # type: ignore
+    result = await backend.cancel_execution(cast("QueueService", None), record)
     assert result.status == "retryable"
     assert "unavailable" in (result.detail or "")
 
@@ -145,7 +146,7 @@ async def test_cloudtasks_cancel_execution_without_a_reference_is_unsupported() 
         kwargs={},
         execution_profile=None,
     )
-    result = await backend.cancel_execution(None, record)  # type: ignore
+    result = await backend.cancel_execution(cast("QueueService", None), record)
     assert result.status == "unsupported"
     assert client.delete_calls == []
 

@@ -73,4 +73,4 @@ litestar --app my_app.main:app queues run
 litestar --app my_app.main:app queues run-consumer --backend kafka --max-concurrency 16
 ```
 
-Each consumer commits the partition consumer offset manually after the task attempt reaches a durable transition in the storage backend. Partition consumer offset tracking is strictly a transport cursor; authoritative task state and retry fencing reside in the storage backend.
+Each record stores `str(record.id).encode()` as the value and includes `("litestar_queues_attempt", attempt_ref.encode())` in `headers`. Each consumer commits the partition offset manually after the task attempt reaches a durable transition in storage. The partition offset is only a transport cursor; task state and retry fencing live in storage.

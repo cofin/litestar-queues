@@ -8,6 +8,7 @@ handlers can import them without pulling ``click`` into the module graph (see
 test_plugin_lifecycle import boundary).
 """
 
+import argparse
 import asyncio
 import contextlib
 import logging
@@ -16,7 +17,7 @@ import threading
 from datetime import UTC, datetime, timedelta
 from enum import IntEnum
 from importlib import import_module
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID
 
 from litestar_queues._environment import CONFIG_FACTORY_ENV, TASK_ID_ENV
@@ -29,7 +30,7 @@ from litestar_queues.task import load_task_modules
 from litestar_queues.worker.heartbeat import SingleTaskBeatSink
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Mapping
+    from collections.abc import AsyncIterator, Callable, Mapping, Sequence
     from contextlib import AbstractAsyncContextManager
 
     from litestar_queues.backends.base import ThreadedHeartbeater
@@ -37,10 +38,8 @@ if TYPE_CHECKING:
 
     ServiceFactory = Callable[[], QueueConfig | QueueService | AbstractAsyncContextManager[QueueService]]
 
-__all__ = ("TaskExitCode", "consume_one", "run_task")
+__all__ = ("TaskExitCode", "consume_one", "main", "run_task")
 logger = logging.getLogger("queues.consumer")
-
-_TASK_ID_ENV_SUFFIX = "TASK_ID"
 
 
 class TaskExitCode(IntEnum):
@@ -86,9 +85,15 @@ async def consume_one(
     if record is None:
         return TaskExitCode.MISSING_RECORD
 
-    claimed, expired = await queue.claim_task(
-        record.id, expected_retry_count=expected_retry_count, expected_execution_ref=expected_execution_ref
+    claimed, expired, unseal_failed = await queue._claim_task_with_outcome(  # noqa: SLF001
+        record.id,
+        expected_retry_count=expected_retry_count,
+        expected_execution_ref=expected_execution_ref,
+        propagate_dispatch_error=True,
+        include_resident_only=False,
     )
+    if unseal_failed:
+        return TaskExitCode.FAILURE
     if expired is not None:
         return TaskExitCode.CLAIM_LOST
     if claimed is None:
@@ -143,14 +148,25 @@ async def _recover_and_claim_stale_record(
     now = datetime.now(UTC)
     if current.heartbeat_at is not None and current.heartbeat_at > now - stale_after:
         return None, None
-    await queue.recover_stale_tasks(stale_after=stale_after, redispatch=False)
+    recovery = await queue.recover_stale_tasks(stale_after=stale_after, redispatch=False, include_resident_only=False)
+    sibling_ids = [tid for tid in recovery.requeued_task_ids if tid != record.id]
+    if sibling_ids:
+        await queue._redispatch_requeued_tasks(sibling_ids)  # noqa: SLF001
     refreshed = await queue.get_task(record.id)
     if refreshed is None or refreshed.is_terminal:
         return None, TaskExitCode.SUCCESS
-    if refreshed.scheduled_at is not None and refreshed.scheduled_at > datetime.now(UTC):
+    if (
+        refreshed.status in {"pending", "scheduled"}
+        and refreshed.scheduled_at is not None
+        and refreshed.scheduled_at > datetime.now(UTC)
+    ):
         await queue.schedule_persisted(refreshed)
         return None, TaskExitCode.SUCCESS
-    claimed, expired = await queue.claim_task(refreshed.id)
+    claimed, expired, unseal_failed = await queue._claim_task_with_outcome(  # noqa: SLF001
+        refreshed.id, propagate_dispatch_error=True, include_resident_only=False
+    )
+    if unseal_failed:
+        return None, TaskExitCode.FAILURE
     if expired is not None:
         return None, TaskExitCode.CLAIM_LOST
     return claimed, None
@@ -195,15 +211,65 @@ async def run_task(
     Returns:
         A deterministic task exit code.
     """
-    environ = env or os.environ
+    return await _run_task(
+        config=config,
+        service=service,
+        service_factory=service_factory,
+        task_id=task_id,
+        config_factory=config_factory,
+        task_modules=task_modules,
+        env=env,
+        force_reload_task_modules=True,
+    )
+
+
+def main(argv: "Sequence[str] | None" = None) -> "int":
+    """Parse arguments and run one queued task record by id.
+
+    Returns:
+        A deterministic integer exit code matching `TaskExitCode`.
+    """
+    parser = argparse.ArgumentParser(
+        prog="python -m litestar_queues.consumer", description="Run one queued task record by id."
+    )
+    parser.add_argument("--task-id", default=None, help="Run the queued record with this id.")
+    parser.add_argument(
+        "--config-factory",
+        default=None,
+        help="module:callable returning a QueueConfig, QueueService, or async context manager.",
+    )
+    parser.add_argument(
+        "--task-modules", default=None, help="Comma-separated modules to import before running the task."
+    )
+    args = parser.parse_args(argv)
+    exit_code = asyncio.run(
+        run_task(
+            task_id=args.task_id, config_factory=args.config_factory, task_modules=args.task_modules, env=os.environ
+        )
+    )
+    return int(exit_code)
+
+
+async def _run_task(
+    *,
+    config: "QueueConfig | None" = None,
+    service: "QueueService | None" = None,
+    service_factory: "ServiceFactory | None" = None,
+    task_id: "str | None" = None,
+    config_factory: "str | None" = None,
+    task_modules: "str | None" = None,
+    env: "Mapping[str, str] | None" = None,
+    force_reload_task_modules: "bool" = True,
+) -> "TaskExitCode":
+    environ = os.environ if env is None else env
     if config_factory is not None:
         service_factory = _import_factory(config_factory)
     has_task_id_override = task_id is not None
 
-    if _requires_config_factory(
-        config=config, service=service, service_factory=service_factory
-    ) and not _has_config_factory(environ):
-        if not has_task_id_override and not environ.get(_env_name(config, _TASK_ID_ENV_SUFFIX)):
+    if _requires_config_factory(config=config, service=service, service_factory=service_factory) and not environ.get(
+        CONFIG_FACTORY_ENV
+    ):
+        if not has_task_id_override and not environ.get(TASK_ID_ENV):
             return TaskExitCode.MISSING_TASK_ID
         _runtime_logger(config=config, service=service).error("External consumer process missing CONFIG_FACTORY")
         return TaskExitCode.MISSING_CONFIG_FACTORY
@@ -226,14 +292,16 @@ async def run_task(
                 return TaskExitCode.MISSING_CONFIG_FACTORY
             raise
 
-        _load_configured_task_modules(queue.config, environ, override=task_modules)
+        _load_configured_task_modules(
+            queue.config, environ, override=task_modules, force_reload=force_reload_task_modules
+        )
         return await _resolve_and_consume(queue, environ, task_id=task_id)
 
 
 async def _resolve_and_consume(
     queue: "QueueService", env: "Mapping[str, str]", *, task_id: "str | None"
 ) -> "TaskExitCode":
-    raw = task_id if task_id is not None else env.get(_env_name(queue.config, _TASK_ID_ENV_SUFFIX))
+    raw = task_id if task_id is not None else env.get(TASK_ID_ENV)
     if not raw:
         return TaskExitCode.MISSING_TASK_ID
     try:
@@ -264,34 +332,59 @@ def _exit_code_for_record(updated: "QueuedTaskRecord") -> "TaskExitCode":
     return TaskExitCode.FAILURE
 
 
+def _completed_cleanly(task: "asyncio.Task[QueuedTaskRecord]") -> "bool":
+    return task.done() and not task.cancelled() and task.exception() is None and task.result().status != "running"
+
+
+async def _await_execution_with_loss_watch(
+    queue: "QueueService",
+    claimed: "QueuedTaskRecord",
+    *,
+    expected_retry_count: "int",
+    loss_task: "asyncio.Task[Any]",
+    claim_was_lost: "Callable[[set[asyncio.Task[Any]]], bool]",
+) -> "TaskExitCode":
+    execution_task = asyncio.create_task(queue.execute_record(claimed, include_resident_only=False))
+    try:
+        done, _pending = await asyncio.wait({loss_task, execution_task}, return_when=asyncio.FIRST_COMPLETED)
+        if claim_was_lost(done) and not _completed_cleanly(execution_task):
+            if not execution_task.done():
+                execution_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await execution_task
+            await queue.publish_claim_lost(claimed, phase="heartbeat", expected_retry_count=expected_retry_count)
+            return TaskExitCode.CLAIM_LOST
+        updated = await execution_task
+    except BaseException:
+        if not execution_task.done():
+            execution_task.cancel()
+        with contextlib.suppress(BaseException):
+            await execution_task
+        raise
+    return _exit_code_for_record(updated)
+
+
 async def _execute_claimed_record_asyncio(
     queue: "QueueService", claimed: "QueuedTaskRecord", *, expected_retry_count: "int", beat_sink: "SingleTaskBeatSink"
 ) -> "TaskExitCode":
     heartbeat_task = asyncio.create_task(
         _heartbeat_loop(queue, claimed.id, expected_retry_count=expected_retry_count, beat_sink=beat_sink)
     )
-    execution_task = asyncio.create_task(queue.execute_record(claimed, include_resident_only=False))
     try:
-        done, _pending = await asyncio.wait({heartbeat_task, execution_task}, return_when=asyncio.FIRST_COMPLETED)
-        if heartbeat_task in done and not heartbeat_task.result():
-            execution_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await execution_task
-            await queue.publish_claim_lost(claimed, phase="heartbeat", expected_retry_count=expected_retry_count)
-            return TaskExitCode.CLAIM_LOST
-        updated = await execution_task
-    except asyncio.CancelledError:
-        execution_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await execution_task
-        raise
+        return await _await_execution_with_loss_watch(
+            queue,
+            claimed,
+            expected_retry_count=expected_retry_count,
+            loss_task=heartbeat_task,
+            claim_was_lost=lambda done: heartbeat_task in done and not heartbeat_task.result(),
+        )
     finally:
         heartbeat_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await heartbeat_task
-        await queue.get_queue_backend().null_heartbeats([claimed.id], expected_retry_count=expected_retry_count)
-
-    return _exit_code_for_record(updated)
+        try:
+            with contextlib.suppress(asyncio.CancelledError):
+                await heartbeat_task
+        finally:
+            await queue.get_queue_backend().null_heartbeats([claimed.id], expected_retry_count=expected_retry_count)
 
 
 async def _execute_claimed_record_threaded(
@@ -325,31 +418,25 @@ async def _execute_claimed_record_threaded(
         raise
 
     claim_lost_task = asyncio.create_task(claim_lost_event.wait())
-    execution_task = asyncio.create_task(queue.execute_record(claimed, include_resident_only=False))
     try:
-        _done, _pending = await asyncio.wait({claim_lost_task, execution_task}, return_when=asyncio.FIRST_COMPLETED)
-        if claim_lost_event.is_set():
-            if not execution_task.done():
-                execution_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await execution_task
-            await queue.publish_claim_lost(claimed, phase="heartbeat", expected_retry_count=expected_retry_count)
-            return TaskExitCode.CLAIM_LOST
-        updated = await execution_task
-    except asyncio.CancelledError:
-        execution_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await execution_task
-        raise
+        return await _await_execution_with_loss_watch(
+            queue,
+            claimed,
+            expected_retry_count=expected_retry_count,
+            loss_task=claim_lost_task,
+            claim_was_lost=lambda _done: claim_lost_event.is_set(),
+        )
     finally:
         stop_event.set()
-        await asyncio.to_thread(thread.join, max(5.0, interval + 1.0))
-        claim_lost_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await claim_lost_task
-        await queue.get_queue_backend().null_heartbeats([claimed.id], expected_retry_count=expected_retry_count)
-
-    return _exit_code_for_record(updated)
+        try:
+            await asyncio.to_thread(thread.join, max(5.0, interval + 1.0))
+        finally:
+            claim_lost_task.cancel()
+            try:
+                with contextlib.suppress(asyncio.CancelledError):
+                    await claim_lost_task
+            finally:
+                await queue.get_queue_backend().null_heartbeats([claimed.id], expected_retry_count=expected_retry_count)
 
 
 def _run_consumer_heartbeat_thread(
@@ -395,13 +482,17 @@ async def _heartbeat_loop(
     while True:
         await asyncio.sleep(interval)
         detail = beat_sink.peek_detail()
-        result = await queue.get_queue_backend().touch_heartbeats([
-            HeartbeatTouch(
-                task_id=task_id,
-                expected_retry_count=expected_retry_count,
-                metadata_patch={"progress_detail": detail} if detail else None,
-            )
-        ])
+        try:
+            result = await queue.get_queue_backend().touch_heartbeats([
+                HeartbeatTouch(
+                    task_id=task_id,
+                    expected_retry_count=expected_retry_count,
+                    metadata_patch={"progress_detail": detail} if detail else None,
+                )
+            ])
+        except Exception:
+            logger.warning("Consumer heartbeat touch failed", exc_info=True)
+            continue
         if task_id not in result.touched_task_ids:
             return False
         beat_sink.clear_detail()
@@ -419,7 +510,11 @@ async def _provide_service(
         yield service
         return
 
-    factory = service_factory or _load_config_factory(env)
+    if service_factory is not None:
+        factory: "ServiceFactory | None" = service_factory
+    else:
+        import_path = env.get(CONFIG_FACTORY_ENV)
+        factory = _import_factory(import_path) if import_path else None
     if factory is not None:
         provided = factory()
         if isinstance(provided, QueueConfig):
@@ -448,17 +543,6 @@ def _requires_config_factory(
     return config is None and service is None and service_factory is None
 
 
-def _has_config_factory(env: "Mapping[str, str]") -> "bool":
-    return bool(env.get(CONFIG_FACTORY_ENV))
-
-
-def _load_config_factory(env: "Mapping[str, str]") -> "ServiceFactory | None":
-    import_path = env.get(CONFIG_FACTORY_ENV)
-    if not import_path:
-        return None
-    return _import_factory(import_path)
-
-
 def _import_factory(import_path: "str") -> "ServiceFactory":
     module_path, separator, attribute = import_path.partition(":")
     if not separator:
@@ -472,26 +556,24 @@ def _import_factory(import_path: "str") -> "ServiceFactory":
 
 
 def _load_configured_task_modules(
-    config: "QueueConfig", env: "Mapping[str, str]", *, override: "str | None" = None
+    config: "QueueConfig", env: "Mapping[str, str]", *, override: "str | None" = None, force_reload: "bool" = True
 ) -> "None":
     modules = list(config.task_modules)
     extra = override if override is not None else env.get(_env_name(config, "TASK_MODULES"))
     if extra:
         modules.extend(module.strip() for module in extra.split(",") if module.strip())
     if modules:
-        load_task_modules(tuple(modules), force_reload=True)
+        load_task_modules(tuple(modules), force_reload=force_reload)
 
 
-def _env_name(config: "QueueConfig | None", suffix: "str") -> "str":
-    if suffix == _TASK_ID_ENV_SUFFIX:
+def _env_name(config: "QueueConfig", suffix: "str") -> "str":
+    if suffix == "TASK_ID":
         return TASK_ID_ENV
-    raw_config = config.execution_backend if config is not None else None
-    env_name = getattr(raw_config, "env_name", None)
-    if callable(env_name):
-        return str(env_name(suffix, namespace=cast("QueueConfig", config).names))
-    if config is not None:
-        return config.names.environment(suffix.lower())
-    return f"QUEUES_{suffix}"
+    for candidate in (config.execution_backend, *config.resolved_execution_backends().values()):
+        env_name = getattr(candidate, "env_name", None)
+        if callable(env_name):
+            return str(env_name(suffix, namespace=config.names))
+    return config.names.environment(suffix.lower())
 
 
 def _runtime_logger(*, config: "QueueConfig | None" = None, service: "QueueService | None" = None) -> "logging.Logger":
@@ -499,3 +581,7 @@ def _runtime_logger(*, config: "QueueConfig | None" = None, service: "QueueServi
     if resolved_config is None:
         return logger
     return logging.getLogger(resolved_config.names.logger("consumer"))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

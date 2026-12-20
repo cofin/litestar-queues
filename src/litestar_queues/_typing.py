@@ -4,13 +4,33 @@ Application and public helper code should import these names from
 ``litestar_queues.typing`` instead of this private module.
 """
 
+import sys
 from importlib import import_module
+from importlib.machinery import PathFinder
 from importlib.util import find_spec
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Self, TypeVar, cast
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
+
+    OPENTELEMETRY_INSTALLED: bool
+    OtelMeter: Any
+    OtelSpan: Any
+    OtelSpanKind: Any
+    OtelStatus: Any
+    OtelStatusCode: Any
+    OtelTracer: Any
+    PrometheusCounter: Any
+    PrometheusGauge: Any
+    PrometheusHistogram: Any
+    otel_context: Any
+    otel_metrics: Any
+    otel_propagate: Any
+    otel_trace: Any
+
+    def prometheus_default_registry() -> Any: ...
+
 
 __all__ = (
     "ASYNCAPI_INSTALLED",
@@ -34,10 +54,27 @@ __all__ = (
 )
 
 ASYNCAPI_INSTALLED = find_spec("litestar_asyncapi") is not None
-OPENTELEMETRY_INSTALLED = find_spec("opentelemetry") is not None
 PROMETHEUS_INSTALLED = find_spec("prometheus_client") is not None
 
 _AsyncAPITargetT = TypeVar("_AsyncAPITargetT")
+_OTEL_EXPORTS = frozenset({
+    "OtelMeter",
+    "OtelSpan",
+    "OtelSpanKind",
+    "OtelStatus",
+    "OtelStatusCode",
+    "OtelTracer",
+    "otel_context",
+    "otel_metrics",
+    "otel_propagate",
+    "otel_trace",
+})
+_PROMETHEUS_EXPORTS = frozenset({
+    "PrometheusCounter",
+    "PrometheusGauge",
+    "PrometheusHistogram",
+    "prometheus_default_registry",
+})
 
 
 def _identity_decorator(obj: "_AsyncAPITargetT") -> "_AsyncAPITargetT":
@@ -220,46 +257,6 @@ class _PropagateModule:
         return None
 
 
-otel_context: Any
-otel_metrics: Any
-otel_propagate: Any
-otel_trace: Any
-OtelMeter: Any
-OtelSpan: Any
-OtelSpanKind: Any
-OtelStatus: Any
-OtelStatusCode: Any
-OtelTracer: Any
-
-try:
-    _otel_context_module = import_module("opentelemetry.context")
-    _otel_metrics_module = import_module("opentelemetry.metrics")
-    _otel_propagate_module = import_module("opentelemetry.propagate")
-    _otel_trace_module = import_module("opentelemetry.trace")
-except ImportError:
-    otel_context = _ContextModule()
-    otel_metrics = _MetricsModule()
-    otel_propagate = _PropagateModule()
-    otel_trace = _TraceModule()
-    OtelMeter = _FallbackMeter
-    OtelSpan = _FallbackSpan
-    OtelSpanKind = _FallbackSpanKind
-    OtelStatus = _FallbackStatus
-    OtelStatusCode = _FallbackStatusCode
-    OtelTracer = _FallbackTracer
-else:
-    otel_context = _otel_context_module
-    otel_metrics = _otel_metrics_module
-    otel_propagate = _otel_propagate_module
-    otel_trace = _otel_trace_module
-    OtelMeter = _otel_metrics_module.Meter
-    OtelSpan = _otel_trace_module.Span
-    OtelSpanKind = _otel_trace_module.SpanKind
-    OtelStatus = _otel_trace_module.Status
-    OtelStatusCode = _otel_trace_module.StatusCode
-    OtelTracer = _otel_trace_module.Tracer
-
-
 class _PrometheusMetric:
     __slots__ = ()
 
@@ -310,35 +307,100 @@ class _FallbackHistogram(_PrometheusMetric):
     __slots__ = ()
 
 
-PrometheusCounter: Any
-PrometheusGauge: Any
-PrometheusHistogram: Any
+def _is_opentelemetry_installed() -> "bool":
+    if "opentelemetry.trace" in sys.modules:
+        return sys.modules["opentelemetry.trace"] is not None
+    try:
+        parent_spec = find_spec("opentelemetry")
+    except (ModuleNotFoundError, ValueError):
+        return False
+    if parent_spec is None or not parent_spec.submodule_search_locations:
+        return False
+    return PathFinder.find_spec("trace", list(parent_spec.submodule_search_locations)) is not None
 
-try:
-    _prometheus_client_module = import_module("prometheus_client")
-except ImportError:
-    PrometheusCounter = _FallbackCounter
-    PrometheusGauge = _FallbackGauge
-    PrometheusHistogram = _FallbackHistogram
+
+def _load_otel_exports() -> "dict[str, Any]":
+    try:
+        context_module = import_module("opentelemetry.context")
+        metrics_module = import_module("opentelemetry.metrics")
+        propagate_module = import_module("opentelemetry.propagate")
+        trace_module = import_module("opentelemetry.trace")
+    except ImportError:
+        return {
+            "OtelMeter": _FallbackMeter,
+            "OtelSpan": _FallbackSpan,
+            "OtelSpanKind": _FallbackSpanKind,
+            "OtelStatus": _FallbackStatus,
+            "OtelStatusCode": _FallbackStatusCode,
+            "OtelTracer": _FallbackTracer,
+            "otel_context": _ContextModule(),
+            "otel_metrics": _MetricsModule(),
+            "otel_propagate": _PropagateModule(),
+            "otel_trace": _TraceModule(),
+        }
+    return {
+        "OtelMeter": metrics_module.Meter,
+        "OtelSpan": trace_module.Span,
+        "OtelSpanKind": trace_module.SpanKind,
+        "OtelStatus": trace_module.Status,
+        "OtelStatusCode": trace_module.StatusCode,
+        "OtelTracer": trace_module.Tracer,
+        "otel_context": context_module,
+        "otel_metrics": metrics_module,
+        "otel_propagate": propagate_module,
+        "otel_trace": trace_module,
+    }
+
+
+def _fallback_prometheus_default_registry() -> "Any":
+    """Return the default Prometheus registry.
+
+    Returns:
+        ``None`` when ``prometheus_client`` is not installed.
+    """
+    return None
+
+
+def _load_prometheus_exports() -> "dict[str, Any]":
+    try:
+        prometheus_module = import_module("prometheus_client")
+    except ImportError:
+        return {
+            "PrometheusCounter": _FallbackCounter,
+            "PrometheusGauge": _FallbackGauge,
+            "PrometheusHistogram": _FallbackHistogram,
+            "prometheus_default_registry": _fallback_prometheus_default_registry,
+        }
 
     def prometheus_default_registry() -> "Any":
-        """Return the default Prometheus registry.
+        """Return the default Prometheus registry."""
+        return prometheus_module.REGISTRY
 
-        Returns:
-            ``None`` when ``prometheus_client`` is not installed.
-        """
-        return None
+    return {
+        "PrometheusCounter": prometheus_module.Counter,
+        "PrometheusGauge": prometheus_module.Gauge,
+        "PrometheusHistogram": prometheus_module.Histogram,
+        "prometheus_default_registry": prometheus_default_registry,
+    }
 
-else:
-    PrometheusCounter = _prometheus_client_module.Counter
-    PrometheusGauge = _prometheus_client_module.Gauge
-    PrometheusHistogram = _prometheus_client_module.Histogram
 
-    def prometheus_default_registry() -> "Any":
-        """Return the default Prometheus registry.
+def __getattr__(name: "str") -> "Any":
+    if name == "OPENTELEMETRY_INSTALLED":
+        value = _is_opentelemetry_installed()
+        globals()[name] = value
+        return value
+    if name in _OTEL_EXPORTS:
+        exports = _load_otel_exports()
+        globals().update(exports)
+        return exports[name]
+    if name in _PROMETHEUS_EXPORTS:
+        exports = _load_prometheus_exports()
+        globals().update(exports)
+        return exports[name]
+    msg = f"module {__name__!r} has no attribute {name!r}"
+    raise AttributeError(msg)
 
-        Returns:
-            The process-wide ``prometheus_client`` registry that Litestar's
-            ``PrometheusController`` scrapes.
-        """
-        return _prometheus_client_module.REGISTRY
+
+def __dir__() -> "list[str]":
+    """Include lazily resolved exports in ``dir()``."""
+    return sorted({*globals(), *__all__})

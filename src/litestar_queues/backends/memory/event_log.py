@@ -3,7 +3,7 @@
 import asyncio
 from typing import TYPE_CHECKING
 
-from litestar_queues.events._log_records import event_log_record_from_event
+from litestar_queues.events._log_records import event_log_record_from_event, require_identical_event
 from litestar_queues.events.history import event_extra_filter_matches, validate_event_extra_filter
 from litestar_queues.events.query import (
     match_event_record,
@@ -35,9 +35,18 @@ class InMemoryQueueEventLog:
         self._lock = asyncio.Lock()
 
     async def publish_event(self, event: "QueueEvent") -> "None":
-        """Append an event history record and prune the oldest records."""
+        """Append an immutable event history record and prune the oldest records.
+
+        Raises:
+            QueueConfigurationError: If an existing record shares ``event.id``
+                with differing field values (excluding ``created_at``).
+        """
         record = event_log_record_from_event(event, extra_columns=self._config.extra_columns)
         async with self._lock:
+            existing = next((item for item in self._records if item.event_id == record.event_id), None)
+            if existing is not None:
+                require_identical_event(existing, record)
+                return
             self._records.append(record)
             overflow = len(self._records) - self._config.memory_capacity
             if overflow > 0:

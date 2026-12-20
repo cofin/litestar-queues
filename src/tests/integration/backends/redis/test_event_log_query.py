@@ -160,3 +160,16 @@ async def test_exclude_implements_first_match_wins(redis_backend: "RedisQueueBac
 
     assert deleted == 1
     assert [record.event_id for record in remaining.items] == ["a"]
+
+
+async def test_cleanup_events_empty_exclude_and_tie_break_across_batch_boundary(
+    redis_backend: "RedisQueueBackend",
+) -> None:
+    log = await _log(redis_backend, *[_event(f"ev-{64 - index:03d}", offset=0) for index in range(65)])
+    cutoff = BASE + timedelta(hours=1)
+
+    assert await log.cleanup_events(before=cutoff, exclude=(QueueEventQuery(),)) == 0
+    assert await log.cleanup_events(before=cutoff, limit=1) == 1
+    remaining = await log.query_events()
+    assert remaining.total == 64
+    assert "ev-000" not in {record.event_id for record in remaining.items}

@@ -3,7 +3,7 @@
 from collections.abc import Mapping
 from typing import Any, ClassVar
 
-from sqlspec.utils.serializers import from_json
+from sqlspec.utils.serializers import from_json, to_json
 
 from litestar_queues.backends.sqlspec.stores._dialects import PostgresQueueStore
 
@@ -30,10 +30,9 @@ class AsyncpgQueueStore(PostgresQueueStore):
             column, or a JSON ``str`` otherwise.
         """
         normalized = list(value) if isinstance(value, tuple) else value
-        serialized = self._serialize_json(normalized)
         if canonical in self._native_json_columns and self._json_codecs_enabled():
-            return serialized.encode("utf-8")
-        return serialized
+            return to_json(normalized, as_bytes=True)
+        return self._serialize_json(normalized)
 
     def deserialize_json(self, canonical: "str", value: "Any") -> "Any":
         """Deserialize JSON column values returned by asyncpg.

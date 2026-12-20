@@ -17,8 +17,10 @@ Workers claim due `pending` and `scheduled` records from the storage backend, ma
 | Placement | Owner Process | Scaling Multiplier | Recommended Use Case |
 | :--- | :--- | :--- | :--- |
 | `"server"` (default) | Litestar CLI server lifespan (`litestar run`) | `1` supervised worker subprocess per `litestar run` invocation | Local development and single-node deployments using `litestar run --workers N` |
-| `"asgi"` | Application ASGI lifespan | `1` in-process worker per ASGI web worker (`N` web workers = `N` queue workers) | Direct `uvicorn`/`granian` multi-worker deployments or `InMemoryQueueBackend` single-process apps |
+| `"asgi"` | Application ASGI lifespan | `1` in-process worker per ASGI web worker (`N` web workers = `N` queue workers) | Direct multi-worker ASGI servers or `InMemoryQueueBackend` single-process apps |
 | `"external"` | None started inside the web server | Scaled independently via `litestar queues run` or serverless transports | Production deployments separating web traffic from worker pods, or scale-to-zero Cloud Tasks / Cloud Run Jobs |
+
+When `QueueConfig.worker` is omitted, `QueueConfig` picks `"external"` for `"immediate"` and self-scheduling execution backends, `"asgi"` for `queue_backend="memory"`, and `"server"` otherwise. Under `placement="server"`, ASGI web workers skip schedule initialization because the supervised server worker owns startup schedule sync.
 
 ## Standalone CLI Entrypoint & App Lifespan Parity
 
@@ -29,8 +31,10 @@ Entering the application lifespan makes shared startup resources (database pools
 ## Concurrency & Per-Queue Caps
 
 - **Global Concurrency (`max_concurrency: int = 1`)**: Maximum number of tasks executing concurrently inside one worker instance.
-- **Per-Queue Caps (`queue_concurrency: Mapping[str, int]`)**: Optional dictionary capping how many concurrent slots a specific logical queue may consume on that worker. Each entry must satisfy `1 <= cap <= max_concurrency`.
+- **Per-Queue Caps (`queue_concurrency: Mapping[str, int]`)**: Optional dictionary capping how many concurrent slots a specific logical queue may consume on that worker. Each entry must be a positive finite number. When `WorkerConfig.queues` is non-empty, every key in `queue_concurrency` must appear in `WorkerConfig.queues`.
 - **Claim Batch Size (`batch_size: int = 10`)**: Maximum records claimed in a single storage round-trip, automatically bounded by available global and per-queue concurrency slots.
+
+Workers skip external execution reconciliation (and its `external_reconcile` maintenance lock) when no configured execution backend is external.
 
 ## Adaptive Polling & Push Wakeups
 

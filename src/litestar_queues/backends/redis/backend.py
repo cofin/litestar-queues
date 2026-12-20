@@ -7,8 +7,6 @@ backend inherits from this class and only swaps the client factory and
 """
 
 import asyncio
-import inspect
-import json
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, ClassVar, cast
@@ -18,6 +16,7 @@ from litestar_queues.backends._notification_wait import PendingNativeRead
 from litestar_queues.backends.base import (
     EXTERNAL_DISPATCH_RESERVATION_PREFIX,
     STALE_HEARTBEAT_ERROR,
+    VALID_TASK_STATUSES,
     BaseQueueBackend,
     DispatchRepairCandidates,
     attempts_consumed,
@@ -29,6 +28,18 @@ from litestar_queues.backends.base import (
     stale_requeue_error,
     stale_requeue_priority,
 )
+from litestar_queues.backends.redis._codec import await_if_needed as _await_if_needed
+from litestar_queues.backends.redis._codec import decode as _decode
+from litestar_queues.backends.redis._codec import decode_flat_mapping as _decode_flat_mapping
+from litestar_queues.backends.redis._codec import decode_json as _decode_json
+from litestar_queues.backends.redis._codec import decode_mapping as _decode_mapping
+from litestar_queues.backends.redis._codec import encode_json as _encode_json
+from litestar_queues.backends.redis._codec import eval_script as _eval_script
+from litestar_queues.backends.redis._codec import eval_script_pipeline as _eval_script_pipeline
+from litestar_queues.backends.redis._codec import eval_script_raw as _eval_script_raw
+from litestar_queues.backends.redis._codec import execute_pipeline as _execute_pipeline
+from litestar_queues.backends.redis._codec import load_script as _load_script
+from litestar_queues.backends.redis._codec import serialize_datetime as _serialize_datetime
 from litestar_queues.backends.redis.config import RedisBackendConfig as _RedisBackendConfig
 from litestar_queues.backends.redis.event_log import RedisQueueEventLog, hashed_index_value
 from litestar_queues.exceptions import QueueConfigurationError
@@ -42,11 +53,12 @@ from litestar_queues.models import (
     TaskReservation,
     TaskStatus,
 )
+from litestar_queues.models import _ensure_utc_datetime as _as_utc
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping, Sequence
 
-    from litestar_queues.backends._protocol import ClientLike, PipelineLike, PubSubLike
+    from litestar_queues.backends._protocol import ClientLike, PubSubLike
     from litestar_queues.config import QueueConfig
     from litestar_queues.events import EventHistoryConfig
     from litestar_queues.models import HeartbeatTouch, TaskRequest
@@ -54,14 +66,20 @@ if TYPE_CHECKING:
 __all__ = ("RedisQueueBackend",)
 
 _DUE_STATUSES = {"pending", "scheduled"}
-_STATUS_VALUES = {"cancelled", "completed", "expired", "failed", "pending", "running", "scheduled"}
 _TERMINAL_STATUSES = {"cancelled", "completed", "expired", "failed"}
 _MAINTENANCE_INDEX_VERSION = "3"
 _CLAIMED_OUTCOME = 1
 _EXPIRED_OUTCOME = 2
-_LIST_HMGET_FIELDS = ("id", "task_name", "key", "created_score", "created_at")
+_LIST_HMGET_FIELDS = ["id", "task_name", "key", "created_score", "created_at"]
 _LIST_HMGET_BATCH_SIZE = 500
-_DISPATCH_REPAIR_INDEX_SCRIPT = """
+_TASK_AVAILABLE_PAYLOAD = _encode_json({"event": "task_available"})
+_PRIORITY_STRIDE = 1e13
+_MIN_DATETIME = datetime(1, 1, 1, tzinfo=UTC)
+_ENQUEUE_KEYED_MAX_ATTEMPTS = 3
+_CANCEL_MAX_ATTEMPTS = 3
+_KEYED_OUTCOME_RECORD_INDEX = 2
+
+_REPAIR_INDEX_LUA = """
 local function remove_dispatch_repair(hkey, task_id)
     local index_key = redis.call('HGET', hkey, 'repair_index_key')
     if index_key and index_key ~= '' then
@@ -87,7 +105,11 @@ local function sync_dispatch_repair(hkey, task_id, registry, previous_key)
         redis.call('ZREM', index_key, task_id)
     end
 end
+"""
 
+_TERMINAL_HELPERS_LUA = (
+    _REPAIR_INDEX_LUA
+    + """
 local function delete_terminal_entry(prefix, task_id)
     local hkey = prefix .. ':task:' .. task_id
     local meta_key = prefix .. ':terminal_meta'
@@ -155,16 +177,16 @@ local function delete_terminal_entry(prefix, task_id)
 end
 
 local function record_terminal_meta(prefix, hkey, task_id, status, completed_score, ttl_ms)
-    local meta_key = prefix .. ':terminal_meta'
-    local meta = {
-        status = status,
-        queue_index_key = redis.call('HGET', hkey, 'queue_index_key') or '',
-        key = redis.call('HGET', hkey, 'key') or '',
-    }
-    redis.call('HSET', meta_key, task_id, cjson.encode(meta))
     redis.call('ZADD', prefix .. ':maintenance:terminal', completed_score, task_id)
     local ttl = tonumber(ttl_ms) or 0
     if ttl > 0 then
+        local meta_key = prefix .. ':terminal_meta'
+        local meta = {
+            status = status,
+            queue_index_key = redis.call('HGET', hkey, 'queue_index_key') or '',
+            key = redis.call('HGET', hkey, 'key') or '',
+        }
+        redis.call('HSET', meta_key, task_id, cjson.encode(meta))
         redis.call('PEXPIRE', hkey, ttl)
         local cutoff = (tonumber(completed_score) or 0) - ttl
         local expired_ids = redis.call(
@@ -184,6 +206,8 @@ local function clear_terminal_meta(prefix, hkey, task_id)
     redis.call('ZREM', prefix .. ':maintenance:terminal', task_id)
 end
 """
+)
+
 _DISPATCH_REPAIR_CANDIDATES_SCRIPT = """
 local prefix = ARGV[1]
 local backend = ARGV[2]
@@ -212,6 +236,7 @@ for _, id in ipairs(ids) do
 end
 return {#ids, records}
 """
+
 _RESERVE_SCHEDULED_EXECUTION_REF_SCRIPT = """
 local hkey = KEYS[1]
 local status = redis.call('HGET', hkey, 'status')
@@ -230,7 +255,110 @@ else
 end
 return redis.call('HGETALL', hkey)
 """
+
 _TOUCH_HEARTBEAT_SCRIPT = """
+local function skip_ws(s, i, n)
+    while i <= n do
+        local b = string.byte(s, i)
+        if b == 32 or b == 9 or b == 10 or b == 13 then
+            i = i + 1
+        else
+            break
+        end
+    end
+    return i
+end
+
+local function read_string(s, i, n)
+    if i > n or string.byte(s, i) ~= 34 then return nil, i end
+    local j = i + 1
+    while j <= n do
+        local b = string.byte(s, j)
+        if b == 92 then
+            j = j + 2
+        elseif b == 34 then
+            return string.sub(s, i, j), j + 1
+        else
+            j = j + 1
+        end
+    end
+    return nil, i
+end
+
+local function read_value(s, i, n)
+    if i > n then return nil, i end
+    local b = string.byte(s, i)
+    if b == 34 then
+        return read_string(s, i, n)
+    elseif b == 123 or b == 91 then
+        local depth = 1
+        local j = i + 1
+        while j <= n and depth > 0 do
+            local c = string.byte(s, j)
+            if c == 34 then
+                local raw_str, next_j = read_string(s, j, n)
+                if not raw_str then return nil, i end
+                j = next_j
+            else
+                if c == 123 or c == 91 then
+                    depth = depth + 1
+                elseif c == 125 or c == 93 then
+                    depth = depth - 1
+                end
+                j = j + 1
+            end
+        end
+        if depth ~= 0 then return nil, i end
+        return string.sub(s, i, j - 1), j
+    end
+    local j = i
+    while j <= n do
+        local c = string.byte(s, j)
+        if c == 44 or c == 125 or c == 32 or c == 9 or c == 10 or c == 13 then
+            break
+        end
+        j = j + 1
+    end
+    if j == i then return nil, i end
+    return string.sub(s, i, j - 1), j
+end
+
+local function parse_object_entries(s)
+    if not s or s == '' then return {} end
+    local n = #s
+    local i = skip_ws(s, 1, n)
+    if i > n or string.byte(s, i) ~= 123 then return nil end
+    local decoded_ok, decoded = pcall(cjson.decode, s)
+    if not decoded_ok or type(decoded) ~= 'table' then return nil end
+    i = skip_ws(s, i + 1, n)
+    local entries = {}
+    if i <= n and string.byte(s, i) == 125 then
+        return entries
+    end
+    while i <= n do
+        local raw_key, next_i = read_string(s, i, n)
+        if not raw_key then return nil end
+        local ok, key = pcall(cjson.decode, raw_key)
+        if not ok or type(key) ~= 'string' then return nil end
+        i = skip_ws(s, next_i, n)
+        if i > n or string.byte(s, i) ~= 58 then return nil end
+        i = skip_ws(s, i + 1, n)
+        local raw_val, after_val = read_value(s, i, n)
+        if not raw_val then return nil end
+        entries[key] = {raw_key, raw_val}
+        i = skip_ws(s, after_val, n)
+        local b = string.byte(s, i)
+        if b == 44 then
+            i = skip_ws(s, i + 1, n)
+        elseif b == 125 then
+            return entries
+        else
+            return nil
+        end
+    end
+    return nil
+end
+
 local status = redis.call('HGET', KEYS[1], 'status')
 if status ~= 'running' then
     return 0
@@ -251,22 +379,25 @@ local prefix = ARGV[5]
 local task_id = ARGV[6]
 if metadata_patch_json ~= '' then
     local metadata_json = redis.call('HGET', KEYS[1], 'metadata')
-    local metadata = {}
-    if metadata_json and metadata_json ~= '' then
-        local ok, decoded = pcall(cjson.decode, metadata_json)
-        if ok and type(decoded) == 'table' then
-            metadata = decoded
+    local entries = parse_object_entries(metadata_json) or {}
+    local patch_entries = parse_object_entries(metadata_patch_json)
+    if patch_entries then
+        for key, pair in pairs(patch_entries) do
+            entries[key] = pair
         end
     end
-
-    local ok_patch, metadata_patch = pcall(cjson.decode, metadata_patch_json)
-    if ok_patch and type(metadata_patch) == 'table' then
-        for key, value in pairs(metadata_patch) do
-            metadata[key] = value
-        end
+    local keys = {}
+    for key in pairs(entries) do
+        keys[#keys + 1] = key
+    end
+    table.sort(keys)
+    local parts = {}
+    for _, key in ipairs(keys) do
+        local pair = entries[key]
+        parts[#parts + 1] = pair[1] .. ':' .. pair[2]
     end
     redis.call('HSET', KEYS[1], 'heartbeat_at', heartbeat_at, 'heartbeat_score', heartbeat_score,
-        'metadata', cjson.encode(metadata))
+        'metadata', '{' .. table.concat(parts, ',') .. '}')
 else
     redis.call('HSET', KEYS[1], 'heartbeat_at', heartbeat_at, 'heartbeat_score', heartbeat_score)
 end
@@ -274,8 +405,9 @@ redis.call('ZADD', prefix .. ':maintenance:running', heartbeat_score, task_id)
 
 return 1
 """
+
 _CLAIM_SCRIPT = (
-    _DISPATCH_REPAIR_INDEX_SCRIPT
+    _TERMINAL_HELPERS_LUA
     + """
 local ready = KEYS[1]
 local scheduled = KEYS[2]
@@ -288,9 +420,10 @@ local window = tonumber(ARGV[6])
 
 local reservation_prefix = ARGV[7]
 local terminal_ttl_ms = tonumber(ARGV[8]) or 0
-local ncaps = tonumber(ARGV[9])
+local completion_channel = ARGV[9]
+local ncaps = tonumber(ARGV[10])
 local caps = {}
-local idx = 10
+local idx = 11
 for _ = 1, ncaps do
     caps[ARGV[idx]] = tonumber(ARGV[idx + 1])
     idx = idx + 2
@@ -303,47 +436,71 @@ for i = idx, #ARGV do
 end
 
 local expired = {}
-local due = redis.call('ZRANGEBYSCORE', scheduled, '-inf', now_ms)
-for _, id in ipairs(due) do
-    local hkey = prefix .. ':task:' .. id
-    local status = redis.call('HGET', hkey, 'status')
-    local eb = redis.call('HGET', hkey, 'execution_backend')
-    local q = redis.call('HGET', hkey, 'queue')
-    local execution_ref = redis.call('HGET', hkey, 'execution_ref')
-    local eb_ok = (eb_filter == '' or eb == eb_filter)
-    local q_ok = (not has_queue_filter or queue_filter[q] == true)
-    local reservation_active = execution_ref and string.sub(execution_ref, 1, string.len(reservation_prefix)) == reservation_prefix
-    local unreserved = not reservation_active
-    if (status == 'scheduled' or status == 'pending') and eb_ok and q_ok and unreserved then
-        local expires_score = tonumber(redis.call('HGET', hkey, 'expires_score')) or 0
-        if expires_score > 0 and expires_score <= now_ms then
-            redis.call('HSET', hkey, 'status', 'expired', 'completed_at', now_iso,
-                'completed_score', now_ms, 'heartbeat_at', '', 'heartbeat_score', '0')
-            redis.call('SREM', prefix .. ':status:' .. status, id)
-            redis.call('SADD', prefix .. ':status:expired', id)
-            redis.call('ZREM', ready, id)
-            redis.call('ZREM', prefix .. ':maintenance:running', id)
-            redis.call('ZREM', prefix .. ':maintenance:external', id)
-            remove_dispatch_repair(hkey, id)
-            redis.call('ZREM', prefix .. ':maintenance:expiry', id)
-            record_terminal_meta(prefix, hkey, id, 'expired', now_ms, terminal_ttl_ms)
-            redis.call('PUBLISH', prefix .. ':completions', id)
-            expired[#expired + 1] = id
-        else
-            local ready_score = redis.call('HGET', hkey, 'ready_score')
-            if ready_score then
-                redis.call('ZADD', ready, ready_score, id)
+local due_limit = math.max(window * 8, 512)
+local res_prefix_len = string.len(reservation_prefix)
+local due_start = 0
+local due_processed = 0
+while due_processed < due_limit do
+    local due = redis.call('ZRANGEBYSCORE', scheduled, '-inf', now_ms, 'LIMIT', due_start, due_limit)
+    if #due == 0 then break end
+    local scanned = #due
+    local removed = 0
+    for _, id in ipairs(due) do
+        if due_processed >= due_limit then break end
+        local hkey = prefix .. ':task:' .. id
+        local fields = redis.call('HMGET', hkey, 'status', 'execution_backend', 'queue', 'execution_ref',
+            'expires_score', 'ready_score')
+        local status = fields[1]
+        local eb = fields[2]
+        local q = fields[3]
+        local execution_ref = fields[4]
+        local eb_ok = (eb_filter == '' or eb == eb_filter)
+        local q_ok = (not has_queue_filter or queue_filter[q] == true)
+        local reservation_active = execution_ref and string.sub(execution_ref, 1, res_prefix_len) == reservation_prefix
+        local unreserved = not reservation_active
+        if (status == 'scheduled' or status == 'pending') and eb_ok and q_ok and unreserved then
+            local expires_score = tonumber(fields[5]) or 0
+            if expires_score > 0 and expires_score <= now_ms then
+                if not execution_ref or execution_ref == '' then
+                    redis.call('HSET', hkey, 'status', 'expired', 'completed_at', now_iso,
+                        'completed_score', now_ms, 'heartbeat_at', '', 'heartbeat_score', '0')
+                    redis.call('SREM', prefix .. ':status:' .. status, id)
+                    redis.call('SADD', prefix .. ':status:expired', id)
+                    redis.call('ZREM', ready, id)
+                    redis.call('ZREM', prefix .. ':maintenance:running', id)
+                    redis.call('ZREM', prefix .. ':maintenance:external', id)
+                    remove_dispatch_repair(hkey, id)
+                    redis.call('ZREM', prefix .. ':maintenance:expiry', id)
+                    record_terminal_meta(prefix, hkey, id, 'expired', now_ms, terminal_ttl_ms)
+                    if completion_channel ~= '' then
+                        redis.call('PUBLISH', completion_channel, id)
+                    end
+                    expired[#expired + 1] = id
+                    redis.call('ZREM', scheduled, id)
+                    removed = removed + 1
+                    due_processed = due_processed + 1
+                end
+            else
+                local ready_score = fields[6]
+                if ready_score then
+                    redis.call('ZADD', ready, ready_score, id)
+                end
+                if status == 'scheduled' then
+                    redis.call('SREM', prefix .. ':status:scheduled', id)
+                    redis.call('SADD', prefix .. ':status:pending', id)
+                    redis.call('HSET', hkey, 'status', 'pending')
+                end
+                redis.call('ZREM', scheduled, id)
+                removed = removed + 1
+                due_processed = due_processed + 1
             end
-            if status == 'scheduled' then
-                redis.call('SREM', prefix .. ':status:scheduled', id)
-                redis.call('SADD', prefix .. ':status:pending', id)
-                redis.call('HSET', hkey, 'status', 'pending')
-            end
+        elseif status ~= 'scheduled' and status ~= 'pending' then
+            redis.call('ZREM', scheduled, id)
+            removed = removed + 1
         end
-        redis.call('ZREM', scheduled, id)
-    elseif status ~= 'scheduled' and status ~= 'pending' then
-        redis.call('ZREM', scheduled, id)
     end
+    if scanned < due_limit then break end
+    due_start = due_start + scanned - removed
 end
 
 local claimed = {}
@@ -356,35 +513,42 @@ while #claimed < limit do
     for _, id in ipairs(candidates) do
         if #claimed >= limit then break end
         local hkey = prefix .. ':task:' .. id
-        local status = redis.call('HGET', hkey, 'status')
+        local fields = redis.call('HMGET', hkey, 'status', 'execution_backend', 'queue', 'execution_ref',
+            'expires_score')
+        local status = fields[1]
         if status ~= 'pending' then
             redis.call('ZREM', ready, id)
             removed = removed + 1
         else
-            local eb = redis.call('HGET', hkey, 'execution_backend')
-            local q = redis.call('HGET', hkey, 'queue')
-            local execution_ref = redis.call('HGET', hkey, 'execution_ref')
+            local eb = fields[2]
+            local q = fields[3]
+            local execution_ref = fields[4]
             local eb_ok = (eb_filter == '' or eb == eb_filter)
             local q_ok = (not has_queue_filter or queue_filter[q] == true)
-            local reservation_active = execution_ref and string.sub(execution_ref, 1, string.len(reservation_prefix)) == reservation_prefix
+            local reservation_active = execution_ref
+                and string.sub(execution_ref, 1, res_prefix_len) == reservation_prefix
             local unreserved = not reservation_active
             if eb_ok and q_ok and unreserved then
-                local expires_score = tonumber(redis.call('HGET', hkey, 'expires_score')) or 0
+                local expires_score = tonumber(fields[5]) or 0
                 if expires_score > 0 and expires_score <= now_ms then
-                    redis.call('HSET', hkey, 'status', 'expired', 'completed_at', now_iso,
-                        'completed_score', now_ms, 'heartbeat_at', '', 'heartbeat_score', '0')
-                    redis.call('SREM', prefix .. ':status:pending', id)
-                    redis.call('SADD', prefix .. ':status:expired', id)
-                    redis.call('ZREM', ready, id)
-                    removed = removed + 1
-                    redis.call('ZREM', scheduled, id)
-                    redis.call('ZREM', prefix .. ':maintenance:running', id)
-                    redis.call('ZREM', prefix .. ':maintenance:external', id)
-                    remove_dispatch_repair(hkey, id)
-                    redis.call('ZREM', prefix .. ':maintenance:expiry', id)
-                    record_terminal_meta(prefix, hkey, id, 'expired', now_ms, terminal_ttl_ms)
-                    redis.call('PUBLISH', prefix .. ':completions', id)
-                    expired[#expired + 1] = id
+                    if not execution_ref or execution_ref == '' then
+                        redis.call('HSET', hkey, 'status', 'expired', 'completed_at', now_iso,
+                            'completed_score', now_ms, 'heartbeat_at', '', 'heartbeat_score', '0')
+                        redis.call('SREM', prefix .. ':status:pending', id)
+                        redis.call('SADD', prefix .. ':status:expired', id)
+                        redis.call('ZREM', ready, id)
+                        removed = removed + 1
+                        redis.call('ZREM', scheduled, id)
+                        redis.call('ZREM', prefix .. ':maintenance:running', id)
+                        redis.call('ZREM', prefix .. ':maintenance:external', id)
+                        remove_dispatch_repair(hkey, id)
+                        redis.call('ZREM', prefix .. ':maintenance:expiry', id)
+                        record_terminal_meta(prefix, hkey, id, 'expired', now_ms, terminal_ttl_ms)
+                        if completion_channel ~= '' then
+                            redis.call('PUBLISH', completion_channel, id)
+                        end
+                        expired[#expired + 1] = id
+                    end
                 else
                     local cap = caps[q]
                     if cap == nil or cap > 0 then
@@ -397,7 +561,11 @@ while #claimed < limit do
                         redis.call('ZADD', prefix .. ':maintenance:running', now_ms, id)
                         clear_terminal_meta(prefix, hkey, id)
                         redis.call('ZREM', prefix .. ':maintenance:expiry', id)
-                        redis.call('ZREM', prefix .. ':maintenance:external', id)
+                        if execution_ref and execution_ref ~= '' then
+                            redis.call('ZADD', prefix .. ':maintenance:external', now_ms, id)
+                        else
+                            redis.call('ZREM', prefix .. ':maintenance:external', id)
+                        end
                         remove_dispatch_repair(hkey, id)
                         claimed[#claimed + 1] = id
                         if cap ~= nil then caps[q] = cap - 1 end
@@ -418,8 +586,9 @@ end
 return outcome
 """
 )
+
 _CLAIM_TASK_SCRIPT = (
-    _DISPATCH_REPAIR_INDEX_SCRIPT
+    _TERMINAL_HELPERS_LUA
     + """
 local hkey = KEYS[1]
 local ready = KEYS[2]
@@ -432,13 +601,15 @@ local reservation_prefix = ARGV[5]
 local expected_retry = ARGV[6]
 local expected_ref = ARGV[7]
 local terminal_ttl_ms = tonumber(ARGV[8]) or 0
+local completion_channel = ARGV[9]
 
-local status = redis.call('HGET', hkey, 'status')
+local fields = redis.call('HMGET', hkey, 'status', 'execution_ref', 'retry_count', 'expires_score')
+local status = fields[1]
 if status ~= 'pending' and status ~= 'scheduled' then
     return {0}
 end
-local execution_ref = redis.call('HGET', hkey, 'execution_ref')
-if expected_retry ~= '' and redis.call('HGET', hkey, 'retry_count') ~= expected_retry then return {0} end
+local execution_ref = fields[2]
+if expected_retry ~= '' and fields[3] ~= expected_retry then return {0} end
 if expected_ref ~= '' and execution_ref ~= expected_ref then return {0} end
 if execution_ref and string.sub(execution_ref, 1, string.len(reservation_prefix)) == reservation_prefix then
     return {0}
@@ -447,7 +618,7 @@ local scheduled_score = redis.call('ZSCORE', scheduled, task_id)
 if scheduled_score and tonumber(scheduled_score) > now_ms then
     return {0}
 end
-local expires_score = tonumber(redis.call('HGET', hkey, 'expires_score')) or 0
+local expires_score = tonumber(fields[4]) or 0
 if (not execution_ref or execution_ref == '') and expires_score > 0 and expires_score <= now_ms then
     remove_dispatch_repair(hkey, task_id)
     redis.call('HSET', hkey, 'status', 'expired', 'completed_at', now_iso,
@@ -460,8 +631,10 @@ if (not execution_ref or execution_ref == '') and expires_score > 0 and expires_
     redis.call('ZREM', prefix .. ':maintenance:external', task_id)
     redis.call('ZREM', prefix .. ':maintenance:expiry', task_id)
     record_terminal_meta(prefix, hkey, task_id, 'expired', now_ms, terminal_ttl_ms)
-    redis.call('PUBLISH', prefix .. ':completions', task_id)
-    return {2}
+    if completion_channel ~= '' then
+        redis.call('PUBLISH', completion_channel, task_id)
+    end
+    return {2, redis.call('HGETALL', hkey)}
 end
 
 remove_dispatch_repair(hkey, task_id)
@@ -474,13 +647,12 @@ redis.call('ZREM', scheduled, task_id)
 redis.call('ZADD', prefix .. ':maintenance:running', now_ms, task_id)
 clear_terminal_meta(prefix, hkey, task_id)
 redis.call('ZREM', prefix .. ':maintenance:expiry', task_id)
-local execution_ref = redis.call('HGET', hkey, 'execution_ref')
 if execution_ref and execution_ref ~= '' then
     redis.call('ZADD', prefix .. ':maintenance:external', now_ms, task_id)
 else
     redis.call('ZREM', prefix .. ':maintenance:external', task_id)
 end
-return {1}
+return {1, redis.call('HGETALL', hkey)}
 """
 )
 
@@ -490,6 +662,11 @@ if status ~= 'pending' and status ~= 'scheduled' then return {0} end
 if redis.call('HGET', KEYS[1], 'retry_count') ~= ARGV[1] then return {0} end
 if redis.call('HGET', KEYS[1], 'execution_ref') ~= ARGV[2] then return {0} end
 redis.call('HSET', KEYS[1], 'execution_ref', '')
+redis.call('ZREM', KEYS[3], ARGV[3])
+local expires = tonumber(redis.call('HGET', KEYS[1], 'expires_score')) or 0
+if expires > 0 then
+    redis.call('ZADD', KEYS[2], expires, ARGV[3])
+end
 return {1}
 """
 
@@ -501,8 +678,9 @@ if redis.call('HGET', KEYS[1], 'execution_ref') ~= ARGV[2] then return {0} end
 redis.call('HSET', KEYS[1], 'execution_ref', ARGV[3])
 return {1}
 """
+
 _COMPLETE_SCRIPT = (
-    _DISPATCH_REPAIR_INDEX_SCRIPT
+    _TERMINAL_HELPERS_LUA
     + """
 local hkey = KEYS[1]
 local prefix = ARGV[1]
@@ -533,12 +711,15 @@ redis.call('SADD', prefix .. ':status:completed', task_id)
 redis.call('ZREM', prefix .. ':maintenance:running', task_id)
 redis.call('ZREM', prefix .. ':maintenance:external', task_id)
 record_terminal_meta(prefix, hkey, task_id, 'completed', completed_score, terminal_ttl_ms)
-redis.call('PUBLISH', channel, task_id)
-return {1}
+if channel ~= '' then
+    redis.call('PUBLISH', channel, task_id)
+end
+return {1, redis.call('HGETALL', hkey)}
 """
 )
+
 _FAIL_SCRIPT = (
-    _DISPATCH_REPAIR_INDEX_SCRIPT
+    _TERMINAL_HELPERS_LUA
     + """
 local hkey = KEYS[1]
 local ready = KEYS[2]
@@ -553,31 +734,40 @@ local completed_score = ARGV[8]
 local retry_at = ARGV[9]
 local retry_score = ARGV[10]
 local queued_at = ARGV[11]
-local ready_score = ARGV[12]
+local queued_ms = tonumber(ARGV[12]) or 0
 local terminal_ttl_ms = tonumber(ARGV[13]) or 0
 
-local status = redis.call('HGET', hkey, 'status')
+local fields = redis.call('HMGET', hkey, 'status', 'retry_count', 'max_retries', 'metadata', 'priority',
+    'execution_ref', 'created_score', 'expires_score')
+local status = fields[1]
 if status ~= 'running' then
     return {0, ''}
 end
-local retry_count = tonumber(redis.call('HGET', hkey, 'retry_count')) or 0
+local retry_count = tonumber(fields[2]) or 0
 if expected ~= '' and tostring(retry_count) ~= expected then
     return {0, ''}
 end
 redis.call('HSET', hkey, 'error', error)
-local max_retries = tonumber(redis.call('HGET', hkey, 'max_retries')) or 0
+local max_retries = tonumber(fields[3]) or 0
 local interruptions = 0
-local metadata_json = redis.call('HGET', hkey, 'metadata')
+local metadata_json = fields[4]
 if metadata_json and metadata_json ~= '' then
     local decoded_ok, decoded = pcall(cjson.decode, metadata_json)
     if decoded_ok and type(decoded) == 'table' and type(decoded.interruptions) == 'number' then
-        interruptions = decoded.interruptions
+        local raw_interruptions = decoded.interruptions
+        if raw_interruptions >= 0 and raw_interruptions < math.huge then
+            interruptions = math.floor(raw_interruptions)
+        end
     end
 end
-if retry == '1' and (retry_count - interruptions) < max_retries then
+if retry == '1' and math.max(0, retry_count - interruptions) < max_retries then
     local new_retry_count = retry_count + 1
+    local retry_score_num = tonumber(retry_score) or 0
+    local now_ms = tonumber(completed_score) or 0
     local retry_status = 'pending'
-    if retry_at ~= '' then retry_status = 'scheduled' end
+    if retry_at ~= '' and retry_score_num > queued_ms then retry_status = 'scheduled' end
+    local priority = tonumber(fields[5]) or 0
+    local ready_score = string.format('%.17g', (-priority) * 1e13 + queued_ms)
     redis.call('HSET', hkey, 'status', retry_status, 'retry_count', new_retry_count,
         'queued_at', queued_at, 'ready_score', ready_score, 'scheduled_at', retry_at,
         'started_at', '', 'started_score', '0', 'heartbeat_at', '', 'heartbeat_score', '0')
@@ -585,14 +775,21 @@ if retry == '1' and (retry_count - interruptions) < max_retries then
     redis.call('SADD', prefix .. ':status:' .. retry_status, task_id)
     redis.call('ZREM', prefix .. ':maintenance:running', task_id)
     clear_terminal_meta(prefix, hkey, task_id)
-    local execution_ref = redis.call('HGET', hkey, 'execution_ref')
+    local execution_ref = fields[6]
+    local expires_score = tonumber(fields[8]) or 0
     if execution_ref and execution_ref ~= '' then
-        local created_score = redis.call('HGET', hkey, 'created_score') or '0'
+        local created_score = fields[7] or '0'
         redis.call('ZADD', prefix .. ':maintenance:external', created_score, task_id)
+        redis.call('ZREM', prefix .. ':maintenance:expiry', task_id)
     else
         redis.call('ZREM', prefix .. ':maintenance:external', task_id)
+        if expires_score > 0 then
+            redis.call('ZADD', prefix .. ':maintenance:expiry', expires_score, task_id)
+        else
+            redis.call('ZREM', prefix .. ':maintenance:expiry', task_id)
+        end
     end
-    if retry_at ~= '' then
+    if retry_status == 'scheduled' or (retry_at ~= '' and retry_score_num > now_ms) then
         redis.call('ZREM', ready, task_id)
         redis.call('ZADD', KEYS[3], retry_score, task_id)
     else
@@ -600,7 +797,7 @@ if retry == '1' and (retry_count - interruptions) < max_retries then
         redis.call('ZADD', ready, ready_score, task_id)
     end
     sync_dispatch_repair(hkey, task_id, prefix .. ':maintenance:dispatch-repair:keys')
-    return {1, retry_status}
+    return {1, retry_status, redis.call('HGETALL', hkey)}
 end
 remove_dispatch_repair(hkey, task_id)
 redis.call('HSET', hkey, 'status', 'failed', 'completed_at', completed_at,
@@ -610,12 +807,15 @@ redis.call('SADD', prefix .. ':status:failed', task_id)
 redis.call('ZREM', prefix .. ':maintenance:running', task_id)
 redis.call('ZREM', prefix .. ':maintenance:external', task_id)
 record_terminal_meta(prefix, hkey, task_id, 'failed', completed_score, terminal_ttl_ms)
-redis.call('PUBLISH', channel, task_id)
-return {1, 'failed'}
+if channel ~= '' then
+    redis.call('PUBLISH', channel, task_id)
+end
+return {1, 'failed', redis.call('HGETALL', hkey)}
 """
 )
+
 _ENQUEUE_SCRIPT = (
-    _DISPATCH_REPAIR_INDEX_SCRIPT
+    _REPAIR_INDEX_LUA
     + """
 local ready = KEYS[1]
 local scheduled = KEYS[2]
@@ -648,8 +848,9 @@ end
 return {1}
 """
 )
+
 _ENQUEUE_KEYED_SCRIPT = (
-    _DISPATCH_REPAIR_INDEX_SCRIPT
+    _REPAIR_INDEX_LUA
     + """
 local ready = KEYS[1]
 local scheduled = KEYS[2]
@@ -666,9 +867,10 @@ local expires_score = tonumber(ARGV[10]) or 0
 local keys_hash = prefix .. ':keys'
 local existing_id = redis.call('HGET', keys_hash, dedup_key)
 if existing_id then
-    local existing_status = redis.call('HGET', prefix .. ':task:' .. existing_id, 'status')
+    local existing_hkey = prefix .. ':task:' .. existing_id
+    local existing_status = redis.call('HGET', existing_hkey, 'status')
     if existing_status == 'pending' or existing_status == 'scheduled' or existing_status == 'running' then
-        return {0, existing_id}
+        return {0, existing_id, redis.call('HGETALL', existing_hkey)}
     end
 end
 redis.call('HSET', keys_hash, dedup_key, task_id)
@@ -692,8 +894,9 @@ end
 return {1, task_id}
 """
 )
+
 _TRANSITION_SCRIPT = (
-    _DISPATCH_REPAIR_INDEX_SCRIPT
+    _TERMINAL_HELPERS_LUA
     + """
 local hkey = KEYS[1]
 local ready = KEYS[2]
@@ -709,6 +912,8 @@ local channel = ARGV[8]
 local payload = ARGV[9]
 local expected_worker = ARGV[10]
 local terminal_ttl_ms = tonumber(ARGV[11]) or 0
+local max_heartbeat_score = ARGV[12]
+local require_empty_ref = ARGV[13]
 
 local status = redis.call('HGET', hkey, 'status')
 if not status then
@@ -729,14 +934,29 @@ if expected_worker ~= '' then
         return {0}
     end
 end
+if max_heartbeat_score ~= '' then
+    local hb_at = redis.call('HGET', hkey, 'heartbeat_at')
+    if hb_at and hb_at ~= '' then
+        local hb_score = tonumber(redis.call('HGET', hkey, 'heartbeat_score')) or 0
+        if hb_score >= tonumber(max_heartbeat_score) then
+            return {0}
+        end
+    end
+end
+if require_empty_ref == '1' then
+    local cur_ref = redis.call('HGET', hkey, 'execution_ref')
+    if cur_ref and cur_ref ~= '' then
+        return {0}
+    end
+end
 local previous_repair_key = redis.call('HGET', hkey, 'repair_index_key')
 if new_status ~= '' then
     redis.call('SREM', prefix .. ':status:' .. status, task_id)
     redis.call('SADD', prefix .. ':status:' .. new_status, task_id)
     redis.call('HSET', hkey, 'status', new_status)
 end
-if #ARGV >= 12 then
-    redis.call('HSET', hkey, unpack(ARGV, 12))
+if #ARGV >= 14 then
+    redis.call('HSET', hkey, unpack(ARGV, 14))
 end
 if zset_action == 'ready' then
     redis.call('ZADD', ready, score, task_id)
@@ -759,16 +979,21 @@ if final_status == 'running' then
 else
     redis.call('ZREM', prefix .. ':maintenance:running', task_id)
 end
-if final_status == 'completed' or final_status == 'failed' or final_status == 'cancelled'
-        or final_status == 'expired' then
-    local completed_score = redis.call('HGET', hkey, 'completed_score') or '0'
-    record_terminal_meta(prefix, hkey, task_id, final_status, completed_score, terminal_ttl_ms)
-else
+local was_terminal = (status == 'completed' or status == 'failed' or status == 'cancelled' or status == 'expired')
+local is_terminal = (final_status == 'completed' or final_status == 'failed' or final_status == 'cancelled'
+    or final_status == 'expired')
+if is_terminal then
+    if not was_terminal then
+        local completed_score = redis.call('HGET', hkey, 'completed_score') or '0'
+        record_terminal_meta(prefix, hkey, task_id, final_status, completed_score, terminal_ttl_ms)
+    end
+elseif was_terminal then
     clear_terminal_meta(prefix, hkey, task_id)
 end
+local execution_ref = redis.call('HGET', hkey, 'execution_ref')
 if final_status == 'pending' or final_status == 'scheduled' then
     local expires_score = tonumber(redis.call('HGET', hkey, 'expires_score')) or 0
-    if expires_score > 0 then
+    if expires_score > 0 and (not execution_ref or execution_ref == '') then
         redis.call('ZADD', prefix .. ':maintenance:expiry', expires_score, task_id)
     else
         redis.call('ZREM', prefix .. ':maintenance:expiry', task_id)
@@ -776,7 +1001,6 @@ if final_status == 'pending' or final_status == 'scheduled' then
 else
     redis.call('ZREM', prefix .. ':maintenance:expiry', task_id)
 end
-local execution_ref = redis.call('HGET', hkey, 'execution_ref')
 if execution_ref and execution_ref ~= ''
         and (final_status == 'pending' or final_status == 'scheduled' or final_status == 'running') then
     local external_score
@@ -793,14 +1017,16 @@ sync_dispatch_repair(hkey, task_id, prefix .. ':maintenance:dispatch-repair:keys
 return {1}
 """
 )
+
 _DELETE_TERMINAL_SCRIPT = (
-    _DISPATCH_REPAIR_INDEX_SCRIPT
+    _TERMINAL_HELPERS_LUA
     + """
 return {delete_terminal_entry(ARGV[1], ARGV[2])}
 """
 )
+
 _PRUNE_EXPIRED_TERMINAL_SCRIPT = (
-    _DISPATCH_REPAIR_INDEX_SCRIPT
+    _TERMINAL_HELPERS_LUA
     + """
 local prefix = ARGV[1]
 local cutoff = tonumber(ARGV[2]) or 0
@@ -822,6 +1048,7 @@ end
 return {pruned}
 """
 )
+
 _QUEUE_STATISTICS_SCRIPT = """
 local counts = {}
 for index = 2, #KEYS do
@@ -829,6 +1056,7 @@ for index = 2, #KEYS do
 end
 return counts
 """
+
 _RESERVE_IDENTITY_SCRIPT = """
 local existing = redis.call('HGET', KEYS[1], ARGV[1])
 if existing then
@@ -837,7 +1065,6 @@ end
 redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
 return false
 """
-
 
 _RESET_IDENTITY_SCRIPT = """
 local existing = redis.call('HGET', KEYS[1], ARGV[1])
@@ -853,9 +1080,8 @@ end
 return {redis.call('HDEL', KEYS[1], ARGV[1])}
 """
 
-
 _RESERVE_EXTERNAL_DISPATCH_SCRIPT = (
-    _DISPATCH_REPAIR_INDEX_SCRIPT
+    _REPAIR_INDEX_LUA
     + """
 local hkey = KEYS[1]
 local status = redis.call('HGET', hkey, 'status')
@@ -863,13 +1089,13 @@ if status ~= 'pending' and status ~= 'scheduled' then
     return {0}
 end
 local now = tonumber(ARGV[2])
-local scheduled = tonumber(redis.call('HGET', hkey, 'scheduled_score')) or 0
+local scheduled = redis.call('ZSCORE', KEYS[6], ARGV[1])
 local expires = tonumber(redis.call('HGET', hkey, 'expires_score')) or 0
 local execution_ref = redis.call('HGET', hkey, 'execution_ref')
 if ARGV[6] ~= '' and redis.call('HGET', hkey, 'retry_count') ~= ARGV[6] then
     return {0}
 end
-if scheduled > now or (expires > 0 and expires <= now)
+if (scheduled and tonumber(scheduled) > now) or (expires > 0 and expires <= now)
         or (execution_ref and execution_ref ~= '') then
     return {0}
 end
@@ -890,9 +1116,8 @@ return {1}
 """
 )
 
-
 _RELEASE_EXTERNAL_DISPATCH_SCRIPT = (
-    _DISPATCH_REPAIR_INDEX_SCRIPT
+    _REPAIR_INDEX_LUA
     + """
 local hkey = KEYS[1]
 if redis.call('HGET', hkey, 'execution_ref') ~= ARGV[2] then
@@ -919,7 +1144,7 @@ return {1}
 )
 
 _FINALIZE_EXTERNAL_DISPATCH_SCRIPT = (
-    _DISPATCH_REPAIR_INDEX_SCRIPT
+    _REPAIR_INDEX_LUA
     + """
 local hkey = KEYS[1]
 if redis.call('HGET', hkey, 'execution_ref') ~= ARGV[1] then
@@ -943,6 +1168,14 @@ return {1}
 """
 )
 
+_ACQUIRE_MAINTENANCE_SCRIPT = """
+local current = redis.call('GET', KEYS[1])
+if not current or current == ARGV[1] then
+    redis.call('SET', KEYS[1], ARGV[1], 'PX', tonumber(ARGV[2]))
+    return {1}
+end
+return {0}
+"""
 
 _RELEASE_MAINTENANCE_SCRIPT = """
 if redis.call('GET', KEYS[1]) == ARGV[1] then
@@ -950,7 +1183,6 @@ if redis.call('GET', KEYS[1]) == ARGV[1] then
 end
 return {0}
 """
-
 
 _CHECK_MAINTENANCE_INDEX_SCRIPT = """
 local current = redis.call('GET', KEYS[1])
@@ -962,6 +1194,85 @@ if redis.call('SCARD', KEYS[2]) == 0 then
     return {ARGV[1]}
 end
 return {''}
+"""
+
+_PRUNE_STALE_EXPIRY_SCRIPT = """
+local hkey = KEYS[1]
+if redis.call('EXISTS', hkey) == 0 then
+    return {redis.call('ZREM', KEYS[2], ARGV[1])}
+end
+local fields = redis.call('HMGET', hkey, 'status', 'expires_score', 'execution_ref')
+local status = fields[1]
+local expires_score = tonumber(fields[2]) or 0
+local execution_ref = fields[3]
+if (status ~= 'pending' and status ~= 'scheduled')
+        or expires_score <= 0
+        or (execution_ref and execution_ref ~= '') then
+    return {redis.call('ZREM', KEYS[2], ARGV[1])}
+end
+return {0}
+"""
+
+_REBUILD_TASK_SCRIPT = """
+if redis.call('EXISTS', KEYS[1]) == 0 then
+    return {0}
+end
+local prefix = ARGV[1]
+local task_id = ARGV[2]
+local terminal_meta = ARGV[3]
+local now_ms = tonumber(ARGV[4]) or 0
+redis.call('HSET', KEYS[1], unpack(ARGV, 5))
+local fields = redis.call(
+    'HMGET',
+    KEYS[1],
+    'status',
+    'repair_index_key',
+    'dispatch_checked_score',
+    'created_score',
+    'started_at',
+    'started_score',
+    'completed_at',
+    'completed_score',
+    'heartbeat_score',
+    'expires_score',
+    'execution_ref'
+)
+local status = fields[1] or ''
+local repair_key = fields[2] or ''
+local dispatch_score = fields[3]
+local created_score = tonumber(fields[4]) or 0
+local started_at = fields[5] or ''
+local started_score = tonumber(fields[6]) or 0
+local completed_at = fields[7] or ''
+local completed_score = tonumber(fields[8]) or 0
+local heartbeat_score = tonumber(fields[9]) or 0
+local expires_score = tonumber(fields[10]) or 0
+local execution_ref = fields[11] or ''
+if (status == 'pending' or status == 'scheduled') and (expires_score <= 0 or expires_score > now_ms) then
+    if repair_key ~= '' then
+        local rscore = (dispatch_score and dispatch_score ~= '') and tonumber(dispatch_score) or created_score
+        redis.call('ZADD', repair_key, rscore, task_id)
+        redis.call('SADD', prefix .. ':maintenance:dispatch-repair:keys', repair_key)
+    end
+end
+if status == 'running' then
+    redis.call('ZADD', prefix .. ':maintenance:running', heartbeat_score, task_id)
+end
+if (status == 'pending' or status == 'scheduled') and expires_score > 0 and execution_ref == '' then
+    redis.call('ZADD', prefix .. ':maintenance:expiry', expires_score, task_id)
+end
+if execution_ref ~= '' and (status == 'pending' or status == 'scheduled' or status == 'running') then
+    local ext_score = (status == 'running' and started_at ~= '') and started_score or created_score
+    redis.call('ZADD', prefix .. ':maintenance:external', ext_score, task_id)
+end
+if (status == 'completed' or status == 'failed' or status == 'cancelled' or status == 'expired')
+        and completed_at ~= '' then
+    redis.call('ZADD', prefix .. ':maintenance:terminal', completed_score, task_id)
+    if terminal_meta ~= '' then
+        redis.call('HSET', prefix .. ':terminal_meta', task_id, terminal_meta)
+    end
+end
+return {1}
 """
 
 
@@ -976,8 +1287,8 @@ class RedisQueueBackend(BaseQueueBackend):
     the claim script promotes now-due scheduled ids into ``ready`` before
     scanning, so future-scheduled tasks are never claimable early. Keeping one
     global ``ready`` set rather than per-queue sets makes the claim a single
-    ``EVAL`` with no queue enumeration; the queue and execution_backend filters
-    skip non-matching top entries inside the script.
+    ``EVALSHA`` with no queue enumeration; the queue and execution_backend
+    filters skip non-matching top entries inside the script.
 
     Ready scores are IEEE-754 doubles, exact for integers up to 2^53. With
     stride ``1e13`` and ``created_ms`` near ``1.7e12`` the priority band
@@ -988,10 +1299,7 @@ class RedisQueueBackend(BaseQueueBackend):
     All Lua scripts build their keys from a ``key_prefix`` ARG via string
     concatenation, which is single-node/replica only. Redis Cluster is out of
     scope: multi-key scripts on a cluster require same-slot hash-tagged keys and
-    no hash-tag support is added. The composite-score ``ready``/``scheduled``
-    layout replaces the old ``{prefix}:pending`` zset outright with no data
-    migration; records enqueued under the old layout are stranded (benchmark
-    namespaces are ephemeral).
+    no hash-tag support is added.
     """
 
     _backend_name: "ClassVar[str]" = "redis"
@@ -1011,7 +1319,6 @@ class RedisQueueBackend(BaseQueueBackend):
         "_owns_client",
         "_pending_read",
         "_pubsub",
-        "_terminal_ttl",
         "_terminal_ttl_ms",
         "_url",
         "_wakeup_channel",
@@ -1044,8 +1351,9 @@ class RedisQueueBackend(BaseQueueBackend):
         self._control_channel = (
             config.names.channel("worker_control") if config is not None else "litestar_queues:worker_control"
         )
-        self._terminal_ttl = backend_config.terminal_ttl
-        self._terminal_ttl_ms = max(1, int(self._terminal_ttl * 1000)) if self._terminal_ttl is not None else 0
+        self._terminal_ttl_ms = (
+            max(1, int(backend_config.terminal_ttl * 1000)) if backend_config.terminal_ttl is not None else 0
+        )
         self._pubsub: "PubSubLike | None" = None
         self._pending_read = PendingNativeRead()
         self._control_pubsub: "PubSubLike | None" = None
@@ -1073,10 +1381,21 @@ class RedisQueueBackend(BaseQueueBackend):
         Returns:
             True when the client is ready.
         """
-        if self._client is None:
-            self._client = self._create_client(self._url)
+        created = self._client is None
+        if created:
+            client = self._create_client(self._url)
+            self._client = client
             self._owns_client = True
-        await self._require_maintenance_indexes()
+        else:
+            client = cast("ClientLike", self._client)
+        try:
+            await self._require_maintenance_indexes()
+        except BaseException:
+            if created:
+                self._client = None
+                with suppress(Exception):
+                    await _await_if_needed(client.aclose())
+            raise
         return True
 
     async def close(self) -> "None":
@@ -1086,9 +1405,7 @@ class RedisQueueBackend(BaseQueueBackend):
         async def close_resource(close: "Callable[[], Any]") -> "None":
             nonlocal error
             try:
-                result = close()
-                if inspect.isawaitable(result):
-                    await result
+                await _await_if_needed(close())
             except BaseException as exc:
                 if error is None:
                     error = exc
@@ -1116,9 +1433,7 @@ class RedisQueueBackend(BaseQueueBackend):
             await close_resource(lambda: _close_pubsub(control_pubsub, self._control_channel))
         if self._owns_client and self._client is not None:
             client, self._client = self._client, None
-            close = getattr(client, "aclose", None) or getattr(client, "close", None)
-            if close is not None:
-                await close_resource(close)
+            await close_resource(client.aclose)
         if error is not None:
             raise error
 
@@ -1169,6 +1484,8 @@ class RedisQueueBackend(BaseQueueBackend):
         if key is not None:
             return await self._enqueue_keyed(record, key, publish=True)
         await self._save_new_record(record, publish=True)
+        if self._notifications and record.status == "pending" and record.is_due:
+            self._record_wakeup_emitted()
         return record
 
     async def enqueue_many(self, requests: "Sequence[TaskRequest]") -> "list[QueuedTaskRecord]":
@@ -1180,27 +1497,9 @@ class RedisQueueBackend(BaseQueueBackend):
         if not requests:
             return []
 
-        results: "list[QueuedTaskRecord]" = []
-        unkeyed_records: "list[QueuedTaskRecord]" = []
+        records: "list[QueuedTaskRecord]" = []
+        calls: "list[tuple[str, Sequence[str], Sequence[str]]]" = []
         for request in requests:
-            if request.key is not None:
-                record = self._create_record(
-                    request.task_name,
-                    args=request.args,
-                    kwargs=request.kwargs,
-                    queue=request.queue,
-                    priority=request.priority,
-                    max_retries=request.max_retries,
-                    scheduled_at=request.scheduled_at,
-                    expires_at=request.expires_at,
-                    key=request.key,
-                    execution_backend=request.execution_backend,
-                    execution_profile=request.execution_profile,
-                    metadata=request.metadata,
-                )
-                results.append(await self._enqueue_keyed(record, request.key, publish=False))
-                continue
-
             record = self._create_record(
                 request.task_name,
                 args=request.args,
@@ -1210,26 +1509,47 @@ class RedisQueueBackend(BaseQueueBackend):
                 max_retries=request.max_retries,
                 scheduled_at=request.scheduled_at,
                 expires_at=request.expires_at,
-                key=None,
+                key=request.key,
                 execution_backend=request.execution_backend,
                 execution_profile=request.execution_profile,
                 metadata=request.metadata,
             )
-            unkeyed_records.append(record)
-            results.append(record)
+            records.append(record)
+            keys = [self._ready_key, self._scheduled_key, self._queue_index_key(record.queue)]
+            args = self._enqueue_args(record, publish=False)
+            if request.key is not None:
+                calls.append((_ENQUEUE_KEYED_SCRIPT, keys, [*args[:8], request.key, *args[8:]]))
+            else:
+                calls.append((_ENQUEUE_SCRIPT, keys, args))
 
-        if unkeyed_records:
-            await self._save_new_records(unkeyed_records, publish=False)
+        client = await self._get_client()
+        outcomes = await _eval_script_pipeline(client, calls)
+        results: "list[QueuedTaskRecord]" = []
+        for request, record, outcome in zip(requests, records, outcomes, strict=True):
+            if request.key is None or (outcome and int(outcome[0]) == 1):
+                results.append(record)
+                continue
+            existing = self._decode_keyed_outcome(outcome)
+            if existing is None:
+                existing = await self._enqueue_keyed(record, request.key, publish=False)
+            results.append(existing)
         await self.notify_new_tasks(results)
         self._record_enqueue_batch(len(requests))
         return results
 
     async def get_task(self, task_id: "UUID") -> "QueuedTaskRecord | None":
         """Return a queued task by ID."""
-        mapping = await self._client_hgetall(self._task_key(task_id))
+        client = await self._get_client()
+        mapping = _decode_mapping(await client.hgetall(self._task_key(task_id)))
         if not mapping:
             return None
         return self._record_from_mapping(mapping)
+
+    async def get_tasks(self, task_ids: "Sequence[UUID]") -> "list[QueuedTaskRecord]":
+        """Return existing records for the supplied identifiers in input order."""
+        if not task_ids:
+            return []
+        return await self._records_from_ids(task_ids)
 
     async def get_task_by_key(self, key: "str") -> "QueuedTaskRecord | None":
         """Return a queued task by deduplication key."""
@@ -1279,23 +1599,65 @@ class RedisQueueBackend(BaseQueueBackend):
         self, *, limit: "int" = 1, queue: "str | None" = None, execution_backend: "str | None" = None
     ) -> "list[QueuedTaskRecord]":
         """Return due pending or scheduled tasks ordered for execution."""
+        if limit <= 0:
+            return []
         client = await self._get_client()
         now_ms = _utc_now().timestamp() * 1000.0
-        ready_ids = await client.zrange(self._ready_key, 0, -1)
-        scheduled_ids = await client.zrangebyscore(self._scheduled_key, "-inf", now_ms)
-        candidate_ids = [*ready_ids, *scheduled_ids]
-        due_records = [
-            record
-            for record in await self._records_from_ids(candidate_ids)
-            if record.status in _DUE_STATUSES
-            and record.is_due
-            and not record.is_expired
-            and not is_external_dispatch_reservation(record.execution_ref)
-            and (queue is None or record.queue == queue)
-            and (execution_backend is None or record.execution_backend == execution_backend)
-        ]
+        batch_size = max(limit * 4, 64)
+        due_records: "list[QueuedTaskRecord]" = []
+
+        def is_eligible(record: "QueuedTaskRecord") -> "bool":
+            return (
+                record.status in _DUE_STATUSES
+                and record.is_due
+                and not record.is_expired
+                and not is_external_dispatch_reservation(record.execution_ref)
+                and (queue is None or record.queue == queue)
+                and (execution_backend is None or record.execution_backend == execution_backend)
+            )
+
+        offset = 0
+        while True:
+            scheduled_ids = await client.zrangebyscore(
+                self._scheduled_key, "-inf", now_ms, start=offset, num=batch_size
+            )
+            if not scheduled_ids:
+                break
+            due_records.extend(record for record in await self._records_from_ids(scheduled_ids) if is_eligible(record))
+            if len(scheduled_ids) < batch_size:
+                break
+            offset += len(scheduled_ids)
+
+        seen_ids = {record.id for record in due_records}
+        ready_matched = 0
+        offset = 0
+        while ready_matched < limit:
+            ready_ids = await client.zrange(self._ready_key, offset, offset + batch_size - 1)
+            if not ready_ids:
+                break
+            for record in await self._records_from_ids(ready_ids):
+                if record.id in seen_ids or not is_eligible(record):
+                    continue
+                seen_ids.add(record.id)
+                due_records.append(record)
+                ready_matched += 1
+            if len(ready_ids) < batch_size:
+                break
+            offset += len(ready_ids)
+
         due_records.sort(key=lambda record: (-record.priority, record.queued_at, record.created_at, record.id.int))
         return due_records[:limit]
+
+    async def claim_next(
+        self, *, queues: "tuple[str, ...]" = (), execution_backend: "str | None" = None
+    ) -> "QueuedTaskRecord | None":
+        """Claim the next due task across the requested queues in one script call.
+
+        Returns:
+            The claimed task record, if one was available.
+        """
+        claimed = await self.claim_many(limit=1, queues=queues, execution_backend=execution_backend)
+        return claimed[0] if claimed else None
 
     async def claim_task(
         self, task_id: "UUID", *, expected_retry_count: "int | None" = None, expected_execution_ref: "str | None" = None
@@ -1323,21 +1685,22 @@ class RedisQueueBackend(BaseQueueBackend):
             [
                 self._key_prefix,
                 str(task_id),
-                repr(_maintenance_score(now)),
+                repr(_scheduled_score(now)),
                 _serialize_datetime(now),
                 EXTERNAL_DISPATCH_RESERVATION_PREFIX,
                 "" if expected_retry_count is None else str(expected_retry_count),
                 expected_execution_ref or "",
                 str(self._terminal_ttl_ms),
+                self._completion_channel if self._notifications else "",
             ],
         )
         if not outcome:
             return None, None
         result = int(outcome[0])
         if result == _CLAIMED_OUTCOME:
-            return await self.get_task(task_id), None
+            return self._record_from_mapping(_decode_flat_mapping(outcome[1])), None
         if result == _EXPIRED_OUTCOME:
-            return None, await self.get_task(task_id)
+            return None, self._record_from_mapping(_decode_flat_mapping(outcome[1]))
         return None, None
 
     async def claim_many(
@@ -1348,7 +1711,7 @@ class RedisQueueBackend(BaseQueueBackend):
         execution_backend: "str | None" = None,
         queue_limits: "Mapping[str, int] | None" = None,
     ) -> "list[QueuedTaskRecord]":
-        """Claim up to ``limit`` due tasks in a single fenced ``EVAL``.
+        """Claim up to ``limit`` due tasks in a single fenced ``EVALSHA``.
 
         Returns:
             Claimed task records in claim order.
@@ -1382,6 +1745,7 @@ class RedisQueueBackend(BaseQueueBackend):
             str(window),
             EXTERNAL_DISPATCH_RESERVATION_PREFIX,
             str(self._terminal_ttl_ms),
+            self._completion_channel if self._notifications else "",
             str(len(caps)),
             *(value for queue, cap in caps for value in (queue, str(cap))),
             *queues,
@@ -1418,15 +1782,15 @@ class RedisQueueBackend(BaseQueueBackend):
                 str(task_id),
                 "" if expected_retry_count is None else str(expected_retry_count),
                 _serialize_datetime(now),
-                _json_dumps(result),
-                self._completion_channel,
-                repr(_maintenance_score(now)),
+                _encode_json(result),
+                self._completion_channel if self._notifications else "",
+                repr(_scheduled_score(now)),
                 str(self._terminal_ttl_ms),
             ],
         )
         if not outcome or int(outcome[0]) != 1:
             return None
-        return await self.get_task(task_id)
+        return self._record_from_mapping(_decode_flat_mapping(outcome[1]))
 
     async def fail_task(
         self,
@@ -1446,9 +1810,6 @@ class RedisQueueBackend(BaseQueueBackend):
         client = await self._get_client()
         now = _utc_now()
         queue_time = queued_at or now
-        score_record = await self.get_task(task_id)
-        if score_record is not None:
-            score_record.queued_at = queue_time
         outcome = await _eval_script(
             client,
             _FAIL_SCRIPT,
@@ -1460,19 +1821,19 @@ class RedisQueueBackend(BaseQueueBackend):
                 error,
                 "1" if retry else "0",
                 _serialize_datetime(now),
-                self._completion_channel,
-                repr(_maintenance_score(now)),
+                self._completion_channel if self._notifications else "",
+                repr(_scheduled_score(now)),
                 _serialize_datetime(retry_at),
                 repr(_scheduled_score(retry_at)),
                 _serialize_datetime(queue_time),
-                repr(_ready_score(score_record)) if score_record is not None else "0",
+                repr(_scheduled_score(queue_time)),
                 str(self._terminal_ttl_ms),
             ],
         )
         if not outcome or int(outcome[0]) != 1:
             return None
-        record = await self.get_task(task_id)
-        if record is not None and _decode(outcome[1]) in {"pending", "scheduled"}:
+        record = self._record_from_mapping(_decode_flat_mapping(outcome[2]))
+        if _decode(outcome[1]) in _DUE_STATUSES:
             await self.notify_new_task(record)
         return record
 
@@ -1519,6 +1880,7 @@ class RedisQueueBackend(BaseQueueBackend):
         record.metadata["interruptions"] = interruption_count(record) + 1
         record.retry_count += 1
         zset_action, score = self._index_action(record)
+        publish_channel = self._wakeup_channel if (self._notifications and zset_action == "ready") else ""
         committed = await self._commit_transition(
             task_id,
             expected_status="running",
@@ -1537,29 +1899,36 @@ class RedisQueueBackend(BaseQueueBackend):
                 "execution_ref": "",
                 "worker_id": "",
                 "retry_count": str(record.retry_count),
-                "metadata": _json_dumps(record.metadata),
+                "metadata": _encode_json(record.metadata),
                 "ready_score": repr(_ready_score(record)),
             },
             zset_action=zset_action,
             score=score,
-            publish_channel=self._wakeup_channel if (self._notifications and zset_action == "ready") else "",
-            publish_payload=_json_dumps({"event": "task_available"}),
+            publish_channel=publish_channel,
+            publish_payload=_TASK_AVAILABLE_PAYLOAD,
         )
+        if committed and publish_channel:
+            self._record_wakeup_emitted()
         return await self.get_task(task_id) if committed else None
 
     async def cancel_task(
         self, task_id: "UUID", *, include_running: "bool" = False, expected_retry_count: "int | None" = None
     ) -> "bool":
-        """Cancel a task via a single fenced script.
+        """Cancel a task via a single fenced script, retrying across allowed state changes.
 
         Returns:
             True when the task was cancelled.
         """
-        record = await self.get_task(task_id)
         cancellable_statuses = (*_DUE_STATUSES, "running") if include_running else _DUE_STATUSES
-        if record is None or record.status not in cancellable_statuses:
-            return False
-        return await self._commit_cancel(record, expected_retry_count=expected_retry_count)
+        for _ in range(_CANCEL_MAX_ATTEMPTS):
+            record = await self.get_task(task_id)
+            if record is None or record.status not in cancellable_statuses:
+                return False
+            if await self._commit_cancel(record, expected_retry_count=expected_retry_count):
+                return True
+            if expected_retry_count is not None and record.retry_count != expected_retry_count:
+                return False
+        return False
 
     async def cancel_tasks(
         self,
@@ -1576,16 +1945,17 @@ class RedisQueueBackend(BaseQueueBackend):
             Number of records cancelled.
         """
         statuses = tuple(sorted((*_DUE_STATUSES, "running") if include_running else _DUE_STATUSES))
+        client = await self._get_client()
+        candidate_ids = await self._list_candidate_ids(
+            client, statuses=cast("tuple[TaskStatus, ...]", statuses), queue=queue
+        )
         cancelled = 0
-        for record in await self._list_records_by_statuses(statuses):
+        for record in await self._records_from_ids(candidate_ids):
+            if record.status not in statuses:
+                continue
             if not record_matches_filters(record, task_name=task_name, queue=queue, kwargs=kwargs, metadata=metadata):
                 continue
-            latest = await self.get_task(record.id)
-            if latest is None or latest.status not in statuses:
-                continue
-            if not record_matches_filters(latest, task_name=task_name, queue=queue, kwargs=kwargs, metadata=metadata):
-                continue
-            if await self._commit_cancel(latest, expected_retry_count=None):
+            if await self._commit_cancel(record, expected_retry_count=None):
                 cancelled += 1
         return cancelled
 
@@ -1598,7 +1968,7 @@ class RedisQueueBackend(BaseQueueBackend):
             expected_retry_count=expected_retry_count,
             patch={
                 "completed_at": _serialize_datetime(now),
-                "completed_score": repr(_maintenance_score(now)),
+                "completed_score": repr(_scheduled_score(now)),
                 "heartbeat_at": "",
                 "heartbeat_score": "0",
             },
@@ -1617,25 +1987,25 @@ class RedisQueueBackend(BaseQueueBackend):
         if not touches:
             return result
         client = await self._get_client()
-        pipeline = _create_pipeline(client)
         now = _utc_now()
         heartbeat_at = _serialize_datetime(now)
-        heartbeat_score = repr(_maintenance_score(now))
-        for touch in touches:
-            expected_retry_count = "" if touch.expected_retry_count is None else str(touch.expected_retry_count)
-            metadata_patch = _json_dumps(touch.metadata_patch) if touch.metadata_patch else ""
-            pipeline.eval(
+        heartbeat_score = repr(_scheduled_score(now))
+        calls = [
+            (
                 _TOUCH_HEARTBEAT_SCRIPT,
-                1,
-                self._task_key(touch.task_id),
-                expected_retry_count,
-                heartbeat_at,
-                metadata_patch,
-                heartbeat_score,
-                self._key_prefix,
-                str(touch.task_id),
+                [self._task_key(touch.task_id)],
+                [
+                    "" if touch.expected_retry_count is None else str(touch.expected_retry_count),
+                    heartbeat_at,
+                    _encode_json(touch.metadata_patch) if touch.metadata_patch else "",
+                    heartbeat_score,
+                    self._key_prefix,
+                    str(touch.task_id),
+                ],
             )
-        outcomes = await _execute_pipeline(pipeline)
+            for touch in touches
+        ]
+        outcomes = await _eval_script_pipeline(client, calls)
         for touch, outcome in zip(touches, outcomes, strict=True):
             if int(outcome) == 1:
                 result.touched_task_ids.add(touch.task_id)
@@ -1644,14 +2014,24 @@ class RedisQueueBackend(BaseQueueBackend):
         return result
 
     async def null_heartbeats(self, task_ids: "list[UUID]", *, expected_retry_count: "int | None" = None) -> "None":
-        """Clear heartbeat timestamps for task IDs via a fenced script."""
-        for task_id in task_ids:
-            await self._commit_transition(
-                task_id,
-                expected_status="",
-                expected_retry_count=expected_retry_count,
-                patch={"heartbeat_at": "", "heartbeat_score": "0"},
+        """Clear heartbeat timestamps for task IDs in one pipelined batch."""
+        if not task_ids:
+            return
+        client = await self._get_client()
+        calls = [
+            (
+                _TRANSITION_SCRIPT,
+                [self._task_key(task_id), self._ready_key, self._scheduled_key],
+                self._transition_args(
+                    task_id,
+                    expected_status="",
+                    expected_retry_count=expected_retry_count,
+                    patch={"heartbeat_at": "", "heartbeat_score": "0"},
+                ),
             )
+            for task_id in task_ids
+        ]
+        await _eval_script_pipeline(client, calls)
 
     async def requeue_stale_running(
         self, *, stale_after: "timedelta", limit: "int | None" = None
@@ -1668,15 +2048,19 @@ class RedisQueueBackend(BaseQueueBackend):
         result = StaleTaskRecoveryResult()
         if limit is not None and limit <= 0:
             return result
+        client = await self._get_client()
         if limit is None:
             records = await self._list_records_by_statuses(("running",))
         else:
             await self._require_maintenance_indexes()
-            client = await self._get_client()
             task_ids = await client.zrangebyscore(
-                self._maintenance_running_key, "-inf", f"({_maintenance_score(cutoff)}", start=0, num=limit
+                self._maintenance_running_key, "-inf", f"({_scheduled_score(cutoff)}", start=0, num=limit
             )
             records = await self._records_from_ids(task_ids)
+            live_ids = {str(record.id) for record in records}
+            orphan_ids = [str(_decode(task_id)) for task_id in task_ids if str(_decode(task_id)) not in live_ids]
+            if orphan_ids:
+                await client.zrem(self._maintenance_running_key, *orphan_ids)
         candidates = [
             record
             for record in records
@@ -1686,31 +2070,24 @@ class RedisQueueBackend(BaseQueueBackend):
         if limit is not None:
             candidates = candidates[:limit]
         for record in candidates:
-            latest = await self.get_task(record.id)
-            if latest is None or latest.status != "running":
-                result.skipped += 1
-                continue
-            if latest.heartbeat_at is not None and latest.heartbeat_at >= cutoff:
-                result.skipped += 1
-                continue
-            requeue_on_stale = latest.metadata.get("requeue_on_stale", True) is not False
-            if requeue_on_stale and attempts_consumed(latest) < latest.max_retries:
-                if await self._commit_stale_requeue(latest):
+            requeue_on_stale = record.metadata.get("requeue_on_stale", True) is not False
+            if requeue_on_stale and attempts_consumed(record) < record.max_retries:
+                if await self._commit_stale_requeue(record, cutoff=cutoff):
                     result.requeued += 1
-                    result.requeued_task_ids.append(latest.id)
+                    result.requeued_task_ids.append(record.id)
                 else:
                     result.skipped += 1
-            elif await self._commit_stale_failure(latest):
+            elif await self._commit_stale_failure(record, cutoff=cutoff):
                 result.failed += 1
-                result.failed_task_ids.append(latest.id)
+                result.failed_task_ids.append(record.id)
                 if not requeue_on_stale:
                     result.handler_needed += 1
-                    result.handler_needed_task_ids.append(latest.id)
+                    result.handler_needed_task_ids.append(record.id)
             else:
                 result.skipped += 1
         return result
 
-    async def _commit_stale_requeue(self, record: "QueuedTaskRecord") -> "bool":
+    async def _commit_stale_requeue(self, record: "QueuedTaskRecord", *, cutoff: "datetime") -> "bool":
         expected_retry = record.retry_count
         queued_at, retry_at = retry_schedule(record)
         record.status = "scheduled" if retry_at is not None else "pending"
@@ -1722,7 +2099,8 @@ class RedisQueueBackend(BaseQueueBackend):
         record.error = stale_requeue_error(record.error)
         record.retry_count += 1
         zset_action, score = self._index_action(record)
-        return await self._commit_transition(
+        publish_channel = self._wakeup_channel if (self._notifications and zset_action == "ready") else ""
+        committed = await self._commit_transition(
             record.id,
             expected_status="running",
             expected_retry_count=expected_retry,
@@ -1741,11 +2119,15 @@ class RedisQueueBackend(BaseQueueBackend):
             },
             zset_action=zset_action,
             score=score,
-            publish_channel=self._wakeup_channel if (self._notifications and zset_action == "ready") else "",
-            publish_payload=_json_dumps({"event": "task_available"}),
+            publish_channel=publish_channel,
+            publish_payload=_TASK_AVAILABLE_PAYLOAD,
+            max_heartbeat_score=cutoff,
         )
+        if committed and publish_channel:
+            self._record_wakeup_emitted()
+        return committed
 
-    async def _commit_stale_failure(self, record: "QueuedTaskRecord") -> "bool":
+    async def _commit_stale_failure(self, record: "QueuedTaskRecord", *, cutoff: "datetime") -> "bool":
         now = _utc_now()
         record.status = "failed"
         record.completed_at = now
@@ -1754,15 +2136,19 @@ class RedisQueueBackend(BaseQueueBackend):
         return await self._commit_transition(
             record.id,
             expected_status="running",
+            expected_retry_count=record.retry_count,
             new_status="failed",
             patch={
                 "completed_at": _serialize_datetime(now),
-                "completed_score": repr(_maintenance_score(now)),
+                "completed_score": repr(_scheduled_score(now)),
                 "heartbeat_at": "",
                 "heartbeat_score": "0",
                 "error": STALE_HEARTBEAT_ERROR,
             },
             zset_action="remove",
+            publish_channel=self._completion_channel if self._notifications else "",
+            publish_payload=str(record.id),
+            max_heartbeat_score=cutoff,
         )
 
     async def set_execution_ref(
@@ -1812,10 +2198,11 @@ class RedisQueueBackend(BaseQueueBackend):
                 self._maintenance_external_key,
                 self._dispatch_repair_key(execution_backend),
                 self._dispatch_repair_registry_key,
+                self._scheduled_key,
             ],
             [
                 str(task_id),
-                repr(_maintenance_score(_utc_now())),
+                repr(_scheduled_score(_utc_now())),
                 execution_backend,
                 execution_profile or "",
                 reservation_ref,
@@ -1834,8 +2221,8 @@ class RedisQueueBackend(BaseQueueBackend):
         outcome = await _eval_script(
             client,
             _CLEAR_EXECUTION_REF_SCRIPT,
-            [self._task_key(task_id)],
-            [str(expected_retry_count), expected_execution_ref],
+            [self._task_key(task_id), self._maintenance_expiry_key, self._maintenance_external_key],
+            [str(expected_retry_count), expected_execution_ref, str(task_id)],
         )
         if not outcome or int(outcome[0]) != 1:
             return None
@@ -1924,7 +2311,8 @@ class RedisQueueBackend(BaseQueueBackend):
         record.execution_profile = execution_profile
         record.execution_ref = None
         due = record.status in _DUE_STATUSES and record.is_due
-        await self._commit_transition(
+        publish_channel = self._wakeup_channel if (self._notifications and due) else ""
+        committed = await self._commit_transition(
             task_id,
             expected_status="",
             patch={
@@ -1932,9 +2320,13 @@ class RedisQueueBackend(BaseQueueBackend):
                 "execution_profile": execution_profile or "",
                 "execution_ref": "",
             },
-            publish_channel=self._wakeup_channel if (self._notifications and due) else "",
-            publish_payload=_json_dumps({"event": "task_available"}),
+            publish_channel=publish_channel,
+            publish_payload=_TASK_AVAILABLE_PAYLOAD,
         )
+        if not committed:
+            return None
+        if publish_channel:
+            self._record_wakeup_emitted()
         return record
 
     async def list_dispatch_repair_candidates(
@@ -1953,7 +2345,7 @@ class RedisQueueBackend(BaseQueueBackend):
             client,
             _DISPATCH_REPAIR_CANDIDATES_SCRIPT,
             [self._dispatch_repair_key(execution_backend)],
-            [self._key_prefix, execution_backend, str(limit), repr(_maintenance_score(now)), _serialize_datetime(now)],
+            [self._key_prefix, execution_backend, str(limit), repr(_scheduled_score(now)), _serialize_datetime(now)],
         )
         examined = int(outcome[0])
         records = tuple(self._record_from_mapping(_decode_flat_mapping(values)) for values in outcome[1])
@@ -1979,7 +2371,7 @@ class RedisQueueBackend(BaseQueueBackend):
                 execution_ref,
                 str(expected_retry_count),
                 expected_execution_ref or "",
-                repr(_maintenance_score(_utc_now())),
+                repr(_scheduled_score(_utc_now())),
             ],
         )
         return self._record_from_mapping(_decode_flat_mapping(outcome)) if outcome else None
@@ -1995,6 +2387,10 @@ class RedisQueueBackend(BaseQueueBackend):
             client = await self._get_client()
             task_ids = await client.zrange(self._maintenance_external_key, 0, limit - 1)
             candidate_records = await self._records_from_ids(task_ids)
+            live_ids = {str(record.id) for record in candidate_records}
+            orphan_ids = [str(_decode(task_id)) for task_id in task_ids if str(_decode(task_id)) not in live_ids]
+            if orphan_ids:
+                await client.zrem(self._maintenance_external_key, *orphan_ids)
         records = [
             record
             for record in candidate_records
@@ -2009,13 +2405,17 @@ class RedisQueueBackend(BaseQueueBackend):
             await self._prune_expired_terminal()
         client = await self._get_client()
         statistics = QueueStatistics()
-        statuses = sorted(_STATUS_VALUES)
+        statuses = sorted(VALID_TASK_STATUSES)
         status_keys = [self._status_key(status) for status in statuses]
-        counts = (
-            await _pipeline_scard(client, status_keys)
-            if queue is None
-            else await _eval_script(client, _QUEUE_STATISTICS_SCRIPT, [self._queue_index_key(queue), *status_keys], [])
-        )
+        if queue is None:
+            pipeline = client.pipeline(transaction=False)
+            for key in status_keys:
+                pipeline.scard(key)
+            counts: "Sequence[Any]" = [int(value) for value in await _execute_pipeline(pipeline)]
+        else:
+            counts = await _eval_script(
+                client, _QUEUE_STATISTICS_SCRIPT, [self._queue_index_key(queue), *status_keys], []
+            )
         for status, count in zip(statuses, counts, strict=True):
             setattr(statistics, status, int(count))
         return statistics
@@ -2030,21 +2430,35 @@ class RedisQueueBackend(BaseQueueBackend):
         task_ids = await client.zrangebyscore(
             self._maintenance_expiry_key,
             "-inf",
-            _maintenance_score(now),
+            _scheduled_score(now),
             start=0 if limit is not None else None,
             num=limit,
         )
         records = await self._records_from_ids(task_ids)
+        live_ids = {str(record.id) for record in records}
+        stale_ids = [str(_decode(task_id)) for task_id in task_ids if str(_decode(task_id)) not in live_ids]
         expired: "list[QueuedTaskRecord]" = []
         for record in records:
-            if record.status not in _DUE_STATUSES or not record.is_expired:
-                await client.zrem(self._maintenance_expiry_key, str(record.id))
+            if record.status not in _DUE_STATUSES or not record.is_expired or record.execution_ref is not None:
+                stale_ids.append(str(record.id))
                 continue
             if await self._expire_record(record, now=now):
                 record.status = "expired"
                 record.completed_at = now
                 record.heartbeat_at = None
                 expired.append(record)
+        if stale_ids:
+            await _eval_script_pipeline(
+                client,
+                [
+                    (
+                        _PRUNE_STALE_EXPIRY_SCRIPT,
+                        [f"{self._key_prefix}:task:{task_id}", self._maintenance_expiry_key],
+                        [task_id],
+                    )
+                    for task_id in stale_ids
+                ],
+            )
         return expired
 
     async def list_completed_by_task(
@@ -2081,7 +2495,7 @@ class RedisQueueBackend(BaseQueueBackend):
             zset_ids = [
                 str(_decode(member))
                 for member in await client.zrangebyscore(
-                    self._maintenance_terminal_key, "-inf", f"({_maintenance_score(before)}"
+                    self._maintenance_terminal_key, "-inf", f"({_scheduled_score(before)}"
                 )
             ]
         else:
@@ -2089,7 +2503,7 @@ class RedisQueueBackend(BaseQueueBackend):
             zset_ids = [
                 str(_decode(member))
                 for member in await client.zrangebyscore(
-                    self._maintenance_terminal_key, "-inf", f"({_maintenance_score(before)}", start=0, num=limit
+                    self._maintenance_terminal_key, "-inf", f"({_scheduled_score(before)}", start=0, num=limit
                 )
             ]
             records = await self._records_from_ids(zset_ids)
@@ -2104,14 +2518,16 @@ class RedisQueueBackend(BaseQueueBackend):
         target_ids = [*orphan_ids, *(str(record.id) for record in candidates)]
         if limit is not None:
             target_ids = target_ids[:limit]
-        count = 0
-        for task_id in target_ids:
-            outcome = await _eval_script(
-                client, _DELETE_TERMINAL_SCRIPT, [self._task_key(UUID(task_id))], [self._key_prefix, task_id]
-            )
-            if outcome and int(outcome[0]) == 1:
-                count += 1
-        return count
+        if not target_ids:
+            return 0
+        outcomes = await _eval_script_pipeline(
+            client,
+            [
+                (_DELETE_TERMINAL_SCRIPT, [self._task_key(UUID(task_id))], [self._key_prefix, task_id])
+                for task_id in target_ids
+            ],
+        )
+        return sum(1 for outcome in outcomes if outcome and int(outcome[0]) == 1)
 
     async def rebuild_maintenance_indexes(self) -> "int":
         """Rebuild ordered maintenance indexes for a populated pre-index namespace.
@@ -2124,82 +2540,94 @@ class RedisQueueBackend(BaseQueueBackend):
         Returns:
             Number of queue records indexed.
         """
-        if self._client is None:
-            self._client = self._create_client(self._url)
+        created = self._client is None
+        if created:
+            client = self._create_client(self._url)
+            self._client = client
             self._owns_client = True
-        client = self._client
-        await client.delete(self._maintenance_index_version_key)
-        repair_keys = [str(_decode(key)) for key in await client.smembers(self._dispatch_repair_registry_key)]
-        records = await self._list_records_by_statuses(tuple(sorted(_STATUS_VALUES)))
-        pipeline = _create_pipeline(client)
-        pipeline.delete(
-            self._dispatch_repair_registry_key,
-            *repair_keys,
-            self._maintenance_running_key,
-            self._maintenance_external_key,
-            self._maintenance_terminal_key,
-            self._maintenance_expiry_key,
-            self._terminal_meta_key,
-        )
-        now = _utc_now()
-        for record in records:
-            task_id = str(record.id)
-            timestamp_scores = {
-                "repair_index_key": self._dispatch_repair_key(record.execution_backend),
-                "dispatch_checked_at": _serialize_datetime(record.dispatch_checked_at),
-                "dispatch_checked_score": repr(_maintenance_score(record.dispatch_checked_at))
-                if record.dispatch_checked_at is not None
-                else "",
-                "created_score": repr(_maintenance_score(record.created_at)),
-                "started_score": repr(_maintenance_score(record.started_at)),
-                "completed_score": repr(_maintenance_score(record.completed_at)),
-                "heartbeat_score": repr(_maintenance_score(record.heartbeat_at)),
-            }
-            pipeline.hset(self._task_key(record.id), mapping=timestamp_scores)
-            if record.status in _DUE_STATUSES and (record.expires_at is None or record.expires_at > now):
-                repair_key = self._dispatch_repair_key(record.execution_backend)
-                pipeline.zadd(
-                    repair_key, {task_id: _maintenance_score(record.dispatch_checked_at or record.created_at)}
-                )
-                pipeline.sadd(self._dispatch_repair_registry_key, repair_key)
-            if record.status == "running":
-                pipeline.zadd(self._maintenance_running_key, {task_id: _maintenance_score(record.heartbeat_at)})
-            if record.status in _DUE_STATUSES and record.expires_at is not None and record.execution_ref is None:
-                pipeline.zadd(self._maintenance_expiry_key, {task_id: _maintenance_score(record.expires_at)})
-            if record.execution_ref is not None and record.status in {"pending", "scheduled", "running"}:
-                pipeline.zadd(
-                    self._maintenance_external_key,
-                    {task_id: _maintenance_score(record.started_at or record.created_at)},
-                )
-            if record.status in _TERMINAL_STATUSES and record.completed_at is not None:
-                pipeline.zadd(self._maintenance_terminal_key, {task_id: _maintenance_score(record.completed_at)})
-                pipeline.hset(
-                    self._terminal_meta_key,
-                    task_id,
-                    _json_dumps({
+        else:
+            client = cast("ClientLike", self._client)
+        try:
+            await client.delete(self._maintenance_index_version_key)
+            repair_keys = [str(_decode(key)) for key in await client.smembers(self._dispatch_repair_registry_key)]
+            records = await self._list_records_by_statuses(tuple(sorted(VALID_TASK_STATUSES)))
+            sha = await _load_script(client, _REBUILD_TASK_SCRIPT)
+            pipeline = client.pipeline(transaction=False)
+            pipeline.delete(
+                self._dispatch_repair_registry_key,
+                *repair_keys,
+                self._maintenance_running_key,
+                self._maintenance_external_key,
+                self._maintenance_terminal_key,
+                self._maintenance_expiry_key,
+                self._terminal_meta_key,
+            )
+            now_ms = repr(_scheduled_score(_utc_now()))
+            for record in records:
+                task_id = str(record.id)
+                terminal_meta = (
+                    _encode_json({
                         "status": record.status,
                         "queue_index_key": self._queue_index_key(record.queue),
                         "key": record.key or "",
-                    }),
+                    })
+                    if self._terminal_ttl_ms > 0
+                    and record.status in _TERMINAL_STATUSES
+                    and record.completed_at is not None
+                    else ""
                 )
-        await _execute_pipeline(pipeline)
-        marked = client.set(self._maintenance_index_version_key, _MAINTENANCE_INDEX_VERSION)
-        if inspect.isawaitable(marked):
-            await marked
-        return len(records)
+                timestamp_scores = [
+                    "repair_index_key",
+                    self._dispatch_repair_key(record.execution_backend),
+                    "dispatch_checked_at",
+                    _serialize_datetime(record.dispatch_checked_at),
+                    "dispatch_checked_score",
+                    repr(_scheduled_score(record.dispatch_checked_at))
+                    if record.dispatch_checked_at is not None
+                    else "",
+                    "created_score",
+                    repr(_scheduled_score(record.created_at)),
+                    "started_score",
+                    repr(_scheduled_score(record.started_at)),
+                    "completed_score",
+                    repr(_scheduled_score(record.completed_at)),
+                    "heartbeat_score",
+                    repr(_scheduled_score(record.heartbeat_at)),
+                    "expires_score",
+                    repr(_scheduled_score(record.expires_at)),
+                ]
+                pipeline.evalsha(
+                    sha,
+                    1,
+                    self._task_key(record.id),
+                    self._key_prefix,
+                    task_id,
+                    terminal_meta,
+                    now_ms,
+                    *timestamp_scores,
+                )
+            outcomes = await _execute_pipeline(pipeline)
+            await _await_if_needed(client.set(self._maintenance_index_version_key, _MAINTENANCE_INDEX_VERSION))
+            return sum(1 for outcome in outcomes[1:] if outcome and int(outcome[0]) == 1)
+        except BaseException:
+            if created:
+                self._client = None
+                with suppress(Exception):
+                    await _await_if_needed(client.aclose())
+            raise
 
     async def acquire_maintenance(self, name: "str", token: "str", *, ttl: "timedelta") -> "bool":
-        """Acquire namespaced ``SET NX PX`` maintenance ownership.
+        """Acquire or renew namespaced maintenance ownership for ``token``.
 
         Returns:
-            True when ownership was set for ``token``.
+            True when ownership was acquired or renewed for ``token``.
         """
         client = await self._get_client()
         ttl_ms = max(1, int(ttl.total_seconds() * 1000))
-        result = client.set(self._maintenance_key(name), token, nx=True, px=ttl_ms)
-        if inspect.isawaitable(result):
-            result = await result
-        return bool(result)
+        outcome = await _eval_script(
+            client, _ACQUIRE_MAINTENANCE_SCRIPT, [self._maintenance_key(name)], [token, str(ttl_ms)]
+        )
+        return bool(outcome and int(outcome[0]) == 1)
 
     async def release_maintenance(self, name: "str", token: "str") -> "bool":
         """Release maintenance ownership via token-checked Lua compare-and-delete.
@@ -2223,15 +2651,13 @@ class RedisQueueBackend(BaseQueueBackend):
         """
         client = await self._get_client()
         created_at = _utc_now()
-        payload = _json_dumps({
+        payload = _encode_json({
             "key": key,
             "task_id": str(task_id),
             "task_name": task_name,
             "created_at": _serialize_datetime(created_at),
         })
-        result = client.eval(_RESERVE_IDENTITY_SCRIPT, 1, self._task_reservation_key, key, payload)
-        if inspect.isawaitable(result):
-            result = await result
+        result = await _eval_script_raw(client, _RESERVE_IDENTITY_SCRIPT, [self._task_reservation_key], [key, payload])
         if result is None or result is False:
             return None
         return _reservation_from_payload(_decode(result))
@@ -2265,9 +2691,8 @@ class RedisQueueBackend(BaseQueueBackend):
     async def notify_new_task(self, record: "QueuedTaskRecord") -> "None":
         """Publish a Redis-protocol pub/sub message when work is available."""
         if self._notifications and record.status in _DUE_STATUSES and record.is_due:
-            payload = _json_dumps({"event": "task_available"})
             client = await self._get_client()
-            await client.publish(self._wakeup_channel, payload)
+            await client.publish(self._wakeup_channel, _TASK_AVAILABLE_PAYLOAD)
             self._record_wakeup_emitted()
 
     async def wait_for_wakeups(self, timeout: "float | None" = None) -> "bool":
@@ -2304,7 +2729,7 @@ class RedisQueueBackend(BaseQueueBackend):
         if not self._notifications:
             return
         client = await self._get_client()
-        await client.publish(self._control_channel, _json_dumps({"event": "worker_control", "worker_id": worker_id}))
+        await client.publish(self._control_channel, _encode_json({"event": "worker_control", "worker_id": worker_id}))
 
     async def wait_for_worker_control(self, *, worker_id: "str", timeout: "float | None" = None) -> "bool":
         """Wait for a Redis-protocol worker-control hint.
@@ -2322,14 +2747,14 @@ class RedisQueueBackend(BaseQueueBackend):
         """
         if not self._notifications:
             return await super().wait_for_worker_control(worker_id=worker_id, timeout=timeout)
-        pubsub = await self._get_control_pubsub()
+        pubsub = await self._get_pubsub(control=True)
         task = await self._control_pending_read.race(lambda: _receive_pubsub_message(pubsub), timeout)
         if task is None:
             return False
         exc = task.exception()
         if exc is not None:
             try:
-                await self._reset_control_pubsub()
+                await self._reset_pubsub(control=True)
             except Exception:
                 with suppress(Exception):
                     self._logger.warning("Redis subscription cleanup after receive failure failed.", exc_info=True)
@@ -2351,29 +2776,11 @@ class RedisQueueBackend(BaseQueueBackend):
         """
         del queues
         client = await self._get_client()
-        member_ids = await client.zrange(self._scheduled_key, 0, 0)
-        if not member_ids:
+        entries = await client.zrange(self._scheduled_key, 0, 0, withscores=True)
+        if not entries:
             return None
-        records = await self._records_from_ids(member_ids)
-        if not records or records[0].scheduled_at is None:
-            return None
-        return max((records[0].scheduled_at - _utc_now()).total_seconds(), 0.0)
-
-    async def _reset_pubsub(self) -> "None":
-        """Drop the pub/sub subscription so the next wait re-establishes it."""
-        await self._pending_read.aclose()
-        pubsub = self._pubsub
-        self._pubsub = None
-        if pubsub is not None:
-            await _close_pubsub(pubsub, self._wakeup_channel)
-
-    async def _reset_control_pubsub(self) -> "None":
-        """Drop the control subscription so the next wait re-establishes it."""
-        await self._control_pending_read.aclose()
-        pubsub = self._control_pubsub
-        self._control_pubsub = None
-        if pubsub is not None:
-            await _close_pubsub(pubsub, self._control_channel)
+        _, score = entries[0]
+        return max((float(score) / 1000.0) - _utc_now().timestamp(), 0.0)
 
     async def wait_for_completion(self, task_id: "UUID", *, timeout: "float | None" = None) -> "bool":
         """Wait for a terminal completion message naming ``task_id``.
@@ -2407,15 +2814,44 @@ class RedisQueueBackend(BaseQueueBackend):
                     if not waiters:
                         self._completion_waiters.pop(target, None)
 
+    async def _reset_pubsub(self, *, control: "bool" = False) -> "None":
+        """Drop a pub/sub subscription so the next wait re-establishes it."""
+        pending_read = self._control_pending_read if control else self._pending_read
+        await pending_read.aclose()
+        if control:
+            pubsub, self._control_pubsub = self._control_pubsub, None
+            channel = self._control_channel
+        else:
+            pubsub, self._pubsub = self._pubsub, None
+            channel = self._wakeup_channel
+        if pubsub is not None:
+            await _close_pubsub(pubsub, channel)
+
     async def _ensure_completion_subscriber(self) -> "None":
         """Create the subscriber while ``_completion_lock`` is held."""
         if self._completion_reader_task is not None and not self._completion_reader_task.done():
             return
+        prior_reader, self._completion_reader_task = self._completion_reader_task, None
+        prior_pubsub, self._completion_pubsub = self._completion_pubsub, None
+        if prior_reader is not None and not prior_reader.cancelled():
+            exc = prior_reader.exception()
+            if exc is not None:
+                self._logger.warning(
+                    "Prior %s completion subscriber failed.",
+                    self._backend_name,
+                    exc_info=(type(exc), exc, exc.__traceback__),
+                )
+        if prior_pubsub is not None:
+            with suppress(Exception):
+                await _close_pubsub(prior_pubsub, self._completion_channel)
         client = await self._get_client()
         pubsub = client.pubsub()
-        subscribe = pubsub.subscribe(self._completion_channel)
-        if inspect.isawaitable(subscribe):
-            await subscribe
+        try:
+            await _await_if_needed(pubsub.subscribe(self._completion_channel))
+        except BaseException:
+            with suppress(Exception):
+                await _close_pubsub(pubsub, self._completion_channel)
+            raise
         self._completion_pubsub = pubsub
         self._completion_reader_task = asyncio.create_task(
             self._read_completion_messages(pubsub), name=f"{self._backend_name}-queue-completions"
@@ -2475,23 +2911,63 @@ class RedisQueueBackend(BaseQueueBackend):
             await self.open()
         return cast("ClientLike", self._client)
 
-    async def _get_pubsub(self) -> "PubSubLike":
-        if self._pubsub is None:
-            client = await self._get_client()
-            self._pubsub = client.pubsub()
-            subscribe = self._pubsub.subscribe(self._wakeup_channel)
-            if inspect.isawaitable(subscribe):
-                await subscribe
-        return self._pubsub
+    async def _get_pubsub(self, *, control: "bool" = False) -> "PubSubLike":
+        existing = self._control_pubsub if control else self._pubsub
+        if existing is not None:
+            return existing
+        client = await self._get_client()
+        channel = self._control_channel if control else self._wakeup_channel
+        pubsub = client.pubsub()
+        try:
+            await _await_if_needed(pubsub.subscribe(channel))
+        except BaseException:
+            with suppress(Exception):
+                await _close_pubsub(pubsub, channel)
+            raise
+        if control:
+            self._control_pubsub = pubsub
+        else:
+            self._pubsub = pubsub
+        return pubsub
 
-    async def _get_control_pubsub(self) -> "PubSubLike":
-        if self._control_pubsub is None:
-            client = await self._get_client()
-            self._control_pubsub = client.pubsub()
-            subscribe = self._control_pubsub.subscribe(self._control_channel)
-            if inspect.isawaitable(subscribe):
-                await subscribe
-        return self._control_pubsub
+    def _transition_args(
+        self,
+        task_id: "UUID",
+        *,
+        expected_status: "str",
+        new_status: "str" = "",
+        patch: "Mapping[str, str] | None" = None,
+        zset_action: "str" = "none",
+        score: "str" = "",
+        expected_retry_count: "int | None" = None,
+        expected_worker_id: "str" = "",
+        publish_channel: "str" = "",
+        publish_payload: "str" = "",
+        max_heartbeat_score: "datetime | None" = None,
+        require_empty_execution_ref: "bool" = False,
+    ) -> "list[str]":
+        args = [
+            self._key_prefix,
+            str(task_id),
+            expected_status,
+            "" if expected_retry_count is None else str(expected_retry_count),
+            new_status,
+            zset_action,
+            score,
+            publish_channel,
+            publish_payload,
+            expected_worker_id,
+            str(self._terminal_ttl_ms),
+            "" if max_heartbeat_score is None else repr(_scheduled_score(max_heartbeat_score)),
+            "1" if require_empty_execution_ref else "",
+        ]
+        if patch:
+            if "execution_backend" in patch:
+                args.extend(("repair_index_key", self._dispatch_repair_key(patch["execution_backend"])))
+            for field, value in patch.items():
+                args.append(field)
+                args.append(value)
+        return args
 
     async def _commit_transition(
         self,
@@ -2506,27 +2982,24 @@ class RedisQueueBackend(BaseQueueBackend):
         expected_worker_id: "str" = "",
         publish_channel: "str" = "",
         publish_payload: "str" = "",
+        max_heartbeat_score: "datetime | None" = None,
+        require_empty_execution_ref: "bool" = False,
     ) -> "bool":
         client = await self._get_client()
-        args = [
-            self._key_prefix,
-            str(task_id),
-            expected_status,
-            "" if expected_retry_count is None else str(expected_retry_count),
-            new_status,
-            zset_action,
-            score,
-            publish_channel,
-            publish_payload,
-            expected_worker_id,
-            str(self._terminal_ttl_ms),
-        ]
-        if patch:
-            if "execution_backend" in patch:
-                args.extend(("repair_index_key", self._dispatch_repair_key(patch["execution_backend"])))
-            for field, value in patch.items():
-                args.append(field)
-                args.append(value)
+        args = self._transition_args(
+            task_id,
+            expected_status=expected_status,
+            new_status=new_status,
+            patch=patch,
+            zset_action=zset_action,
+            score=score,
+            expected_retry_count=expected_retry_count,
+            expected_worker_id=expected_worker_id,
+            publish_channel=publish_channel,
+            publish_payload=publish_payload,
+            max_heartbeat_score=max_heartbeat_score,
+            require_empty_execution_ref=require_empty_execution_ref,
+        )
         outcome = await _eval_script(
             client, _TRANSITION_SCRIPT, [self._task_key(task_id), self._ready_key, self._scheduled_key], args
         )
@@ -2534,7 +3007,7 @@ class RedisQueueBackend(BaseQueueBackend):
 
     async def _prune_expired_terminal(self, *, limit: "int" = 64) -> "int":
         client = await self._get_client()
-        cutoff = _maintenance_score(_utc_now()) - self._terminal_ttl_ms
+        cutoff = _scheduled_score(_utc_now()) - self._terminal_ttl_ms
         outcome = await _eval_script(
             client, _PRUNE_EXPIRED_TERMINAL_SCRIPT, [], [self._key_prefix, repr(cutoff), str(limit)]
         )
@@ -2545,32 +3018,44 @@ class RedisQueueBackend(BaseQueueBackend):
         return await self._commit_transition(
             record.id,
             expected_status=record.status,
+            expected_retry_count=record.retry_count,
             new_status="expired",
             patch={
                 "completed_at": _serialize_datetime(expired_at),
-                "completed_score": repr(_maintenance_score(expired_at)),
+                "completed_score": repr(_scheduled_score(expired_at)),
                 "heartbeat_at": "",
                 "heartbeat_score": "0",
             },
             zset_action="remove",
             publish_channel=self._completion_channel if self._notifications else "",
             publish_payload=str(record.id),
+            require_empty_execution_ref=True,
         )
+
+    def _decode_keyed_outcome(self, outcome: "Sequence[Any]") -> "QueuedTaskRecord | None":
+        if len(outcome) <= _KEYED_OUTCOME_RECORD_INDEX or not outcome[_KEYED_OUTCOME_RECORD_INDEX]:
+            return None
+        decoded = _decode_flat_mapping(outcome[_KEYED_OUTCOME_RECORD_INDEX])
+        if not decoded:
+            return None
+        return self._record_from_mapping(decoded)
 
     async def _enqueue_keyed(self, record: "QueuedTaskRecord", key: "str", *, publish: "bool") -> "QueuedTaskRecord":
         client = await self._get_client()
         args = self._enqueue_args(record, publish=publish)
         args = [*args[:8], key, *args[8:]]
-        outcome = await _eval_script(
-            client,
-            _ENQUEUE_KEYED_SCRIPT,
-            [self._ready_key, self._scheduled_key, self._queue_index_key(record.queue)],
-            args,
-        )
-        if int(outcome[0]) == 1:
-            return record
-        existing = await self.get_task(UUID(str(_decode(outcome[1]))))
-        return existing if existing is not None else record
+        keys = [self._ready_key, self._scheduled_key, self._queue_index_key(record.queue)]
+        for _ in range(_ENQUEUE_KEYED_MAX_ATTEMPTS):
+            outcome = await _eval_script(client, _ENQUEUE_KEYED_SCRIPT, keys, args)
+            if outcome and int(outcome[0]) == 1:
+                if publish and self._notifications and record.status == "pending" and record.is_due:
+                    self._record_wakeup_emitted()
+                return record
+            existing = self._decode_keyed_outcome(outcome)
+            if existing is not None:
+                return existing
+        msg = f"Deduplication key {key!r} repeatedly pointed to a missing task record."
+        raise RuntimeError(msg)
 
     def _index_action(self, record: "QueuedTaskRecord") -> "tuple[str, str]":
         if record.status == "pending" and record.is_due:
@@ -2603,7 +3088,7 @@ class RedisQueueBackend(BaseQueueBackend):
             queue=queue,
             execution_backend=execution_backend,
             execution_profile=execution_profile,
-            status="scheduled" if scheduled_at is not None and scheduled_at > _utc_now() else "pending",
+            status="scheduled" if scheduled_at is not None and scheduled_at > now else "pending",
             priority=priority,
             max_retries=max_retries,
             scheduled_at=scheduled_at,
@@ -2623,16 +3108,6 @@ class RedisQueueBackend(BaseQueueBackend):
             self._enqueue_args(record, publish=publish),
         )
 
-    async def _save_new_records(self, records: "Sequence[QueuedTaskRecord]", *, publish: "bool") -> "None":
-        if not records:
-            return
-        client = await self._get_client()
-        pipeline = _create_pipeline(client)
-        for record in records:
-            keys = [self._ready_key, self._scheduled_key, self._queue_index_key(record.queue)]
-            pipeline.eval(_ENQUEUE_SCRIPT, len(keys), *keys, *self._enqueue_args(record, publish=publish))
-        await _execute_pipeline(pipeline)
-
     def _enqueue_args(self, record: "QueuedTaskRecord", *, publish: "bool") -> "list[str]":
         due = record.status == "pending" and record.is_due
         score = _ready_score(record) if due else _scheduled_score(record.scheduled_at)
@@ -2643,9 +3118,9 @@ class RedisQueueBackend(BaseQueueBackend):
             "1" if due else "0",
             repr(score),
             self._wakeup_channel,
-            _json_dumps({"event": "task_available"}),
+            _TASK_AVAILABLE_PAYLOAD,
             "1" if publish and self._notifications else "0",
-            repr(_maintenance_score(record.expires_at)),
+            repr(_scheduled_score(record.expires_at)),
         ]
         for field, value in self._record_to_mapping(record).items():
             args.append(field)
@@ -2653,9 +3128,14 @@ class RedisQueueBackend(BaseQueueBackend):
         return args
 
     async def _list_records_by_statuses(self, statuses: "tuple[str, ...]") -> "list[QueuedTaskRecord]":
+        if not statuses:
+            return []
         client = await self._get_client()
-        member_sets = await _pipeline_smembers(client, [self._status_key(status) for status in statuses])
-        task_ids = {value for member_set in member_sets for value in member_set}
+        pipeline = client.pipeline(transaction=False)
+        for status in statuses:
+            pipeline.smembers(self._status_key(status))
+        member_sets = await _execute_pipeline(pipeline)
+        task_ids = {value for member_set in member_sets for value in (member_set or ())}
         return await self._records_from_ids(tuple(task_ids))
 
     async def _list_candidate_ids(
@@ -2669,15 +3149,18 @@ class RedisQueueBackend(BaseQueueBackend):
             raw_ids = (
                 await client.smembers(status_key)
                 if queue is None
-                else await _client_sinter(client, status_key, self._queue_index_key(queue))
+                else (await _await_if_needed(client.sinter(status_key, self._queue_index_key(queue))) or ())
             )
         elif queue is None:
-            raw_ids = await _client_sunion(client, *(self._status_key(item) for item in statuses))
+            raw_ids = await _await_if_needed(client.sunion(*(self._status_key(item) for item in statuses))) or ()
         else:
             queue_key = self._queue_index_key(queue)
-            sets = await _pipeline_sinter(client, [(self._status_key(item), queue_key) for item in statuses])
-            raw_ids = {member for member_set in sets for member in member_set}
-        return sorted({str(_decode(task_id)) for task_id in raw_ids})
+            pipeline = client.pipeline(transaction=False)
+            for item in statuses:
+                pipeline.sinter(self._status_key(item), queue_key)
+            sets = await _execute_pipeline(pipeline)
+            raw_ids = {member for member_set in sets for member in (member_set or ())}
+        return list({str(_decode(task_id)) for task_id in raw_ids})
 
     async def _load_listing_candidates(
         self, client: "ClientLike", candidate_ids: "Sequence[str]", *, task_name: "str | None", key: "str | None"
@@ -2685,10 +3168,12 @@ class RedisQueueBackend(BaseQueueBackend):
         matched: "list[tuple[float, str]]" = []
         for start in range(0, len(candidate_ids), _LIST_HMGET_BATCH_SIZE):
             batch_ids = candidate_ids[start : start + _LIST_HMGET_BATCH_SIZE]
-            task_keys = [f"{self._key_prefix}:task:{task_id}" for task_id in batch_ids]
-            batch_rows = await _pipeline_hmget(client, task_keys, _LIST_HMGET_FIELDS)
+            pipeline = client.pipeline(transaction=False)
+            for task_id in batch_ids:
+                pipeline.hmget(f"{self._key_prefix}:task:{task_id}", _LIST_HMGET_FIELDS)
+            batch_rows = await _execute_pipeline(pipeline)
             for values in batch_rows:
-                candidate = self._parse_listing_candidate(values, task_name=task_name, key=key)
+                candidate = self._parse_listing_candidate(list(values or ()), task_name=task_name, key=key)
                 if candidate is not None:
                     matched.append(candidate)
         return matched
@@ -2714,7 +3199,7 @@ class RedisQueueBackend(BaseQueueBackend):
         score = (
             float(str(raw_score))
             if raw_score not in {None, ""}
-            else _maintenance_score(_deserialize_datetime(raw_created_at))
+            else _scheduled_score(_deserialize_datetime(raw_created_at))
         )
         return (score, str(raw_id))
 
@@ -2737,11 +3222,17 @@ class RedisQueueBackend(BaseQueueBackend):
         raise QueueConfigurationError(msg)
 
     async def _records_from_ids(self, task_ids: "Iterable[Any]") -> "list[QueuedTaskRecord]":
-        task_keys = [self._task_key(UUID(str(_decode(value)))) for value in task_ids]
-        mappings = await _pipeline_hgetall(await self._get_client(), task_keys)
+        task_keys = [f"{self._key_prefix}:task:{_decode(value)}" for value in task_ids]
+        if not task_keys:
+            return []
+        client = await self._get_client()
+        pipeline = client.pipeline(transaction=False)
+        for key in task_keys:
+            pipeline.hgetall(key)
+        mappings = await _execute_pipeline(pipeline)
         records: "list[QueuedTaskRecord]" = []
         for mapping in mappings:
-            decoded = _decode_mapping(mapping)
+            decoded = _decode_mapping(cast("dict[Any, Any]", mapping))
             if decoded:
                 records.append(self._record_from_mapping(decoded))
         return records
@@ -2749,10 +3240,6 @@ class RedisQueueBackend(BaseQueueBackend):
     async def _client_hget(self, name: "str", key: "str") -> "Any":
         client = await self._get_client()
         return await client.hget(name, key)
-
-    async def _client_hgetall(self, name: "str") -> "dict[str, Any]":
-        client = await self._get_client()
-        return _decode_mapping(await client.hgetall(name))
 
     @property
     def _tasks_key(self) -> "str":
@@ -2846,8 +3333,8 @@ class RedisQueueBackend(BaseQueueBackend):
         return {
             "id": str(record.id),
             "task_name": record.task_name,
-            "args": _json_dumps(list(record.args)),
-            "kwargs": _json_dumps(record.kwargs),
+            "args": _encode_json(list(record.args)),
+            "kwargs": _encode_json(record.kwargs),
             "queue": record.queue,
             "queue_index_key": self._queue_index_key(record.queue),
             "execution_backend": record.execution_backend,
@@ -2861,24 +3348,24 @@ class RedisQueueBackend(BaseQueueBackend):
             "retry_count": str(record.retry_count),
             "scheduled_at": _serialize_datetime(record.scheduled_at),
             "expires_at": _serialize_datetime(record.expires_at),
-            "expires_score": repr(_maintenance_score(record.expires_at)),
+            "expires_score": repr(_scheduled_score(record.expires_at)),
             "dispatch_checked_at": _serialize_datetime(record.dispatch_checked_at),
-            "dispatch_checked_score": repr(_maintenance_score(record.dispatch_checked_at))
+            "dispatch_checked_score": repr(_scheduled_score(record.dispatch_checked_at))
             if record.dispatch_checked_at is not None
             else "",
             "created_at": _serialize_datetime(record.created_at),
-            "created_score": repr(_maintenance_score(record.created_at)),
+            "created_score": repr(_scheduled_score(record.created_at)),
             "queued_at": _serialize_datetime(record.queued_at),
             "started_at": _serialize_datetime(record.started_at),
-            "started_score": repr(_maintenance_score(record.started_at)),
+            "started_score": repr(_scheduled_score(record.started_at)),
             "completed_at": _serialize_datetime(record.completed_at),
-            "completed_score": repr(_maintenance_score(record.completed_at)),
+            "completed_score": repr(_scheduled_score(record.completed_at)),
             "heartbeat_at": _serialize_datetime(record.heartbeat_at),
-            "heartbeat_score": repr(_maintenance_score(record.heartbeat_at)),
-            "result": _json_dumps(record.result),
+            "heartbeat_score": repr(_scheduled_score(record.heartbeat_at)),
+            "result": _encode_json(record.result),
             "error": record.error or "",
             "key": record.key or "",
-            "metadata": _json_dumps(record.metadata),
+            "metadata": _encode_json(record.metadata),
             "ready_score": repr(_ready_score(record)),
         }
 
@@ -2886,8 +3373,8 @@ class RedisQueueBackend(BaseQueueBackend):
         return QueuedTaskRecord(
             id=UUID(str(mapping["id"])),
             task_name=str(mapping["task_name"]),
-            args=tuple(_json_loads(mapping.get("args"), [])),
-            kwargs=dict(_json_loads(mapping.get("kwargs"), {})),
+            args=tuple(_decode_json(mapping.get("args"), [])),
+            kwargs=dict(_decode_json(mapping.get("kwargs"), {})),
             queue=str(mapping.get("queue") or "default"),
             execution_backend=str(mapping.get("execution_backend") or "local"),
             execution_profile=str(mapping["execution_profile"]) if mapping.get("execution_profile") else None,
@@ -2905,122 +3392,19 @@ class RedisQueueBackend(BaseQueueBackend):
             started_at=_deserialize_datetime(mapping.get("started_at")),
             completed_at=_deserialize_datetime(mapping.get("completed_at")),
             heartbeat_at=_deserialize_datetime(mapping.get("heartbeat_at")),
-            result=_json_loads(mapping.get("result"), None),
+            result=_decode_json(mapping.get("result"), None),
             error=str(mapping["error"]) if mapping.get("error") else None,
             key=str(mapping["key"]) if mapping.get("key") else None,
-            metadata=dict(_json_loads(mapping.get("metadata"), {})),
+            metadata=dict(_decode_json(mapping.get("metadata"), {})),
         )
-
-
-def _create_pipeline(client: "ClientLike") -> "PipelineLike":
-    try:
-        return client.pipeline(transaction=False)
-    except TypeError:
-        return client.pipeline()
-
-
-async def _execute_pipeline(pipeline: "PipelineLike") -> "list[Any]":
-    result = pipeline.execute()
-    if inspect.isawaitable(result):
-        return list(await result)
-    return list(cast("list[Any]", result))
-
-
-async def _eval_script(client: "ClientLike", script: "str", keys: "list[str]", args: "list[str]") -> "list[Any]":
-    result = client.eval(script, len(keys), *keys, *args)
-    if inspect.isawaitable(result):
-        result = await result
-    if result is None:
-        return []
-    return list(cast("list[Any]", result))
-
-
-async def _pipeline_hgetall(client: "ClientLike", keys: "list[str]") -> "list[dict[Any, Any]]":
-    if not keys:
-        return []
-    pipeline = _create_pipeline(client)
-    for key in keys:
-        pipeline.hgetall(key)
-    return cast("list[dict[Any, Any]]", await _execute_pipeline(pipeline))
-
-
-async def _pipeline_smembers(client: "ClientLike", keys: "list[str]") -> "list[set[Any]]":
-    if not keys:
-        return []
-    pipeline = _create_pipeline(client)
-    for key in keys:
-        pipeline.smembers(key)
-    return [set(result) for result in await _execute_pipeline(pipeline)]
-
-
-async def _pipeline_scard(client: "ClientLike", keys: "list[str]") -> "list[int]":
-    if not keys:
-        return []
-    pipeline = _create_pipeline(client)
-    for key in keys:
-        pipeline.scard(key)
-    return [int(result) for result in await _execute_pipeline(pipeline)]
-
-
-async def _client_sinter(client: "ClientLike", *keys: "str") -> "set[Any]":
-    if not keys:
-        return set()
-    result = cast("Any", client).sinter(*keys)
-    if inspect.isawaitable(result):
-        result = await result
-    return set(result or ())
-
-
-async def _client_sunion(client: "ClientLike", *keys: "str") -> "set[Any]":
-    if not keys:
-        return set()
-    result = cast("Any", client).sunion(*keys)
-    if inspect.isawaitable(result):
-        result = await result
-    return set(result or ())
-
-
-async def _pipeline_sinter(client: "ClientLike", key_pairs: "Sequence[tuple[str, str]]") -> "list[set[Any]]":
-    if not key_pairs:
-        return []
-    pipeline = _create_pipeline(client)
-    for left, right in key_pairs:
-        cast("Any", pipeline).sinter(left, right)
-    return [set(result or ()) for result in await _execute_pipeline(pipeline)]
-
-
-async def _pipeline_hmget(client: "ClientLike", keys: "Sequence[str]", fields: "Sequence[str]") -> "list[list[Any]]":
-    if not keys:
-        return []
-    pipeline = _create_pipeline(client)
-    field_list = list(fields)
-    for key in keys:
-        cast("Any", pipeline).hmget(key, field_list)
-    return [list(result or ()) for result in await _execute_pipeline(pipeline)]
 
 
 def _utc_now() -> "datetime":
     return datetime.now(UTC)
 
 
-_MIN_DATETIME = datetime(1, 1, 1, tzinfo=UTC)
-
-
 def _stale_sort_key(record: "QueuedTaskRecord") -> "tuple[datetime, str]":
-    """Order stale candidates oldest-heartbeat-first, then by record id.
-
-    Returns:
-        A sort key of (effective heartbeat, record id).
-    """
     return (record.heartbeat_at or _MIN_DATETIME, str(record.id))
-
-
-def _serialize_datetime(value: "datetime | None") -> "str":
-    if value is None:
-        return ""
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=UTC)
-    return value.astimezone(UTC).isoformat()
 
 
 def _deserialize_datetime(value: "Any") -> "datetime | None":
@@ -3028,69 +3412,22 @@ def _deserialize_datetime(value: "Any") -> "datetime | None":
     if not value:
         return None
     parsed = datetime.fromisoformat(str(value))
-    if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=UTC)
-    return parsed.astimezone(UTC)
-
-
-_PRIORITY_STRIDE = 1e13
+    return _as_utc(parsed)
 
 
 def _ready_score(record: "QueuedTaskRecord") -> "float":
-    queued = record.queued_at
-    if queued.tzinfo is None:
-        queued = queued.replace(tzinfo=UTC)
-    queued_ms = queued.astimezone(UTC).timestamp() * 1000.0
+    queued_ms = _as_utc(record.queued_at).timestamp() * 1000.0
     return (-record.priority) * _PRIORITY_STRIDE + queued_ms
 
 
 def _scheduled_score(value: "datetime | None") -> "float":
     if value is None:
         return 0.0
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=UTC)
-    return value.astimezone(UTC).timestamp() * 1000.0
-
-
-def _maintenance_score(value: "datetime | None") -> "float":
-    """Return an ordered-set score for a maintenance timestamp."""
-    return _scheduled_score(value)
-
-
-def _decode(value: "Any") -> "Any":
-    if isinstance(value, bytes):
-        return value.decode()
-    return value
-
-
-def _decode_flat_mapping(values: "Sequence[Any]") -> "dict[str, Any]":
-    return {str(_decode(values[index])): _decode(values[index + 1]) for index in range(0, len(values), 2)}
-
-
-def _decode_mapping(mapping: "dict[Any, Any]") -> "dict[str, Any]":
-    return {str(_decode(key)): _decode(value) for key, value in mapping.items()}
-
-
-def _json_default(value: "Any") -> "Any":
-    if isinstance(value, datetime):
-        return _serialize_datetime(value)
-    msg = f"Object of type {type(value).__name__} is not JSON serializable"
-    raise TypeError(msg)
-
-
-def _json_dumps(value: "Any") -> "str":
-    return json.dumps(value, default=_json_default, separators=(",", ":"), sort_keys=True)
-
-
-def _json_loads(value: "Any", default: "Any") -> "Any":
-    value = _decode(value)
-    if value in {None, ""}:
-        return default
-    return json.loads(str(value))
+    return _as_utc(value).timestamp() * 1000.0
 
 
 def _reservation_from_payload(raw: "Any") -> "TaskReservation":
-    data = json.loads(str(raw))
+    data = _decode_json(raw, {})
     return TaskReservation(
         key=str(data["key"]),
         task_id=UUID(str(data["task_id"])),
@@ -3101,7 +3438,7 @@ def _reservation_from_payload(raw: "Any") -> "TaskReservation":
 
 def _coerce_status(value: "Any") -> "TaskStatus":
     status = str(_decode(value))
-    if status not in _STATUS_VALUES:
+    if status not in VALID_TASK_STATUSES:
         msg = f"Unknown queued task status from Redis-protocol queue backend: {status!r}"
         raise ValueError(msg)
     return cast("TaskStatus", status)
@@ -3128,22 +3465,14 @@ async def _receive_pubsub_message(pubsub: "PubSubLike") -> "bool":
 async def _close_pubsub(pubsub: "PubSubLike", channel: "str") -> "None":
     """Attempt both unsubscribe and close, retaining cancellation priority."""
     error: BaseException | None = None
-    unsubscribe = getattr(pubsub, "unsubscribe", None)
-    if unsubscribe is not None:
-        try:
-            result = unsubscribe(channel)
-            if inspect.isawaitable(result):
-                await result
-        except (Exception, asyncio.CancelledError) as exc:  # noqa: BLE001 - finish owned cleanup before reraising.
+    try:
+        await _await_if_needed(pubsub.unsubscribe(channel))
+    except (Exception, asyncio.CancelledError) as exc:  # noqa: BLE001 - finish owned cleanup before reraising.
+        error = exc
+    try:
+        await _await_if_needed(pubsub.aclose())
+    except (Exception, asyncio.CancelledError) as exc:  # noqa: BLE001 - finish owned cleanup before reraising.
+        if error is None or (isinstance(error, Exception) and not isinstance(exc, Exception)):
             error = exc
-    close = getattr(pubsub, "aclose", None) or getattr(pubsub, "close", None)
-    if close is not None:
-        try:
-            result = close()
-            if inspect.isawaitable(result):
-                await result
-        except (Exception, asyncio.CancelledError) as exc:  # noqa: BLE001 - finish owned cleanup before reraising.
-            if error is None or (isinstance(error, Exception) and not isinstance(exc, Exception)):
-                error = exc
     if error is not None:
         raise error

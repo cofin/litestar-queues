@@ -2,6 +2,8 @@
 
 import asyncio
 import logging
+import math
+import random
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -49,6 +51,7 @@ __all__ = (
 EXTERNAL_DISPATCH_RESERVATION_PREFIX = "__litestar_queues_dispatching__:"
 STALE_HEARTBEAT_ERROR = "Task heartbeat stale"
 VALID_TASK_STATUSES: "frozenset[str]" = frozenset(get_args(TaskStatus))
+_RANDOM = random.SystemRandom()
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,6 +82,10 @@ def interruption_count(record: "QueuedTaskRecord") -> "int":
     value = record.metadata.get("interruptions")
     if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
         return 0
+    if isinstance(value, float) and not math.isfinite(value):
+        return 0
+    if isinstance(value, Decimal) and not value.is_finite():
+        return 0
     count = int(value)
     return max(0, count)
 
@@ -91,19 +98,61 @@ def attempts_consumed(record: "QueuedTaskRecord") -> "int":
     spend the record's retry budget.
 
     Returns:
-        ``retry_count`` less the recorded interruptions.
+        ``retry_count`` less the recorded interruptions, clamped at ``0``.
     """
-    return record.retry_count - interruption_count(record)
+    return max(0, record.retry_count - interruption_count(record))
 
 
 def retry_schedule(record: "QueuedTaskRecord", *, now: "datetime | None" = None) -> "tuple[datetime, datetime | None]":
-    """Return refreshed queue and optional due timestamps for a retry."""
+    """Return refreshed queue and optional due timestamps for a retry.
+
+    Reads ``record.metadata["retry_backoff"]`` with optional ``initial_delay``
+    (default ``0.0``), ``multiplier`` (default ``1.0``), ``max_delay`` (default
+    ``None``), and ``jitter`` (default ``0.0``). When ``multiplier ** attempts``
+    overflows, the delay clamps to ``float(max_delay)`` if ``max_delay`` is set
+    and re-raises ``OverflowError`` otherwise.
+
+    When ``jitter`` is finite and greater than ``0``, adds random additive
+    seconds drawn uniformly from ``[0, jitter]`` via ``random.SystemRandom()``.
+    When ``jitter`` is absent, ``0``, negative, non-numeric, or non-finite, no
+    random draw occurs. If ``max_delay`` is set, the combined delay (base delay
+    plus jitter) is capped at ``float(max_delay)``.
+
+    Returns:
+        A ``(queued_at, retry_at)`` pair where ``retry_at`` is ``None`` when
+        the computed delay is not positive.
+    """
     queued_at = now or datetime.now(UTC)
     value = record.metadata.get("retry_backoff")
     if not isinstance(value, dict):
         return queued_at, None
-    delay = float(value.get("initial_delay", 0.0)) * float(value.get("multiplier", 1.0)) ** attempts_consumed(record)
+    raw_initial = value.get("initial_delay", 0.0)
+    raw_multiplier = value.get("multiplier", 1.0)
     max_delay = value.get("max_delay")
+    attempts = attempts_consumed(record)
+    try:
+        initial_delay = float(raw_initial)
+        if initial_delay == 0.0:
+            delay = 0.0
+        else:
+            multiplier = float(raw_multiplier)
+            delay = float(initial_delay * (multiplier**attempts))
+    except OverflowError:
+        if max_delay is None:
+            raise
+        delay = float(max_delay)
+    else:
+        if not math.isfinite(delay):
+            if max_delay is None:
+                msg = "Retry delay overflowed to a non-finite value."
+                raise OverflowError(msg)
+            delay = float(max_delay)
+    raw_jitter = value.get("jitter", 0.0)
+    jitter = (
+        float(raw_jitter) if not isinstance(raw_jitter, bool) and isinstance(raw_jitter, (int, float, Decimal)) else 0.0
+    )
+    if jitter > 0 and math.isfinite(jitter):
+        delay += _RANDOM.uniform(0.0, jitter)
     if max_delay is not None:
         delay = min(delay, float(max_delay))
     return queued_at, queued_at + timedelta(seconds=delay) if delay > 0 else None
@@ -141,6 +190,12 @@ class BaseQueueBackend:
     def _set_transport_observability_runtime(self, runtime: "QueueObservabilityRuntimeProtocol | None") -> "None":
         """Attach the package runtime used for backend-owned transport metrics."""
         self._transport_observability_runtime = runtime
+
+    def _set_package_observability_enabled(self, enabled: "bool") -> "None":
+        """Configure whether package observability replaces backend-native telemetry."""
+
+    def _set_sqlcommenter_enabled(self, enabled: "bool") -> "None":
+        """Configure whether SQLCommenter attribution is attached to backend statements."""
 
     def _transport_metric_attributes(self) -> "dict[str, str]":
         backend = queue_backend_name(self.config.queue_backend) if self.config is not None else "custom"
@@ -1037,7 +1092,7 @@ def record_matches_filters(
 
 
 def _contains_items(source: "Mapping[str, Any]", expected: "Mapping[str, Any]") -> "bool":
-    return all(source.get(key) == value for key, value in expected.items())
+    return all(key in source and source[key] == value for key, value in expected.items())
 
 
 def stale_requeue_error(current_error: "str | None") -> "str":
@@ -1063,3 +1118,11 @@ def stale_requeue_priority(priority: "int", policy: "StaleRequeuePriority") -> "
     if policy == "preserve":
         return priority
     return min(priority, policy)
+
+
+def _validate_terminal_ttl(value: "float | None", *, name: "str") -> "None":
+    if value is not None and (
+        isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0
+    ):
+        msg = f"{name} must be greater than 0 and finite."
+        raise QueueConfigurationError(msg)

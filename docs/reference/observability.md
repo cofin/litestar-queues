@@ -6,6 +6,8 @@ See [Observability](../events/observability.md) for configuration patterns, W3C 
 
 ## Configuration
 
+`ObservabilityConfig.metric_prefix` replaces the leading namespace root (`litestar_queues` by default) on exported Prometheus collector names rather than doubling it.
+
 ::: litestar_queues.observability.ObservabilityConfig
     options:
       inherited_members: false

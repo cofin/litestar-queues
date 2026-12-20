@@ -16,6 +16,7 @@ from litestar_queues import (
 from litestar_queues.events import QueueEventRetentionRule
 from litestar_queues.exceptions import QueueConfigurationError
 from litestar_queues.execution.base import DispatchRepairResult, ExternalReconciliationResult
+from litestar_queues.execution.cloudtasks import CloudTasksExecutionConfig
 from litestar_queues.maintenance import MAINTENANCE_NAME, PHASE_ORDER, build_maintenance_route
 from litestar_queues.models import QueueBackendCapabilities, ScheduleAssertionResult, StaleTaskRecoveryResult
 
@@ -125,6 +126,7 @@ class _StubService:
         self.expire_calls: "list[int | None]" = []
         self.reconcile_calls: "list[int | None]" = []
         self.recover_calls: "list[tuple[timedelta, int | None]]" = []
+        self.recover_resident_flags: "list[bool]" = []
         self.schedules_calls: "list[int | None]" = []
         self.has_schedules_calls: "list[bool]" = []
         self.reassert_resident_flags: "list[bool]" = []
@@ -176,9 +178,15 @@ class _StubService:
         return self.reconcile_result
 
     async def recover_stale_tasks(
-        self, *, stale_after: "timedelta", worker_id: "str | None" = None, limit: "int | None" = None
+        self,
+        *,
+        stale_after: "timedelta",
+        worker_id: "str | None" = None,
+        limit: "int | None" = None,
+        include_resident_only: "bool" = True,
     ) -> "StaleTaskRecoveryResult":
         self.recover_calls.append((stale_after, limit))
+        self.recover_resident_flags.append(include_resident_only)
         if self.clock is not None:
             self.clock.value += self.recover_advance
         if self.recover_error is not None:
@@ -342,6 +350,7 @@ async def test_all_enabled_phases_run_once_in_fixed_order() -> "None":
     assert stub.expire_calls == [1000]
     assert stub.reconcile_calls == [100]
     assert stub.recover_calls == [(timedelta(seconds=60), 100)]
+    assert stub.recover_resident_flags == [False]
     assert stub.schedules_calls == [100]
     assert backend.cleanup_calls == [(FIXED_NOW - timedelta(seconds=3600), 1000)]
     assert event_log.calls == [(FIXED_NOW - timedelta(seconds=7200), 1000)]
@@ -772,3 +781,68 @@ def test_build_maintenance_route_merges_and_overrides_opt() -> "None":
     assert route.opt.get("exclude_from_csrf") is True
     assert route.opt.get("exclude_from_auth") is False
     assert route.opt.get("custom") == "value"
+
+
+async def test_stale_phase_marks_partial_when_repair_hits_limit() -> "None":
+    backend = _StubBackend()
+    stub = _StubService(backend=backend, is_external=False)
+    repair = DispatchRepairResult(examined=2, changed=1, failed=0, unchanged=1, limit_reached=True)
+    stub.recover_result = StaleTaskRecoveryResult(requeued=1, failed=0, repair=repair)
+
+    summary = await _run(stub, QueueMaintenanceConfig(stale_after=60.0), phases=["stale"])
+
+    assert summary.outcome == "partial"
+    assert summary.phases[0].status == "partial"
+    assert summary.phases[0].error is None
+    assert summary.phases[0].repair == repair
+
+
+@pytest.mark.parametrize("route_path", ["https://evil.example/maintenance", "//evil.example/maintenance"])
+def test_maintenance_route_rejects_scheme_and_netloc(route_path: "str") -> "None":
+    with pytest.raises(QueueConfigurationError, match="route_path"):
+        QueueMaintenanceConfig(route_path=route_path)
+
+
+def test_maintenance_config_from_cloud_tasks_inherits_and_overrides() -> "None":
+    source_opt = {"custom": "yes"}
+    cloud_tasks = CloudTasksExecutionConfig(
+        project_id="example-project",
+        location="us-central1",
+        queue_id="queue-consumer",
+        service_url="https://consumer.example.run.app",
+        service_account_email="queues@example-project.iam.gserviceaccount.com",
+        verify_oidc=True,
+        trust_platform_auth=False,
+        opt=source_opt,
+    )
+
+    inherited = QueueMaintenanceConfig.from_cloud_tasks(cloud_tasks, stale_after=120.0)
+
+    assert inherited.mount_route is True
+    assert inherited.verify_oidc is True
+    assert inherited.trust_platform_auth is False
+    assert inherited.oidc_audience == "https://consumer.example.run.app"
+    assert inherited.oidc_service_account_email == "queues@example-project.iam.gserviceaccount.com"
+    assert inherited.opt == {"custom": "yes"}
+    assert inherited.opt is not cloud_tasks.opt
+    assert inherited.guards == ()
+    assert inherited.stale_after == 120.0
+
+    overridden = QueueMaintenanceConfig.from_cloud_tasks(
+        cloud_tasks,
+        mount_route=False,
+        verify_oidc=False,
+        trust_platform_auth=True,
+        oidc_audience="https://override.example.run.app",
+        oidc_service_account_email="maint@example-project.iam.gserviceaccount.com",
+        opt={"override": True},
+        expire_limit=50,
+    )
+
+    assert overridden.mount_route is False
+    assert overridden.verify_oidc is False
+    assert overridden.trust_platform_auth is True
+    assert overridden.oidc_audience == "https://override.example.run.app"
+    assert overridden.oidc_service_account_email == "maint@example-project.iam.gserviceaccount.com"
+    assert overridden.opt == {"override": True}
+    assert overridden.expire_limit == 50

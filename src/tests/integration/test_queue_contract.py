@@ -559,6 +559,17 @@ async def test_backend_contract_maintenance_expires(queue_backend: "BaseQueueBac
     assert await queue_backend.release_maintenance("queue-maintenance", "token-b") is True
 
 
+async def test_backend_contract_maintenance_renews_same_token(queue_backend: "BaseQueueBackend") -> "None":
+    """Reacquiring with the holding token succeeds and extends the lease deadline."""
+    assert (
+        await queue_backend.acquire_maintenance("queue-maintenance", "token-a", ttl=timedelta(milliseconds=250)) is True
+    )
+    assert await queue_backend.acquire_maintenance("queue-maintenance", "token-a", ttl=timedelta(seconds=60)) is True
+    await asyncio.sleep(0.4)
+    assert await queue_backend.acquire_maintenance("queue-maintenance", "token-b", ttl=timedelta(seconds=60)) is False
+    assert await queue_backend.release_maintenance("queue-maintenance", "token-a") is True
+
+
 async def test_memory_backend_notifications_wake_waiters() -> "None":
     backend = InMemoryQueueBackend()
     waiter = asyncio.create_task(backend.wait_for_wakeups(timeout=1))

@@ -3,28 +3,43 @@
 # ruff: noqa: SLF001
 
 import hashlib
-import inspect
-import json
-from dataclasses import fields
-from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
 
+from litestar_queues.backends.redis._codec import decode as _decode
+from litestar_queues.backends.redis._codec import decode_flat_mapping as _decode_flat_mapping
+from litestar_queues.backends.redis._codec import decode_json as _decode_json
+from litestar_queues.backends.redis._codec import decode_mapping as _decode_mapping
+from litestar_queues.backends.redis._codec import encode_json as _encode_json
+from litestar_queues.backends.redis._codec import eval_script_pipeline as _eval_script_pipeline
+from litestar_queues.backends.redis._codec import execute_pipeline as _execute_pipeline
+from litestar_queues.backends.redis._codec import serialize_datetime as _serialize_datetime
 from litestar_queues.events._history_buffer import _HistoryBuffer
 from litestar_queues.events._log_records import (
+    event_entity_key,
     event_log_record_from_event,
     event_log_record_sort_key,
     optional_float,
     optional_int,
     optional_str,
     parse_datetime,
+    require_identical_event,
 )
-from litestar_queues.events.history import QueueEventLogRecord
+from litestar_queues.events.history import QueueEventLogRecord, event_extra_filter_matches, validate_event_extra_filter
+from litestar_queues.events.query import (
+    match_event_record,
+    paginate_event_records,
+    require_unpaginated_query,
+    sort_event_records,
+    summarize_event_records,
+)
 from litestar_queues.exceptions import QueueConfigurationError
+from litestar_queues.models import _ensure_utc_datetime
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
+    from datetime import datetime
 
-    from litestar_queues.backends._protocol import ClientLike, PipelineLike
+    from litestar_queues.backends._protocol import ClientLike
     from litestar_queues.backends.redis.backend import RedisQueueBackend
     from litestar_queues.events import EventHistoryConfig, QueueEvent, QueueEventStageSummary
     from litestar_queues.events.query import QueueEventQuery
@@ -35,6 +50,7 @@ __all__ = ("RedisQueueEventLog",)
 _INITIALIZE_EVENT_SCRIPT = """
 if redis.call('EXISTS', KEYS[1]) == 0 then
     redis.call('HSET', KEYS[1], unpack(ARGV))
+    return nil
 end
 return redis.call('HGETALL', KEYS[1])
 """
@@ -80,9 +96,6 @@ class RedisQueueEventLog:
         Returns:
             The matching page.
         """
-        from litestar_queues.events.history import event_extra_filter_matches, validate_event_extra_filter
-        from litestar_queues.events.query import match_event_record, paginate_event_records, sort_event_records
-
         resolved_extra = validate_event_extra_filter(extra, self._config.extra_columns)
         await self.flush_events()
         client = await self._backend._get_client()
@@ -98,8 +111,6 @@ class RedisQueueEventLog:
 
     async def summarize_stages(self, query: "QueueEventQuery | None" = None) -> "list[QueueEventStageSummary]":
         """Return per-stage event history aggregates."""
-        from litestar_queues.events.query import match_event_record, require_unpaginated_query, summarize_event_records
-
         require_unpaginated_query(query)
         await self.flush_events()
         client = await self._backend._get_client()
@@ -110,7 +121,7 @@ class RedisQueueEventLog:
         ]
         return summarize_event_records(records)
 
-    async def cleanup_events(  # noqa: C901
+    async def cleanup_events(
         self,
         *,
         before: "datetime",
@@ -123,110 +134,167 @@ class RedisQueueEventLog:
         Returns:
             Number of removed event-history records.
         """
-        from litestar_queues.events.query import match_event_record
-
+        if limit is not None and limit <= 0:
+            return 0
+        if exclude and any(not ex.filters() for ex in exclude):
+            return 0
         await self.flush_events()
         client = await self._backend._get_client()
         index_key = self._select_index_key(match)
+        filtered, orphans = await self._collect_cleanup_candidates(
+            client, index_key=index_key, before=before, match=match, exclude=exclude, limit=limit
+        )
+        filtered.sort(key=lambda item: event_log_record_sort_key(item[0]))
+        if limit is not None:
+            filtered = filtered[:limit]
+        global_key = self._backend._event_log_global_key()
+        pipeline = client.pipeline(transaction=False)
+        delete_positions: "list[int]" = []
+        op_index = 0
+        for orphan_id in orphans:
+            pipeline.zrem(global_key, orphan_id)
+            op_index += 1
+            if index_key != global_key:
+                pipeline.zrem(index_key, orphan_id)
+                op_index += 1
+        for record, mapping in filtered:
+            index_keys = _decode_json(mapping.get("index_keys"), [])
+            event_key = self._backend._event_log_event_key(record.event_id)
+            pipeline.delete(event_key)
+            delete_positions.append(op_index)
+            op_index += 1
+            pipeline.zrem(global_key, record.event_id)
+            op_index += 1
+            for i_key in index_keys:
+                if str(i_key) != global_key:
+                    pipeline.zrem(str(i_key), record.event_id)
+                    op_index += 1
+        if op_index == 0:
+            return 0
+        results = await _execute_pipeline(pipeline)
+        return sum(int(results[position]) for position in delete_positions)
+
+    async def _collect_cleanup_candidates(
+        self,
+        client: "ClientLike",
+        *,
+        index_key: "str",
+        before: "datetime",
+        match: "QueueEventQuery | None",
+        exclude: "Sequence[QueueEventQuery]",
+        limit: "int | None",
+    ) -> "tuple[list[tuple[QueueEventLogRecord, dict[str, Any]]], list[str]]":
         max_score = f"({_score_datetime(before)}"
+        filtered: "list[tuple[QueueEventLogRecord, dict[str, Any]]]" = []
+        orphans: "list[str]" = []
+        if limit is None:
+            event_ids = await client.zrangebyscore(index_key, "-inf", max_score)
+            self._partition_cleanup_batch(
+                event_ids,
+                await self._mappings_from_ids(client, event_ids),
+                before=before,
+                match=match,
+                exclude=exclude,
+                filtered=filtered,
+                orphans=orphans,
+            )
+            return filtered, orphans
+        batch_size = max(limit * 4, 64)
+        offset = 0
+        exhausted = False
+        last_score: "float | None" = None
+        seen_ids: "set[str]" = set()
+        while len(filtered) < limit:
+            event_ids = await client.zrangebyscore(index_key, "-inf", max_score, start=offset, num=batch_size)
+            if not event_ids:
+                exhausted = True
+                break
+            mappings = await self._mappings_from_ids(client, event_ids)
+            seen_ids.update(str(_decode(event_id)) for event_id in event_ids)
+            self._partition_cleanup_batch(
+                event_ids, mappings, before=before, match=match, exclude=exclude, filtered=filtered, orphans=orphans
+            )
+            for mapping in reversed(mappings):
+                if mapping and mapping.get("occurred_at"):
+                    last_score = _score_datetime(parse_datetime(mapping["occurred_at"]))
+                    break
+            if len(event_ids) < batch_size:
+                exhausted = True
+                break
+            offset += len(event_ids)
+        if not exhausted and last_score is not None:
+            tied_ids = await client.zrangebyscore(index_key, last_score, last_score)
+            extra_ids = [event_id for event_id in tied_ids if str(_decode(event_id)) not in seen_ids]
+            if extra_ids:
+                self._partition_cleanup_batch(
+                    extra_ids,
+                    await self._mappings_from_ids(client, extra_ids),
+                    before=before,
+                    match=match,
+                    exclude=exclude,
+                    filtered=filtered,
+                    orphans=orphans,
+                )
+        return filtered, orphans
 
-        event_ids = await client.zrangebyscore(index_key, "-inf", max_score)
-
-        mappings = await self._mappings_from_ids(client, event_ids)
-
-        valid_records = []
-        orphans = []
+    @staticmethod
+    def _partition_cleanup_batch(
+        event_ids: "Sequence[Any]",
+        mappings: "Sequence[dict[str, Any]]",
+        *,
+        before: "datetime",
+        match: "QueueEventQuery | None",
+        exclude: "Sequence[QueueEventQuery]",
+        filtered: "list[tuple[QueueEventLogRecord, dict[str, Any]]]",
+        orphans: "list[str]",
+    ) -> "None":
         for event_id, mapping in zip(event_ids, mappings, strict=True):
             if not mapping:
-                orphans.append(_decode(event_id))
-            else:
-                record = _record_from_mapping(mapping)
-                if record.occurred_at < before:
-                    valid_records.append((record, mapping))
-
-        filtered = []
-        for record, mapping in valid_records:
+                orphans.append(str(_decode(event_id)))
+                continue
+            record = _record_from_mapping(mapping)
+            if record.occurred_at >= before:
+                continue
             if match and not match_event_record(record, match):
                 continue
             if exclude and any(match_event_record(record, ex) for ex in exclude):
                 continue
             filtered.append((record, mapping))
 
-        filtered.sort(key=lambda item: event_log_record_sort_key(item[0]))
-
-        if limit is not None:
-            filtered = filtered[:limit]
-
-        pipeline = _create_pipeline(client)
-        removed = 0
-
-        for decoded_event_id in orphans:
-            if pipeline is not None:
-                pipeline.zrem(self._backend._event_log_global_key(), str(decoded_event_id))
-            else:
-                await client.zrem(self._backend._event_log_global_key(), str(decoded_event_id))
-
-        global_key = self._backend._event_log_global_key()
-        for record, mapping in filtered:
-            index_keys = _json_loads(mapping.get("index_keys"), [])
-            event_key = self._backend._event_log_event_key(record.event_id)
-            if pipeline is not None:
-                pipeline.delete(event_key)
-                pipeline.zrem(global_key, record.event_id)
-                for i_key in index_keys:
-                    if str(i_key) != global_key:
-                        pipeline.zrem(str(i_key), record.event_id)
-            else:
-                await client.delete(event_key)
-                await client.zrem(global_key, record.event_id)
-                for i_key in index_keys:
-                    if str(i_key) != global_key:
-                        await client.zrem(str(i_key), record.event_id)
-            removed += 1
-
-        if pipeline is not None:
-            await _execute_pipeline(pipeline)
-
-        return removed
-
     async def _write_history_batch(self, records: "Sequence[QueueEventLogRecord]") -> "None":
         client = await self._backend._get_client()
         mappings = [self._mapping_from_record(record) for record in records]
-        pipeline = _create_pipeline(client)
-        initialized = []
-        for mapping in mappings:
-            arguments = [item for pair in mapping.items() for item in pair]
-            event_key = self._backend._event_log_event_key(mapping["event_id"])
-            if pipeline is not None:
-                pipeline.eval(_INITIALIZE_EVENT_SCRIPT, 1, event_key, *arguments)
-            else:
-                result = client.eval(_INITIALIZE_EVENT_SCRIPT, 1, event_key, *arguments)
-                initialized.append(await result if inspect.isawaitable(result) else result)
-        if pipeline is not None:
-            initialized = await _execute_pipeline(pipeline)
+        calls = [
+            (
+                _INITIALIZE_EVENT_SCRIPT,
+                [self._backend._event_log_event_key(mapping["event_id"])],
+                [item for pair in mapping.items() for item in pair],
+            )
+            for mapping in mappings
+        ]
+        initialized = await _eval_script_pipeline(client, calls)
 
         conflict: QueueConfigurationError | None = None
-        pipeline = _create_pipeline(client)
-        for incoming, raw in zip(mappings, initialized, strict=True):
-            stored_mapping = _decode_mapping(dict(zip(raw[::2], raw[1::2], strict=True)))
-            stored = _record_from_mapping(stored_mapping)
-            candidate = _record_from_mapping(incoming)
-            if any(
-                getattr(stored, field.name) != getattr(candidate, field.name)
-                for field in fields(stored)
-                if field.name != "created_at"
-            ):
-                message = f"Conflicting immutable queue event history record for event ID {candidate.event_id!r}."
-                conflict = conflict or QueueConfigurationError(message)
-            mapping = self._mapping_from_record(stored)
-            score = _score_datetime(stored.occurred_at)
-            for index_key in _json_loads(mapping["index_keys"], []):
-                if pipeline is not None:
-                    pipeline.zadd(str(index_key), {stored.event_id: score})
-                else:
-                    await client.zadd(str(index_key), {stored.event_id: score})
-        if pipeline is not None:
-            await _execute_pipeline(pipeline)
+        pipeline = client.pipeline(transaction=False)
+        for record, incoming, raw in zip(records, mappings, initialized, strict=True):
+            if raw is None:
+                event_id = record.event_id
+                score = _score_datetime(record.occurred_at)
+                index_keys = _decode_json(incoming["index_keys"], [])
+            else:
+                stored_mapping = _decode_flat_mapping(raw)
+                stored = _record_from_mapping(stored_mapping)
+                candidate = _record_from_mapping(incoming)
+                try:
+                    require_identical_event(stored, candidate)
+                except QueueConfigurationError as exc:
+                    conflict = conflict or exc
+                event_id = stored.event_id
+                score = _score_datetime(stored.occurred_at)
+                index_keys = _decode_json(self._mapping_from_record(stored)["index_keys"], [])
+            for index_key in index_keys:
+                pipeline.zadd(str(index_key), {event_id: score})
+        await _execute_pipeline(pipeline)
         if conflict is not None:
             raise conflict
 
@@ -253,7 +321,7 @@ class RedisQueueEventLog:
             "actor_id": record.actor_id or "",
             "level": record.level or "",
             "message": record.message or "",
-            "detail": _json_dumps(record.detail),
+            "detail": _encode_json(record.detail),
             "progress_current": _optional_number(record.progress_current),
             "progress_total": _optional_number(record.progress_total),
             "progress_percent": _optional_number(record.progress_percent),
@@ -264,7 +332,7 @@ class RedisQueueEventLog:
             "scope_key": record.scope_key or "",
             "actor": record.actor or "",
             "entity": record.entity or "",
-            "index_keys": _json_dumps(index_keys),
+            "index_keys": _encode_json(index_keys),
         }
         for extra_key, extra_val in record.extra.items():
             result_mapping[f"extra:{extra_key}"] = str(extra_val)
@@ -279,9 +347,7 @@ class RedisQueueEventLog:
         event_keys = [self._backend._event_log_event_key(str(_decode(event_id))) for event_id in event_ids]
         if not event_keys:
             return []
-        pipeline = _create_pipeline(client)
-        if pipeline is None:
-            return [_decode_mapping(await client.hgetall(key)) for key in event_keys]
+        pipeline = client.pipeline(transaction=False)
         for key in event_keys:
             pipeline.hgetall(key)
         return [_decode_mapping(cast("dict[Any, Any]", result)) for result in await _execute_pipeline(pipeline)]
@@ -292,7 +358,9 @@ class RedisQueueEventLog:
         if query.task_id is not None:
             return self._backend._event_log_task_key(query.task_id)
         if query.entity is not None:
-            return self._backend._event_log_entity_key(query.entity)
+            entity_key = query.entity if isinstance(query.entity, str) else event_entity_key(query.entity)
+            if entity_key is not None:
+                return self._backend._event_log_entity_key(entity_key)
         if query.scope_key is not None:
             return self._backend._event_log_scope_key_key(query.scope_key)
         if query.task_name is not None:
@@ -303,7 +371,7 @@ class RedisQueueEventLog:
 
 
 def _record_from_mapping(mapping: "dict[str, Any]") -> "QueueEventLogRecord":
-    detail = _json_loads(mapping.get("detail"), {})
+    detail = _decode_json(mapping.get("detail"), {})
     if not isinstance(detail, dict):
         detail = {}
     extra = {key[6:]: str(val) for key, val in mapping.items() if key.startswith("extra:")}
@@ -322,9 +390,9 @@ def _record_from_mapping(mapping: "dict[str, Any]") -> "QueueEventLogRecord":
         level=_optional_mapping_str(mapping.get("level")),
         message=_optional_mapping_str(mapping.get("message")),
         detail=detail,
-        progress_current=optional_float(_json_loads(mapping.get("progress_current"), None)),
-        progress_total=optional_float(_json_loads(mapping.get("progress_total"), None)),
-        progress_percent=optional_float(_json_loads(mapping.get("progress_percent"), None)),
+        progress_current=optional_float(_decode_json(mapping.get("progress_current"), None)),
+        progress_total=optional_float(_decode_json(mapping.get("progress_total"), None)),
+        progress_percent=optional_float(_decode_json(mapping.get("progress_percent"), None)),
         duration_ms=optional_float(detail.get("duration_ms")),
         sequence=optional_int(mapping.get("sequence") or None),
         occurred_at=parse_datetime(mapping["occurred_at"]),
@@ -338,7 +406,7 @@ def _record_from_mapping(mapping: "dict[str, Any]") -> "QueueEventLogRecord":
 
 
 def _optional_number(value: "float | None") -> "str":
-    return "" if value is None else _json_dumps(value)
+    return "" if value is None else _encode_json(value)
 
 
 def _optional_mapping_str(value: "Any") -> "str | None":
@@ -347,56 +415,8 @@ def _optional_mapping_str(value: "Any") -> "str | None":
     return optional_str(value)
 
 
-def _serialize_datetime(value: "datetime") -> "str":
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=UTC)
-    return value.astimezone(UTC).isoformat()
-
-
 def _score_datetime(value: "datetime") -> "float":
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=UTC)
-    return value.astimezone(UTC).timestamp()
-
-
-def _json_dumps(value: "Any") -> "str":
-    return json.dumps(value, separators=(",", ":"), sort_keys=True)
-
-
-def _json_loads(value: "Any", default: "Any") -> "Any":
-    value = _decode(value)
-    if value in {None, ""}:
-        return default
-    return json.loads(str(value))
-
-
-def _decode(value: "Any") -> "Any":
-    if isinstance(value, bytes):
-        return value.decode()
-    return value
-
-
-def _decode_mapping(mapping: "dict[Any, Any]") -> "dict[str, Any]":
-    return {str(_decode(key)): _decode(value) for key, value in mapping.items()}
-
-
-def _create_pipeline(client: "ClientLike") -> "PipelineLike | None":
-    pipeline_factory = getattr(client, "pipeline", None)
-    if pipeline_factory is None:
-        return None
-    try:
-        return cast("PipelineLike", pipeline_factory(transaction=False))
-    except TypeError:
-        return cast("PipelineLike", pipeline_factory())
-
-
-async def _execute_pipeline(pipeline: "PipelineLike") -> "list[Any]":
-    result = pipeline.execute()
-    results = list(await result) if inspect.isawaitable(result) else list(cast("list[Any]", result))
-    for item in results:
-        if isinstance(item, BaseException):
-            raise item
-    return results
+    return _ensure_utc_datetime(value).timestamp()
 
 
 def hashed_index_value(value: "str") -> "str":

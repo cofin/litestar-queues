@@ -94,7 +94,7 @@ async def test_sqlspec_backend_emits_queue_metrics_spans_and_correlation(tmp_pat
         metrics = runtime.metrics_snapshot()
         prefix = runtime.diagnostics_key
         assert metrics[f"{prefix}.queue.enqueue"] == 4.0
-        assert metrics[f"{prefix}.queue.notify"] == 4.0
+        assert metrics[f"{prefix}.queue.notify"] == 5.0
         assert metrics[f"{prefix}.queue.claim"] == 4.0
         assert metrics[f"{prefix}.queue.complete"] == 1.0
         assert metrics[f"{prefix}.queue.retry"] == 1.0

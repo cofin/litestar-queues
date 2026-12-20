@@ -1,8 +1,7 @@
 """Private temporary-database lifecycle for the ephemeral queue backend.
 
-This module is dormant: it creates and removes one private database for a
-Litestar CLI server invocation and never starts a process. Chapter 2 enters it
-from ``QueuePlugin.server_lifespan`` inside the server invocation context.
+Creates and removes one private SQLite database for a Litestar CLI server
+invocation without starting a worker process itself.
 """
 
 import logging
@@ -78,14 +77,14 @@ class EphemeralServerContext:
         if os.environ.get(self._path_env_var) or os.environ.get(self._nonce_env_var):
             raise QueueConfigurationError(_PREEXISTING_ERROR)
         directory = Path(tempfile.mkdtemp(prefix=self._resource_prefix))
-        try:
-            directory.chmod(_DIRECTORY_MODE)
-        except OSError:
-            self._logger.debug("Could not restrict ephemeral queue directory permissions.")
         path = directory / DATABASE_NAME
-        descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, _FILE_MODE)
-        os.close(descriptor)
         try:
+            try:
+                directory.chmod(_DIRECTORY_MODE)
+            except OSError:
+                self._logger.debug("Could not restrict ephemeral queue directory permissions.")
+            descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, _FILE_MODE)
+            os.close(descriptor)
             initialize_database(path, nonce=self._nonce)
         except BaseException:
             self._remove(directory, path)

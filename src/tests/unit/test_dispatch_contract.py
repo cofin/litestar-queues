@@ -167,11 +167,9 @@ def test_only_a_self_scheduling_transport_claims_to_schedule_on_enqueue() -> "No
     from litestar_queues.execution.base import BaseExecutionBackend
     from litestar_queues.execution.factory import get_execution_backend_class
 
-    assert BaseExecutionBackend.schedules_on_enqueue.fget(BaseExecutionBackend()) is False  # type: ignore[attr-defined]
+    assert BaseExecutionBackend().schedules_on_enqueue is False
     self_scheduling = {
-        name
-        for name in list_execution_backends()
-        if get_execution_backend_class(name).schedules_on_enqueue.fget(None)  # type: ignore[attr-defined]
+        name for name in list_execution_backends() if get_execution_backend_class(name)().schedules_on_enqueue
     }
     assert self_scheduling == {"cloudrun", "cloudtasks"}
 
@@ -181,9 +179,9 @@ def test_every_transport_backend_reports_itself_as_external() -> "None":
     from litestar_queues.execution.cloudrun import CloudRunExecutionBackend
     from litestar_queues.execution.cloudtasks import CloudTasksExecutionBackend
 
-    backends: "tuple[type[BaseExecutionBackend], ...]" = (CloudRunExecutionBackend, CloudTasksExecutionBackend)
-    for backend_class in backends:
-        assert backend_class.is_external.fget(None) is True  # type: ignore[attr-defined]
+    backends: "tuple[BaseExecutionBackend, ...]" = (CloudRunExecutionBackend(), CloudTasksExecutionBackend())
+    for backend in backends:
+        assert backend.is_external is True
 
 
 def test_the_public_guide_states_the_id_only_contract() -> "None":

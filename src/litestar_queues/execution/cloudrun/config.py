@@ -33,10 +33,10 @@ class CloudRunExecutionConfig:
     """Execution-profile names mapped to Cloud Run Job names."""
 
     timeout: "int" = 300
-    """Cloud Run API operation timeout in seconds."""
+    """Container execution timeout override in seconds."""
 
     env_prefix: "str | None" = None
-    """Explicit environment prefix; ``None`` derives it from ``QueueConfig.namespace``."""
+    """Explicit environment prefix; ``None`` derives it from ``QueueConfig.namespace`` (``QUEUES_TASK_ID`` is intentionally unprefixed)."""
 
     extra_env: "dict[str, str]" = field(default_factory=dict)
     """Additional environment variables passed to every Cloud Run execution."""
@@ -51,12 +51,24 @@ class CloudRunExecutionConfig:
     """Optional external backend used to schedule delayed Cloud Run wakeups; ``'cloudtasks'`` or ``None``."""
 
     def __post_init__(self) -> "None":
-        """Validate deferred scheduler configuration.
+        """Validate Cloud Run coordinates, timeout, environment overrides, and deferred scheduler.
 
         Raises:
-            QueueConfigurationError: If ``deferred_scheduler`` is neither
+            QueueConfigurationError: If ``project_id`` or ``region`` is blank,
+                ``timeout`` is invalid, ``extra_env`` overrides
+                ``QUEUES_TASK_ID``, or ``deferred_scheduler`` is neither
                 ``None`` nor ``'cloudtasks'``.
         """
+        for name, value in (("project_id", self.project_id), ("region", self.region)):
+            if not isinstance(value, str) or not value.strip():
+                msg = f"CloudRunExecutionConfig.{name} must be a non-empty value."
+                raise QueueConfigurationError(msg)
+        if isinstance(self.timeout, bool) or not isinstance(self.timeout, int) or self.timeout <= 0:
+            msg = "CloudRunExecutionConfig.timeout must be a positive integer number of seconds."
+            raise QueueConfigurationError(msg)
+        if TASK_ID_ENV in self.extra_env:
+            msg = f"CloudRunExecutionConfig.extra_env cannot override reserved variable {TASK_ID_ENV!r}."
+            raise QueueConfigurationError(msg)
         deferred_scheduler: "object" = self.deferred_scheduler
         if deferred_scheduler is not None and deferred_scheduler != "cloudtasks":
             msg = "CloudRunExecutionConfig.deferred_scheduler must be 'cloudtasks' or None."

@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import logging
 import subprocess
 import sys
@@ -16,6 +17,7 @@ from litestar_queues import (
     QueueConfig,
     QueuePlugin,
     QueueService,
+    TaskDependencyGroup,
     Worker,
     WorkerConfig,
     get_scheduled_tasks,
@@ -23,17 +25,25 @@ from litestar_queues import (
     task,
 )
 from litestar_queues.backends import BaseQueueBackend, queue_backend
+from litestar_queues.backends.ephemeral.server import EphemeralServerContext
 from litestar_queues.backends.factory import _queue_backend_registry
 from litestar_queues.events import (
     EventBufferConfig,
     EventDeliveryConfig,
+    InMemoryQueueEventSink,
     QueueChannels,
+    QueueEvent,
+    QueueEventPublisher,
     QueueEventsConfig,
+    TaskExecutionContext,
     publish_task_progress,
 )
 from litestar_queues.events.channels_sink import ChannelsQueueEventSink
-from litestar_queues.exceptions import QueueConfigurationError
-from litestar_queues.task import clear_task_registry
+from litestar_queues.exceptions import QueueConfigurationError, QueueWarning
+from litestar_queues.execution.cloudrun import CloudRunExecutionConfig
+from litestar_queues.models import QueuedTaskRecord
+from litestar_queues.task import clear_task_registry, get_default_service, set_default_service
+from litestar_queues.worker.invocation import server_context
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterable
@@ -818,3 +828,390 @@ async def test_plugin_preserves_explicit_dishka_container_over_app_state() -> "N
     finally:
         await explicit_container.close()
         await app_container.close()
+
+
+async def test_queue_config_provide_service_binds_and_restores_default() -> "None":
+    outer_config = QueueConfig(queue_backend="memory", execution_backend="immediate")
+    inner_config = QueueConfig(queue_backend="memory", execution_backend="immediate")
+
+    async with outer_config.provide_service() as outer:
+        assert get_default_service() is outer
+        async with inner_config.provide_service() as inner:
+            assert get_default_service() is inner
+        assert get_default_service() is outer
+
+        async with inner_config.provide_service(bind_default=False) as unbound:
+            assert get_default_service() is outer
+            assert unbound.is_open
+        assert get_default_service() is outer
+
+    assert get_default_service() is None
+
+    sentinel = QueueService(outer_config)
+    async with outer_config.provide_service() as opened:
+        assert get_default_service() is opened
+        set_default_service(sentinel)
+    assert get_default_service() is sentinel
+    set_default_service(None)
+
+
+async def test_task_dependency_group_lifecycle_and_merging() -> "None":
+    events: "list[str]" = []
+
+    class _Provider:
+        def __init__(self, name: "str", values: "dict[str, object]", *, fail_open: "bool" = False) -> "None":
+            self.name = name
+            self.values = values
+            self.fail_open = fail_open
+
+        async def open(self) -> "None":
+            events.append(f"{self.name}.open")
+            if self.fail_open:
+                msg = f"{self.name} open failed"
+                raise RuntimeError(msg)
+
+        async def close(self) -> "None":
+            events.append(f"{self.name}.close")
+
+        def bind_app_state(self, state: "Any") -> "bool":
+            events.append(f"{self.name}.bind")
+            return bool(state)
+
+        def unbind_app_state(self) -> "None":
+            events.append(f"{self.name}.unbind")
+
+        def dependency_parameter_names(self, _task: "Any") -> "frozenset[str]":
+            return frozenset(self.values)
+
+        @contextlib.asynccontextmanager
+        async def __call__(self, task: "Any", record: "Any", context: "Any") -> "AsyncIterator[dict[str, object]]":
+            events.append(f"{self.name}.enter")
+            try:
+                yield self.values
+            finally:
+                events.append(f"{self.name}.exit")
+
+    class _CloseOnlyProvider:
+        async def close(self) -> "None":
+            events.append("close_only.close")
+
+        async def __call__(self, _task: "Any", _record: "Any", _context: "Any") -> "dict[str, object]":
+            return {"sync": True}
+
+    async def resolver(_task: "Any", _record: "Any", _context: "Any") -> "dict[str, object]":
+        return {"shared": "from-resolver", "resolved": 2}
+
+    with pytest.raises(QueueConfigurationError):
+        TaskDependencyGroup(cast("Any", "not-a-sequence"))
+    with pytest.raises(QueueConfigurationError):
+        TaskDependencyGroup(cast("Any", [object()]))
+
+    first = _Provider("first", {"shared": "first", "one": 1})
+    close_only = _CloseOnlyProvider()
+    second = _Provider("second", {"shared": "second", "two": 2})
+    group = TaskDependencyGroup((first, close_only, resolver, second))
+    assert group.providers == (first, close_only, resolver, second)
+
+    @task("tests.group.sample")
+    async def sample() -> "None":
+        return None
+
+    assert group.dependency_parameter_names(sample) == frozenset({"shared", "one", "two"})
+    assert group.bind_app_state({"ok": True}) is True
+    await group.open()
+    record = QueuedTaskRecord(task_name="tests.group.sample")
+    context = TaskExecutionContext(
+        task_id=str(record.id),
+        task_name=record.task_name,
+        queue=record.queue,
+        worker_id="worker-1",
+        execution_backend="local",
+        execution_profile=None,
+        attempt=1,
+        event_publisher=QueueEventPublisher(),
+    )
+    async with group(sample, record, context) as merged:
+        assert merged == {"shared": "second", "one": 1, "sync": True, "resolved": 2, "two": 2}
+    await group.close()
+    group.unbind_app_state()
+
+    assert events == [
+        "first.bind",
+        "second.bind",
+        "first.open",
+        "second.open",
+        "first.enter",
+        "second.enter",
+        "second.exit",
+        "first.exit",
+        "second.close",
+        "close_only.close",
+        "first.close",
+        "second.unbind",
+        "first.unbind",
+    ]
+
+    events.clear()
+    failing = _Provider("failing", {}, fail_open=True)
+    rollback_group = TaskDependencyGroup((first, close_only, failing))
+    with pytest.raises(RuntimeError, match="failing open failed"):
+        await rollback_group.open()
+    assert events == ["first.open", "failing.open", "close_only.close", "first.close"]
+
+
+async def test_task_dependency_group_refcounting_rollback_and_no_suppress() -> "None":
+    events: "list[str]" = []
+
+    class _Provider:
+        def __init__(self, name: "str") -> "None":
+            self.name = name
+
+        async def open(self) -> "None":
+            events.append(f"{self.name}.open")
+
+        async def close(self) -> "None":
+            events.append(f"{self.name}.close")
+
+        def bind_app_state(self, state: "Any") -> "bool":
+            events.append(f"{self.name}.bind")
+            return bool(state)
+
+        def unbind_app_state(self) -> "None":
+            events.append(f"{self.name}.unbind")
+
+        @contextlib.asynccontextmanager
+        async def __call__(self, _task: "Any", _record: "Any", _context: "Any") -> "AsyncIterator[dict[str, object]]":
+            yield {}
+
+    first = _Provider("first")
+    second = _Provider("second")
+    shared_group = TaskDependencyGroup(cast("Any", (first, second)))
+    await shared_group.open()
+    await shared_group.open()
+    assert events == ["first.open", "second.open"]
+    await shared_group.close()
+    assert events == ["first.open", "second.open"]
+    await shared_group.close()
+    assert events == ["first.open", "second.open", "second.close", "first.close"]
+
+    events.clear()
+
+    class _FailBindProvider:
+        def bind_app_state(self, _state: "Any") -> "bool":
+            msg = "bind failed"
+            raise RuntimeError(msg)
+
+        @contextlib.asynccontextmanager
+        async def __call__(self, _task: "Any", _record: "Any", _context: "Any") -> "AsyncIterator[dict[str, object]]":
+            yield {}
+
+    bind_rollback = TaskDependencyGroup(cast("Any", (first, _FailBindProvider())))
+    with pytest.raises(RuntimeError, match="bind failed"):
+        bind_rollback.bind_app_state({"ok": True})
+    assert events == ["first.bind", "first.unbind"]
+
+    class _SuppressingContext:
+        async def __aenter__(self) -> "dict[str, object]":
+            return {}
+
+        async def __aexit__(
+            self, exc_type: "type[BaseException] | None", exc_val: "BaseException | None", exc_tb: "object"
+        ) -> "bool":
+            del exc_type, exc_val, exc_tb
+            return True
+
+    def _suppressing_provider(_task: "Any", _record: "Any", _context: "Any") -> "_SuppressingContext":
+        return _SuppressingContext()
+
+    @task("tests.group.suppress")
+    async def sample() -> "None":
+        return None
+
+    record = QueuedTaskRecord(task_name="tests.group.suppress")
+    context = TaskExecutionContext(
+        task_id=str(record.id),
+        task_name=record.task_name,
+        queue=record.queue,
+        worker_id="worker-1",
+        execution_backend="local",
+        execution_profile=None,
+        attempt=1,
+        event_publisher=QueueEventPublisher(),
+    )
+    suppressing_group = TaskDependencyGroup(cast("Any", (first, _suppressing_provider)))
+    with pytest.raises(RuntimeError, match="body boom"):
+        async with suppressing_group(sample, record, context):
+            msg = "body boom"
+            raise RuntimeError(msg)
+
+
+async def test_channels_false_disables_discovery_and_sinks_do_not_bypass_order_check() -> "None":
+    channels = ChannelsPlugin(backend=MemoryChannelsBackend(), arbitrary_channels_allowed=True)
+    disabled_plugin = QueuePlugin(
+        QueueConfig(
+            queue_backend="memory",
+            worker=WorkerConfig(placement="asgi", poll_interval=0.01),
+            events=QueueEventsConfig(
+                channels=False, delivery=EventDeliveryConfig(buffer=None, sinks=(InMemoryQueueEventSink(),))
+            ),
+        )
+    )
+    disabled_app = Litestar(plugins=[disabled_plugin, channels])
+    async with AsyncTestClient(app=disabled_app) as client:
+        assert disabled_plugin._effective_channels_backend() is None
+        assert disabled_plugin.config.event_channels_state_key not in client.app.state
+
+    misordered_plugin = QueuePlugin(
+        QueueConfig(
+            queue_backend="memory",
+            worker=WorkerConfig(placement="asgi", poll_interval=0.01),
+            events=QueueEventsConfig(
+                channels=channels, delivery=EventDeliveryConfig(buffer=None, sinks=(InMemoryQueueEventSink(),))
+            ),
+        )
+    )
+    misordered_app = Litestar(plugins=[misordered_plugin, channels])
+    with pytest.raises((QueueConfigurationError, ExceptionGroup)) as exc_info:
+        async with misordered_app.lifespan():
+            pass
+    if isinstance(exc_info.value, ExceptionGroup):
+        assert any(
+            isinstance(err, QueueConfigurationError) and "registered before QueuePlugin" in str(err)
+            for err in exc_info.value.exceptions
+        )
+    else:
+        assert "registered before QueuePlugin" in str(exc_info.value)
+
+
+async def test_standalone_worker_does_not_double_start_registered_channels_plugin() -> "None":
+    starts = 0
+    shutdowns = 0
+
+    class _CountingBackend(MemoryChannelsBackend):
+        async def on_startup(self) -> "None":
+            nonlocal starts
+            starts += 1
+            await super().on_startup()
+
+        async def on_shutdown(self) -> "None":
+            nonlocal shutdowns
+            shutdowns += 1
+            await super().on_shutdown()
+
+    channels = ChannelsPlugin(backend=_CountingBackend(), arbitrary_channels_allowed=True)
+    plugin = QueuePlugin(
+        QueueConfig(
+            queue_backend="memory",
+            worker=WorkerConfig(placement="external", run_app_lifespan=True),
+            events=QueueEventsConfig(delivery=EventDeliveryConfig(buffer=None)),
+        )
+    )
+    app = Litestar(plugins=[channels, plugin])
+
+    async with plugin.open_worker_service(app) as service, service:
+        sink = service.get_event_publisher().sink
+        assert isinstance(sink, ChannelsQueueEventSink)
+        assert sink.manages_lifecycle is False
+        assert starts == 1
+
+    assert starts == 1
+    assert shutdowns == 1
+
+
+async def test_plugin_emits_queue_warning_and_restores_state_and_restarts_buffered_events() -> "None":
+    warning_plugin = QueuePlugin(
+        QueueConfig(
+            queue_backend="memory",
+            execution_backend=CloudRunExecutionConfig(project_id="demo", job_name="worker"),
+            maintenance=None,
+        )
+    )
+    with pytest.warns(QueueWarning, match="QueueMaintenanceConfig"):
+        warning_plugin.on_app_init(AppConfig())
+
+    sink = InMemoryQueueEventSink()
+    config = QueueConfig(
+        queue_backend="memory",
+        worker=WorkerConfig(placement="asgi", poll_interval=0.01),
+        events=QueueEventsConfig(
+            channels=False,
+            delivery=EventDeliveryConfig(buffer=EventBufferConfig(batch_size=5, flush_interval=0.05), sinks=(sink,)),
+        ),
+    )
+    plugin = QueuePlugin(config)
+    app = Litestar(plugins=[plugin])
+    prior = QueueService(QueueConfig(queue_backend="memory"))
+    set_default_service(prior)
+    try:
+        last_active: "QueueService | None" = None
+        for _ in range(2):
+            async with AsyncTestClient(app=app) as client:
+                active = client.app.state[config.service_state_key]
+                assert isinstance(active, QueueService)
+                assert active is not last_active
+                assert plugin.get_service(client.app.state) is active
+                other_service = QueueService(QueueConfig(queue_backend="memory"))
+                assert plugin.get_service(cast("Any", {config.service_state_key: other_service})) is other_service
+                await client.app.state[config.event_publisher_state_key].publish(
+                    QueueEvent(type="task.log", scope="task", task_id="restart-task", message="ok")
+                )
+            assert app.state[config.service_state_key] is active
+            assert active.is_open is False
+            assert config.worker_state_key not in app.state
+            assert get_default_service() is prior
+            last_active = active
+        assert len(sink.events) == 2
+
+        rebuilt = plugin.get_service()
+        assert rebuilt is not last_active
+        assert rebuilt.get_event_publisher() is not None
+        standalone = QueueService(config)
+        async with plugin.standalone_app_lifespan(app, service=standalone) as active_standalone:
+            assert app.state[config.service_state_key] is active_standalone
+            set_default_service(prior)
+        assert app.state[config.service_state_key] is last_active
+        assert get_default_service() is prior
+    finally:
+        set_default_service(None)
+
+
+async def test_plugin_close_lifespan_reraises_external_cancellation_of_worker_task() -> "None":
+    stop_event = asyncio.Event()
+
+    async def _hang() -> "None":
+        await stop_event.wait()
+
+    plugin = QueuePlugin(QueueConfig(queue_backend="memory", worker=WorkerConfig(placement="external")))
+    task_handle = asyncio.create_task(_hang())
+    await asyncio.sleep(0)
+    plugin._worker_task = task_handle
+    closer = asyncio.create_task(plugin._close_lifespan_resources())
+    await asyncio.sleep(0)
+    closer.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await closer
+    assert task_handle.done()
+
+
+async def test_server_placement_does_not_initialize_schedules_on_asgi_worker() -> "None":
+    @task("tests.server_schedule_skip", interval=3600)
+    async def scheduled() -> "str":
+        return "ok"
+
+    plugin = QueuePlugin(
+        QueueConfig(
+            queue_backend="ephemeral",
+            execution_backend="local",
+            execution_backends=(CloudRunExecutionConfig(project_id="demo", job_name="job", schedules_on_enqueue=True),),
+            worker=WorkerConfig(placement="server"),
+        )
+    )
+    app = Litestar(plugins=[plugin])
+
+    with (
+        server_context(plugin.config.names) as nonce,
+        EphemeralServerContext(nonce=nonce, namespace=plugin.config.names),
+    ):
+        async with AsyncTestClient(app=app) as client:
+            service = client.app.state[plugin.config.service_state_key]
+            assert await service.get_queue_backend().get_task_by_key("scheduled:tests.server_schedule_skip") is None

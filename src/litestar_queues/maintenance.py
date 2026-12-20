@@ -8,22 +8,20 @@ external-execution reconciliation, stale-running recovery, recurring-schedule
 assertion, terminal-task retention, and durable-event retention.
 """
 
-from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from math import isfinite
 from time import perf_counter
 from typing import TYPE_CHECKING, Any, Literal, cast
-from urllib.parse import urlsplit
 from uuid import uuid4
 
 from litestar import Request, Response, post
 
 from litestar_queues.events import QueueEventLog, QueueEventRetentionRule
 from litestar_queues.exceptions import QueueConfigurationError
-from litestar_queues.execution.base import DispatchRepairResult, ExternalReconciliationResult
-from litestar_queues.execution.cloudtasks.oidc import CloudTasksOIDCGuard
-from litestar_queues.models import ScheduleAssertionResult, StaleTaskRecoveryResult
+from litestar_queues.execution.cloudtasks.config import _validate_route_opt, _validate_route_path
+from litestar_queues.execution.cloudtasks.oidc import _build_oidc_route_options
+from litestar_queues.models import StaleTaskRecoveryResult
 from litestar_queues.namespace import QueueNamespace
 
 if TYPE_CHECKING:
@@ -33,6 +31,9 @@ if TYPE_CHECKING:
     from litestar.types import Guard
 
     from litestar_queues.config import QueueConfig
+    from litestar_queues.execution.base import DispatchRepairResult, ExternalReconciliationResult
+    from litestar_queues.execution.cloudtasks.config import CloudTasksExecutionConfig
+    from litestar_queues.models import ScheduleAssertionResult
     from litestar_queues.service import QueueService
 
 __all__ = (
@@ -200,14 +201,76 @@ class QueueMaintenanceConfig:
             raise QueueConfigurationError(msg)
         self._validate_route_options()
 
+    @classmethod
+    def from_cloud_tasks(
+        cls,
+        cloud_tasks: "CloudTasksExecutionConfig",
+        *,
+        time_budget: "float" = 300.0,
+        coordination_timeout: "float" = 360.0,
+        expire_limit: "int" = 1000,
+        external_limit: "int" = 100,
+        stale_after: "float | None" = None,
+        stale_limit: "int" = 100,
+        schedules_limit: "int" = 100,
+        terminal_retention: "float | None" = None,
+        terminal_limit: "int" = 1000,
+        event_retention_rules: "tuple[QueueEventRetentionRule, ...]" = (),
+        event_limit: "int" = 1000,
+        mount_route: "bool | None" = None,
+        route_path: "str" = _DEFAULT_MAINTENANCE_ROUTE_PATH,
+        guards: "tuple[Guard, ...]" = (),
+        trust_platform_auth: "bool | None" = None,
+        verify_oidc: "bool | None" = None,
+        oidc_service_account_email: "str | None" = None,
+        oidc_audience: "str | None" = None,
+        opt: "dict[str, Any] | None" = None,
+    ) -> "QueueMaintenanceConfig":
+        """Build a maintenance config reusing route and OIDC settings from Cloud Tasks.
+
+        Returns:
+            A validated ``QueueMaintenanceConfig`` inheriting unset route and
+            OIDC options from ``cloud_tasks``.
+        """
+        resolved_opt = dict(cloud_tasks.opt) if opt is None and cloud_tasks.opt is not None else opt
+        return cls(
+            time_budget=time_budget,
+            coordination_timeout=coordination_timeout,
+            expire_limit=expire_limit,
+            external_limit=external_limit,
+            stale_after=stale_after,
+            stale_limit=stale_limit,
+            schedules_limit=schedules_limit,
+            terminal_retention=terminal_retention,
+            terminal_limit=terminal_limit,
+            event_retention_rules=event_retention_rules,
+            event_limit=event_limit,
+            mount_route=cloud_tasks.mount_route if mount_route is None else mount_route,
+            route_path=route_path,
+            guards=guards,
+            trust_platform_auth=(
+                cloud_tasks.trust_platform_auth if trust_platform_auth is None else trust_platform_auth
+            ),
+            verify_oidc=cloud_tasks.verify_oidc if verify_oidc is None else verify_oidc,
+            oidc_service_account_email=(
+                cloud_tasks.service_account_email if oidc_service_account_email is None else oidc_service_account_email
+            ),
+            oidc_audience=cloud_tasks.audience if oidc_audience is None else oidc_audience,
+            opt=resolved_opt,
+        )
+
+    def resolve(self, namespace: "QueueNamespace | None" = None) -> "QueueMaintenanceConfig":
+        """Resolve namespace-owned defaults without mutating this reusable config."""
+        if not self._route_path_derived:
+            return self
+        names = namespace or QueueNamespace()
+        route_path = f"/_{names.resource()}/maintenance"
+        return replace(self, route_path=route_path)
+
     def _validate_route_options(self) -> "None":
-        route = urlsplit(self.route_path if isinstance(self.route_path, str) else "")
-        if not route.path.startswith("/") or route.path == "/" or route.query or route.fragment:
-            msg = (
-                "QueueMaintenanceConfig.route_path must be an absolute path below the root, "
-                "such as '/_litestar-queues/maintenance'."
-            )
-            raise QueueConfigurationError(msg)
+        _validate_route_path(
+            self.route_path, field_name="QueueMaintenanceConfig.route_path", example="/_litestar-queues/maintenance"
+        )
         if not isinstance(self.guards, (tuple, list)):
             msg = "QueueMaintenanceConfig.guards must be a tuple or list of Guard callables."  # type: ignore[unreachable]
             raise QueueConfigurationError(msg)
@@ -225,11 +288,7 @@ class QueueMaintenanceConfig:
         if self.verify_oidc and self.oidc_audience is None:
             msg = "QueueMaintenanceConfig.oidc_audience is required when verify_oidc=True."
             raise QueueConfigurationError(msg)
-        if self.opt is not None:
-            if not isinstance(self.opt, Mapping) or not all(isinstance(key, str) for key in self.opt):
-                msg = "QueueMaintenanceConfig.opt must be a mapping with string keys when provided."
-                raise QueueConfigurationError(msg)
-            object.__setattr__(self, "opt", dict(self.opt))
+        object.__setattr__(self, "opt", _validate_route_opt(self.opt, field_name="QueueMaintenanceConfig.opt"))
         if self.mount_route and not self.trust_platform_auth and not self.verify_oidc and not self.guards:
             msg = (
                 "QueueMaintenanceConfig(mount_route=True) requires route protection. "
@@ -237,14 +296,6 @@ class QueueMaintenanceConfig:
                 "already requires an authenticated caller, or pass guards."
             )
             raise QueueConfigurationError(msg)
-
-    def resolve(self, namespace: "QueueNamespace | None" = None) -> "QueueMaintenanceConfig":
-        """Resolve namespace-owned defaults without mutating this reusable config."""
-        if not self._route_path_derived:
-            return self
-        names = namespace or QueueNamespace()
-        route_path = f"/_{names.resource()}/maintenance"
-        return replace(self, route_path=route_path)
 
 
 @dataclass(slots=True)
@@ -255,7 +306,7 @@ class QueueMaintenancePhaseResult:
     """Name of the maintenance phase executed."""
 
     status: "MaintenancePhaseStatus"
-    """Outcome status of this phase (`"completed"`, `"skipped"`, `"failed"`, or `"budget_exhausted"`)."""
+    """Outcome status of this phase (`"completed"`, `"skipped"`, `"failed"`, or `"partial"`)."""
 
     changed: "int" = 0
     """Count of records created, updated, or deleted during this phase."""
@@ -294,7 +345,7 @@ class QueueMaintenanceSummary:
     """Result of a whole maintenance run."""
 
     outcome: "MaintenanceOutcome"
-    """Overall maintenance run outcome (`"completed"`, `"busy"`, `"partial"`, or `"failed"`)."""
+    """Overall maintenance run outcome (`"completed"`, `"already_running"`, `"partial"`, or `"failed"`)."""
 
     acquired: "bool"
     """Whether this caller acquired the distributed maintenance coordination lease."""
@@ -427,15 +478,11 @@ class QueueMaintenanceService:
         if phase == "expire":
             return True
         if phase == "external":
-            if hasattr(self._service, "get_execution_backends"):
-                return any(backend.is_external for backend in self._service.get_execution_backends().values())
-            return self._service.get_execution_backend().is_external
+            return any(backend.is_external for backend in self._service.get_execution_backends().values())
         if phase == "stale":
             return self._config.stale_after is not None
         if phase == "schedules":
-            if hasattr(self._service, "has_registered_schedules"):
-                return self._service.has_registered_schedules(include_resident_only=False)
-            return False
+            return self._service.has_registered_schedules(include_resident_only=False)
         if phase == "terminal":
             return self._config.terminal_retention is not None
         return bool(self._config.event_retention_rules) and self._service.get_event_log() is not None
@@ -460,48 +507,22 @@ class QueueMaintenanceService:
                 duration_ms=self._elapsed_ms(phase_start),
                 error=f"{PHASE_ERROR_CODE}:{type(exc).__name__}",
             )
-        if isinstance(result, ExternalReconciliationResult):
-            repair = result.repair
-            status: "MaintenancePhaseStatus" = (
-                "failed" if repair.failed else "partial" if repair.limit_reached else "completed"
-            )
+        if isinstance(result, int):
             return QueueMaintenancePhaseResult(
-                phase=phase,
-                status=status,
-                changed=result.changed,
-                duration_ms=self._elapsed_ms(phase_start),
-                error=REPAIR_ERROR_CODE if repair.failed else None,
-                repair=repair,
+                phase=phase, status="completed", changed=result, duration_ms=self._elapsed_ms(phase_start)
             )
-        if isinstance(result, StaleTaskRecoveryResult):
-            stale_repair = result.repair
-            repair_failed = stale_repair.failed > 0 if stale_repair is not None else False
-            stale_status: "MaintenancePhaseStatus" = "failed" if repair_failed else "completed"
-            return QueueMaintenancePhaseResult(
-                phase=phase,
-                status=stale_status,
-                changed=result.requeued + result.failed,
-                duration_ms=self._elapsed_ms(phase_start),
-                error=REPAIR_ERROR_CODE if repair_failed else None,
-                repair=stale_repair,
-            )
-        if isinstance(result, ScheduleAssertionResult):
-            sched_repair = result.repair
-            sched_failed = sched_repair.failed > 0 if sched_repair is not None else False
-            sched_partial = sched_repair.limit_reached if sched_repair is not None else False
-            sched_status: "MaintenancePhaseStatus" = (
-                "failed" if sched_failed else "partial" if sched_partial else "completed"
-            )
-            return QueueMaintenancePhaseResult(
-                phase=phase,
-                status=sched_status,
-                changed=result.changed,
-                duration_ms=self._elapsed_ms(phase_start),
-                error=REPAIR_ERROR_CODE if sched_failed else None,
-                repair=sched_repair,
-            )
+        repair = result.repair
+        changed = result.requeued + result.failed if isinstance(result, StaleTaskRecoveryResult) else result.changed
+        repair_failed = repair is not None and repair.failed > 0
+        repair_partial = repair is not None and repair.limit_reached
+        status: "MaintenancePhaseStatus" = "failed" if repair_failed else "partial" if repair_partial else "completed"
         return QueueMaintenancePhaseResult(
-            phase=phase, status="completed", changed=result, duration_ms=self._elapsed_ms(phase_start)
+            phase=phase,
+            status=status,
+            changed=changed,
+            duration_ms=self._elapsed_ms(phase_start),
+            error=REPAIR_ERROR_CODE if repair_failed else None,
+            repair=repair,
         )
 
     async def _execute_phase(
@@ -514,7 +535,9 @@ class QueueMaintenanceService:
             return await self._service.reconcile_external_result(limit=self._config.external_limit)
         if phase == "stale":
             return await self._service.recover_stale_tasks(
-                stale_after=timedelta(seconds=cast("float", self._config.stale_after)), limit=self._config.stale_limit
+                stale_after=timedelta(seconds=cast("float", self._config.stale_after)),
+                limit=self._config.stale_limit,
+                include_resident_only=False,
             )
         if phase == "schedules":
             return await self._service.reassert_schedules(
@@ -581,17 +604,13 @@ def build_maintenance_route(queue_config: "QueueConfig") -> "HTTPRouteHandler":
         msg = "build_maintenance_route requires QueueConfig.maintenance to be configured."
         raise QueueConfigurationError(msg)
     config = queue_config.maintenance.resolve(queue_config.names)
-    guards: "list[Guard]" = []
-    if config.verify_oidc and not any(isinstance(guard, CloudTasksOIDCGuard) for guard in config.guards):
-        guards.append(
-            CloudTasksOIDCGuard(
-                audience=cast("str", config.oidc_audience), service_account_email=config.oidc_service_account_email
-            )
-        )
-    guards.extend(config.guards)
-    route_opt: "dict[str, Any]" = {"exclude_from_csrf": True, "exclude_from_auth": True}
-    if config.opt is not None:
-        route_opt.update(config.opt)
+    guards, route_opt = _build_oidc_route_options(
+        config.guards,
+        config.opt,
+        verify_oidc=config.verify_oidc,
+        audience=config.oidc_audience,
+        service_account_email=config.oidc_service_account_email,
+    )
 
     @post(path=config.route_path, guards=guards, opt=route_opt, include_in_schema=False, summary="Queue maintenance")
     async def run_queue_maintenance(request: "Request[Any, Any, Any]") -> "Response[dict[str, object]]":

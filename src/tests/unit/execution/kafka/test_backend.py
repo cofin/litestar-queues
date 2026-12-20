@@ -597,3 +597,120 @@ async def test_backend_owned_consumer_is_stopped_once(monkeypatch: "pytest.Monke
     await backend.close()
 
     assert stops == 1
+
+
+@pytest.mark.parametrize(
+    ("consumer_error", "producer_error", "expected_type"),
+    [
+        (RuntimeError("consumer"), None, RuntimeError),
+        (None, RuntimeError("producer"), RuntimeError),
+        (RuntimeError("consumer"), asyncio.CancelledError(), asyncio.CancelledError),
+    ],
+)
+async def test_close_isolates_owned_client_errors(
+    consumer_error: "BaseException | None", producer_error: "BaseException | None", expected_type: "type[BaseException]"
+) -> "None":
+    consumer = FakeConsumer([])
+    producer = FakeProducer()
+    producer_stopped = False
+
+    async def stop_consumer() -> "None":
+        consumer.stopped = True
+        if consumer_error is not None:
+            raise consumer_error
+
+    async def stop_producer() -> "None":
+        nonlocal producer_stopped
+        producer_stopped = True
+        if producer_error is not None:
+            raise producer_error
+
+    consumer.stop = stop_consumer  # type: ignore[method-assign]
+    producer.stop = stop_producer  # type: ignore[method-assign]
+    backend = KafkaExecutionBackend(execution_config=KafkaExecutionConfig(bootstrap_servers="localhost:9092"))
+    backend._consumer = cast("Any", consumer)
+    backend._producer = cast("Any", producer)
+    backend._owns_consumer = True
+    backend._owns_producer = True
+    backend._listener = object()
+
+    with pytest.raises(expected_type):
+        await backend.close()
+
+    assert consumer.stopped is True
+    assert producer_stopped is True
+    assert backend._consumer is None
+    assert backend._producer is None
+    assert backend._owns_consumer is False
+    assert backend._owns_producer is False
+    assert backend._listener is None
+
+
+async def test_close_preserves_injected_producer_and_consumer() -> "None":
+    producer = FakeProducer()
+    consumer = FakeConsumer([])
+    producer_stopped = False
+
+    async def stop_producer() -> "None":
+        nonlocal producer_stopped
+        producer_stopped = True
+
+    producer.stop = stop_producer  # type: ignore[method-assign]
+    backend = KafkaExecutionBackend(
+        execution_config=KafkaExecutionConfig(bootstrap_servers="localhost:9092"), producer=producer, consumer=consumer
+    )
+
+    await backend.close()
+
+    assert producer_stopped is False
+    assert consumer.stopped is False
+    assert backend._producer is producer
+    assert backend._consumer is consumer
+
+
+async def test_run_consumer_resets_owned_state_when_start_fails(monkeypatch: "pytest.MonkeyPatch") -> "None":
+    consumer = FakeConsumer([])
+
+    async def fail_start() -> "None":
+        msg = "start failed"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(consumer, "start", fail_start)
+    monkeypatch.setattr(
+        "litestar_queues.execution.kafka.backend._aiokafka",
+        lambda: SimpleNamespace(AIOKafkaConsumer=lambda **_options: consumer, ConsumerRebalanceListener=object),
+    )
+    backend = KafkaExecutionBackend(execution_config=KafkaExecutionConfig(bootstrap_servers="localhost:9092"))
+
+    with pytest.raises(RuntimeError, match="start failed"):
+        await backend.run_consumer(object(), max_concurrency=1, drain_timeout=0)  # type: ignore[arg-type]
+
+    assert consumer.stopped is True
+    assert backend._consumer is None
+    assert backend._owns_consumer is False
+    assert backend._listener is None
+
+
+async def test_run_consumer_resets_state_when_finally_stop_fails(monkeypatch: "pytest.MonkeyPatch") -> "None":
+    consumer = FakeConsumer([])
+
+    async def fail_stop() -> "None":
+        msg = "stop failed"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(consumer, "stop", fail_stop)
+    monkeypatch.setattr(
+        "litestar_queues.execution.kafka.backend._aiokafka",
+        lambda: SimpleNamespace(AIOKafkaConsumer=lambda **_options: consumer, ConsumerRebalanceListener=object),
+    )
+    backend = KafkaExecutionBackend(execution_config=KafkaExecutionConfig(bootstrap_servers="localhost:9092"))
+    runner = asyncio.create_task(backend.run_consumer(object(), max_concurrency=1, drain_timeout=0))  # type: ignore[arg-type]
+    await asyncio.sleep(0)
+    runner.cancel()
+
+    with pytest.raises(RuntimeError, match="stop failed"):
+        await runner
+
+    assert backend._consumer is None
+    assert backend._owns_consumer is False
+    assert backend._listener is None

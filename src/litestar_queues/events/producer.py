@@ -2,14 +2,15 @@
 
 import logging
 from contextlib import suppress
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from litestar_queues.events._history_buffer import _in_event_release_callback
-from litestar_queues.events.models import QueueEvent
+from litestar_queues.events.models import QueueEvent, _progress_percent
 from litestar_queues.events.sinks import _call_optional_lifecycle, _select_lifecycle_error
 from litestar_queues.exceptions import QueueConfigurationError
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from types import TracebackType
 
     from litestar_queues.config import QueueConfig
@@ -120,20 +121,44 @@ class _ExternalProducer:
 
     def _build_publisher(self) -> "tuple[QueueEventPublisher, tuple[object, ...]]":
         events_config = self._config.events
-        publisher = self._config.get_event_publisher()
         if events_config is None or events_config.delivery is None:
-            return publisher, ()
+            return self._config.get_event_publisher(), ()
+        delivery = events_config.delivery
+        publisher = self._config.get_event_publisher(manage_channels_lifecycle=True)
         resources: "list[object]" = []
-        if events_config.channels is not None:
-            resources.append(events_config.channels)
-        resources.extend(events_config.delivery.sinks)
-        seen: set[int] = set()
-        unique = []
-        for resource in resources:
-            if id(resource) not in seen:
-                seen.add(id(resource))
-                unique.append(resource)
-        return publisher, tuple(unique)
+        channels = events_config.channels
+        if channels is not None and channels is not False:
+            channel_sink = _find_channels_sink(publisher.sink, channels)
+            if (
+                channel_sink is not None
+                and getattr(channel_sink, "wraps_channels_plugin", False) is True
+                and callable(getattr(channels, "__aenter__", None))
+                and callable(getattr(channels, "__aexit__", None))
+            ):
+                resources.append(channel_sink)
+            else:
+                resources.append(channels)
+        resources.extend(delivery.sinks)
+        return publisher, _unique_resources(resources)
+
+
+def _find_channels_sink(sink: "object", channels: "object") -> "object | None":
+    if getattr(sink, "channels_backend", None) is channels:
+        return sink
+    for child in cast("Sequence[object]", getattr(sink, "sinks", ())):
+        if getattr(child, "channels_backend", None) is channels:
+            return child
+    return None
+
+
+def _unique_resources(resources: "Sequence[object]") -> "tuple[object, ...]":
+    seen: set[int] = set()
+    unique: list[object] = []
+    for resource in resources:
+        if id(resource) not in seen:
+            seen.add(id(resource))
+            unique.append(resource)
+    return tuple(unique)
 
 
 class _ScopeEventHandle:
@@ -224,9 +249,7 @@ class _TaskEventHandle(_ScopeEventHandle):
         Returns:
             The published queue event.
         """
-        progress_percent = percent
-        if progress_percent is None and current is not None and total:
-            progress_percent = float(current) / float(total) * 100
+        progress_percent = _progress_percent(current, total, percent)
         event = self._task_event(
             "task.progress",
             message=message,

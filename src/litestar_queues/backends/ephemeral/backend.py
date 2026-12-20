@@ -9,13 +9,11 @@ communication.
 """
 
 import asyncio
-import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 from uuid import UUID
 
-from litestar_queues.backends._notification_wait import PendingNativeRead
 from litestar_queues.backends.base import (
     STALE_HEARTBEAT_ERROR,
     BaseQueueBackend,
@@ -51,6 +49,7 @@ from litestar_queues.models import (
 )
 
 if TYPE_CHECKING:
+    import sqlite3
     from collections.abc import Callable, Mapping, Sequence
 
     from litestar_queues.backends.base import ThreadedHeartbeater
@@ -64,6 +63,8 @@ T = TypeVar("T")
 
 _ACTIVE_STATUSES = ("pending", "scheduled")
 _TERMINAL_STATUSES = ("completed", "failed", "cancelled", "expired")
+_FETCH_BATCH_SIZE = 64
+_IN_CHUNK_SIZE = 500
 _MIN_POLL = 0.01
 _MAX_POLL = 0.1
 _NOT_OPEN_ERROR = (
@@ -138,6 +139,19 @@ def _decode_all(rows: "Sequence[sqlite3.Row]") -> "list[QueuedTaskRecord]":
     return [_decode(row) for row in rows]
 
 
+def _mutate_record(
+    connection: "sqlite3.Connection", task_id: "UUID", mutate: "Callable[[QueuedTaskRecord], bool]"
+) -> "QueuedTaskRecord | None":
+    row = connection.execute("SELECT payload FROM queue_task WHERE id = ?", (str(task_id),)).fetchone()
+    if row is None:
+        return None
+    record = _decode(row)
+    if not mutate(record):
+        return None
+    _write(connection, record)
+    return record
+
+
 def _apply_heartbeat_touches(
     connection: "sqlite3.Connection", touches: "Sequence[HeartbeatTouch]"
 ) -> "HeartbeatTouchResult":
@@ -173,23 +187,9 @@ class _EphemeralThreadedHeartbeater:
         self._connection: "sqlite3.Connection | None" = None
 
     def _ensure_connection(self) -> "sqlite3.Connection":
-        if self._connection is not None:
-            return self._connection
-        uri = f"{Path(self._db_path).absolute().as_uri()}?mode=rw"
-        with sqlite_errors():
-            connection = sqlite3.connect(uri, uri=True, timeout=30.0, isolation_level=None)
-        connection.row_factory = sqlite3.Row
-        try:
-            with sqlite_errors():
-                connection.execute("PRAGMA busy_timeout = 30000")
-                connection.execute("PRAGMA journal_mode = WAL")
-                connection.execute("PRAGMA synchronous = NORMAL")
-                connection.execute("PRAGMA foreign_keys = ON")
-        except BaseException:
-            connection.close()
-            raise
-        self._connection = connection
-        return connection
+        if self._connection is None:
+            self._connection = connect(self._db_path, busy_timeout_ms=30000)
+        return self._connection
 
     def touch_heartbeats(self, touches: "Sequence[HeartbeatTouch]") -> "HeartbeatTouchResult":
         """Refresh heartbeats synchronously inside ``BEGIN IMMEDIATE`` on the heartbeat thread.
@@ -204,11 +204,11 @@ class _EphemeralThreadedHeartbeater:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 result = _apply_heartbeat_touches(connection, touches)
+                connection.execute("COMMIT")
             except BaseException:
                 if connection.in_transaction:
                     connection.execute("ROLLBACK")
                 raise
-            connection.execute("COMMIT")
         return result
 
     def close(self) -> "None":
@@ -218,14 +218,6 @@ class _EphemeralThreadedHeartbeater:
             return
         self._connection = None
         connection.close()
-
-
-def _belongs_to_invocation(path: "str", nonce: "str") -> "bool":
-    database = Path(path)
-    if not is_private_directory(database.parent) or database.is_symlink():
-        return False
-    runtime = read_runtime(path)
-    return runtime is not None and runtime[0] == SCHEMA_VERSION and runtime[1] == nonce
 
 
 class EphemeralQueueBackend(BaseQueueBackend):
@@ -241,7 +233,7 @@ class EphemeralQueueBackend(BaseQueueBackend):
     transactional claim.
     """
 
-    __slots__ = ("_event_log", "_notification_event", "_path", "_pending_read")
+    __slots__ = ("_event_log", "_notification_event", "_path")
 
     def __init__(self, config: "QueueConfig | None" = None) -> "None":
         """Initialize without resolving the database path.
@@ -252,7 +244,6 @@ class EphemeralQueueBackend(BaseQueueBackend):
         super().__init__(config=config)
         self._path: "str | None" = None
         self._notification_event = asyncio.Event()
-        self._pending_read = PendingNativeRead()
         self._event_log: "QueueEventLog | None" = None
 
     @property
@@ -290,14 +281,17 @@ class EphemeralQueueBackend(BaseQueueBackend):
         if resolved is None:
             raise QueueConfigurationError(_NOT_OPEN_ERROR)
         path, nonce = resolved
-        if not await asyncio.to_thread(_belongs_to_invocation, path, nonce):
+        if not await asyncio.to_thread(self._belongs_to_invocation, path, nonce):
             raise QueueConfigurationError(_MISMATCH_ERROR)
         self._path = path
         return True
 
     async def close(self) -> "None":
-        """Cancel any retained notification wait."""
-        await self._pending_read.aclose()
+        """Close backend resources.
+
+        Each operation opens and closes its own SQLite connection and no
+        retained waits exist, so closing is an explicit no-op.
+        """
 
     def get_event_log(self, config: "EventHistoryConfig") -> "QueueEventLog | None":
         """Return the file-backed queue event history."""
@@ -328,10 +322,11 @@ class EphemeralQueueBackend(BaseQueueBackend):
                 connection.execute("BEGIN IMMEDIATE")
                 try:
                     result = operation(connection)
+                    connection.execute("COMMIT")
                 except BaseException:
-                    connection.execute("ROLLBACK")
+                    if connection.in_transaction:
+                        connection.execute("ROLLBACK")
                     raise
-                connection.execute("COMMIT")
                 return result
             finally:
                 connection.close()
@@ -387,16 +382,17 @@ class EphemeralQueueBackend(BaseQueueBackend):
         if id is not None:
             record.id = id
 
-        def operation(connection: "sqlite3.Connection") -> "QueuedTaskRecord":
+        def operation(connection: "sqlite3.Connection") -> "tuple[QueuedTaskRecord, bool]":
             if key is not None:
                 existing = _active_by_key(connection, key)
                 if existing is not None:
-                    return existing
+                    return existing, False
             _insert(connection, record)
-            return record
+            return record, True
 
-        stored = await self._transaction(operation)
-        await self.notify_new_task(stored)
+        stored, created = await self._transaction(operation)
+        if created:
+            await self.notify_new_task(stored)
         return stored
 
     async def enqueue_many(self, requests: "Sequence[TaskRequest]") -> "list[QueuedTaskRecord]":
@@ -459,42 +455,43 @@ class EphemeralQueueBackend(BaseQueueBackend):
         return await self._run(operation)
 
     async def get_tasks(self, task_ids: "Sequence[UUID]") -> "list[QueuedTaskRecord]":
-        """Return existing task records for the supplied task IDs."""
-        records = await asyncio.gather(*(self.get_task(task_id) for task_id in task_ids))
-        return [record for record in records if record is not None]
-
-    async def notify_worker_control(self, worker_id: "str | None") -> "None":
-        """Rely on durable polling for cross-process cancellation.
-
-        A process-local signal would only ever reach the emitting process, and
-        the owning worker usually runs in another one.
-        """
-
-    async def wait_for_worker_control(self, *, worker_id: "str", timeout: "float | None" = None) -> "bool":
-        """Rely on durable polling for cross-process cancellation.
+        """Return existing task records for the supplied task IDs.
 
         Returns:
-            Always False: this backend has no cross-process control transport.
+            Existing task records ordered to match ``task_ids``.
         """
-        return await super().wait_for_worker_control(worker_id=worker_id, timeout=timeout)
+        if not task_ids:
+            return []
+
+        def operation(connection: "sqlite3.Connection") -> "list[QueuedTaskRecord]":
+            found: "dict[UUID, QueuedTaskRecord]" = {}
+            unique_ids = list(dict.fromkeys(str(task_id) for task_id in task_ids))
+            for start in range(0, len(unique_ids), _IN_CHUNK_SIZE):
+                chunk = unique_ids[start : start + _IN_CHUNK_SIZE]
+                placeholders = ",".join("?" * len(chunk))
+                rows = connection.execute(
+                    f"SELECT payload FROM queue_task WHERE id IN ({placeholders})",  # noqa: S608
+                    chunk,
+                ).fetchall()
+                for row in rows:
+                    record = _decode(row)
+                    found[record.id] = record
+            return [found[task_id] for task_id in task_ids if task_id in found]
+
+        return await self._run(operation)
 
     async def assign_worker(
         self, task_id: "UUID", *, worker_id: "str", expected_retry_count: "int"
     ) -> "QueuedTaskRecord | None":
         """Fenced update assigning `worker_id` to a running task generation."""
 
-        def operation(connection: "sqlite3.Connection") -> "QueuedTaskRecord | None":
-            row = connection.execute("SELECT payload FROM queue_task WHERE id = ?", (str(task_id),)).fetchone()
-            if row is None:
-                return None
-            record = _decode(row)
+        def mutate(record: "QueuedTaskRecord") -> "bool":
             if record.status != "running" or record.retry_count != expected_retry_count:
-                return None
+                return False
             record.worker_id = worker_id
-            _write(connection, record)
-            return record
+            return True
 
-        return await self._transaction(operation)
+        return await self._transaction(lambda connection: _mutate_record(connection, task_id, mutate))
 
     async def get_task_by_key(self, key: "str") -> "QueuedTaskRecord | None":
         """Return the newest record stored under ``key``.
@@ -571,7 +568,8 @@ class EphemeralQueueBackend(BaseQueueBackend):
                 rows = connection.execute(page_sql, page_values).fetchall()
                 connection.execute("COMMIT")
             except BaseException:
-                connection.execute("ROLLBACK")
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
                 raise
             return TaskListPage(items=_decode_all(rows), limit=resolved_limit, offset=resolved_offset, total=total)
 
@@ -585,6 +583,8 @@ class EphemeralQueueBackend(BaseQueueBackend):
         Returns:
             Up to ``limit`` due records.
         """
+        if limit <= 0:
+            return []
 
         def operation(connection: "sqlite3.Connection") -> "list[QueuedTaskRecord]":
             now = _iso(_utc_now())
@@ -599,13 +599,21 @@ class EphemeralQueueBackend(BaseQueueBackend):
             if execution_backend is not None:
                 sql += " AND execution_backend = ?"
                 values.append(execution_backend)
-            sql += " ORDER BY priority DESC, queued_at ASC, created_at ASC, id ASC LIMIT ?"
-            values.append(limit)
-            return [
-                record
-                for record in _decode_all(connection.execute(sql, values).fetchall())
-                if not is_external_dispatch_reservation(record.execution_ref)
-            ]
+            sql += " ORDER BY priority DESC, queued_at ASC, created_at ASC, id ASC"
+            records: "list[QueuedTaskRecord]" = []
+            cursor = connection.execute(sql, values)
+            try:
+                while len(records) < limit and (batch := cursor.fetchmany(_FETCH_BATCH_SIZE)):
+                    for row in batch:
+                        record = _decode(row)
+                        if is_external_dispatch_reservation(record.execution_ref):
+                            continue
+                        records.append(record)
+                        if len(records) >= limit:
+                            break
+            finally:
+                cursor.close()
+            return records
 
         return await self._run(operation)
 
@@ -676,52 +684,29 @@ class EphemeralQueueBackend(BaseQueueBackend):
         queue_limits: "Mapping[str, int] | None" = None,
     ) -> "tuple[list[QueuedTaskRecord], list[QueuedTaskRecord]]":
         """Claim records and return overdue records expired in the transaction."""
-        if queue_limits is not None:
-            return await super().claim_many_with_expired(
-                limit=limit, queues=queues, execution_backend=execution_backend, queue_limits=queue_limits
-            )
         if limit <= 0:
             return [], []
 
         def operation(connection: "sqlite3.Connection") -> "tuple[list[QueuedTaskRecord], list[QueuedTaskRecord]]":
             now = _utc_now()
-            expired_rows = connection.execute(
-                "SELECT payload FROM queue_task WHERE status IN (?, ?) AND expires_at IS NOT NULL AND expires_at <= ?",
-                (*_ACTIVE_STATUSES, _iso(now)),
-            ).fetchall()
-            expired = [
-                record
-                for record in _decode_all(expired_rows)
-                if not is_external_dispatch_reservation(record.execution_ref)
-                and (not queues or record.queue in queues)
-                and (execution_backend is None or record.execution_backend == execution_backend)
-            ]
+            now_iso = _iso(now)
+            expired = _select_expired_for_claim(connection, now_iso, queues, execution_backend)
             for record in expired:
                 _expire_record(record, now)
                 _write(connection, record)
-            sql = (
-                "SELECT payload FROM queue_task WHERE status IN (?, ?) "
-                "AND (scheduled_at IS NULL OR scheduled_at <= ?) AND (expires_at IS NULL OR expires_at > ?)"
+            claimed = _select_claimable(
+                connection,
+                limit,
+                now_iso,
+                queues=queues,
+                execution_backend=execution_backend,
+                queue_limits=queue_limits,
             )
-            values: "list[Any]" = [*_ACTIVE_STATUSES, _iso(now), _iso(now)]
-            if queues:
-                sql += f" AND queue IN ({','.join('?' * len(queues))})"
-                values.extend(queues)
-            if execution_backend is not None:
-                sql += " AND execution_backend = ?"
-                values.append(execution_backend)
-            sql += " ORDER BY priority DESC, queued_at ASC, created_at ASC, id ASC LIMIT ?"
-            values.append(limit)
-            claimed: "list[QueuedTaskRecord]" = []
-            for row in connection.execute(sql, values).fetchall():
-                record = _decode(row)
-                if is_external_dispatch_reservation(record.execution_ref):
-                    continue
+            for record in claimed:
                 record.status = "running"
                 record.started_at = now
                 record.heartbeat_at = now
                 _write(connection, record)
-                claimed.append(record)
             return claimed, expired
 
         return await self._transaction(operation)
@@ -732,6 +717,8 @@ class EphemeralQueueBackend(BaseQueueBackend):
         Returns:
             Records transitioned during this call.
         """
+        if limit is not None and limit <= 0:
+            return []
 
         def operation(connection: "sqlite3.Connection") -> "list[QueuedTaskRecord]":
             now = _utc_now()
@@ -740,14 +727,19 @@ class EphemeralQueueBackend(BaseQueueBackend):
                 "AND expires_at IS NOT NULL AND expires_at <= ? ORDER BY expires_at ASC, created_at ASC, id ASC"
             )
             values: "list[Any]" = [*_ACTIVE_STATUSES, _iso(now)]
-            if limit is not None:
-                sql += " LIMIT ?"
-                values.append(limit)
-            expired = [
-                record
-                for record in _decode_all(connection.execute(sql, values).fetchall())
-                if record.execution_ref is None
-            ]
+            expired: "list[QueuedTaskRecord]" = []
+            cursor = connection.execute(sql, values)
+            try:
+                while (limit is None or len(expired) < limit) and (batch := cursor.fetchmany(_FETCH_BATCH_SIZE)):
+                    for row in batch:
+                        record = _decode(row)
+                        if record.execution_ref is not None:
+                            continue
+                        expired.append(record)
+                        if limit is not None and len(expired) >= limit:
+                            break
+            finally:
+                cursor.close()
             for record in expired:
                 _expire_record(record, now)
                 _write(connection, record)
@@ -856,22 +848,17 @@ class EphemeralQueueBackend(BaseQueueBackend):
     ) -> "QueuedTaskRecord | None":
         """Clear a matching external execution reference on an active task record."""
 
-        def operation(connection: "sqlite3.Connection") -> "QueuedTaskRecord | None":
-            row = connection.execute("SELECT payload FROM queue_task WHERE id = ?", (str(task_id),)).fetchone()
-            if row is None:
-                return None
-            record = _decode(row)
+        def mutate(record: "QueuedTaskRecord") -> "bool":
             if (
                 record.status not in _ACTIVE_STATUSES
                 or record.retry_count != expected_retry_count
                 or record.execution_ref != expected_execution_ref
             ):
-                return None
+                return False
             record.execution_ref = None
-            _write(connection, record)
-            return record
+            return True
 
-        record = await self._transaction(operation)
+        record = await self._transaction(lambda connection: _mutate_record(connection, task_id, mutate))
         if record is not None:
             await self.notify_new_task(record)
         return record
@@ -881,22 +868,17 @@ class EphemeralQueueBackend(BaseQueueBackend):
     ) -> "QueuedTaskRecord | None":
         """Atomically rotate an active external execution reference under a retry fence."""
 
-        def operation(connection: "sqlite3.Connection") -> "QueuedTaskRecord | None":
-            row = connection.execute("SELECT payload FROM queue_task WHERE id = ?", (str(task_id),)).fetchone()
-            if row is None:
-                return None
-            record = _decode(row)
+        def mutate(record: "QueuedTaskRecord") -> "bool":
             if (
                 record.status not in _ACTIVE_STATUSES
                 or record.retry_count != expected_retry_count
                 or record.execution_ref != expected_execution_ref
             ):
-                return None
+                return False
             record.execution_ref = execution_ref
-            _write(connection, record)
-            return record
+            return True
 
-        return await self._transaction(operation)
+        return await self._transaction(lambda connection: _mutate_record(connection, task_id, mutate))
 
     async def release_external_dispatch(
         self,
@@ -908,20 +890,15 @@ class EphemeralQueueBackend(BaseQueueBackend):
     ) -> "QueuedTaskRecord | None":
         """Release a matching external dispatch reservation back to pending dispatch."""
 
-        def operation(connection: "sqlite3.Connection") -> "QueuedTaskRecord | None":
-            row = connection.execute("SELECT payload FROM queue_task WHERE id = ?", (str(task_id),)).fetchone()
-            if row is None:
-                return None
-            record = _decode(row)
+        def mutate(record: "QueuedTaskRecord") -> "bool":
             if record.execution_ref != reservation_ref:
-                return None
+                return False
             record.execution_backend = execution_backend
             record.execution_profile = execution_profile
             record.execution_ref = None
-            _write(connection, record)
-            return record
+            return True
 
-        record = await self._transaction(operation)
+        record = await self._transaction(lambda connection: _mutate_record(connection, task_id, mutate))
         if record is not None:
             await self.notify_new_task(record)
         return record
@@ -937,20 +914,15 @@ class EphemeralQueueBackend(BaseQueueBackend):
     ) -> "QueuedTaskRecord | None":
         """Replace an owned external dispatch reservation with the provider's execution reference."""
 
-        def operation(connection: "sqlite3.Connection") -> "QueuedTaskRecord | None":
-            row = connection.execute("SELECT payload FROM queue_task WHERE id = ?", (str(task_id),)).fetchone()
-            if row is None:
-                return None
-            record = _decode(row)
+        def mutate(record: "QueuedTaskRecord") -> "bool":
             if record.execution_ref != reservation_ref or record.status not in _ACTIVE_STATUSES:
-                return None
+                return False
             record.execution_backend = execution_backend
             record.execution_profile = execution_profile
             record.execution_ref = execution_ref
-            _write(connection, record)
-            return record
+            return True
 
-        return await self._transaction(operation)
+        return await self._transaction(lambda connection: _mutate_record(connection, task_id, mutate))
 
     async def complete_task(
         self, task_id: "UUID", *, result: "Any" = None, expected_retry_count: "int | None" = None
@@ -1023,11 +995,7 @@ class EphemeralQueueBackend(BaseQueueBackend):
         """
         statuses = (*_ACTIVE_STATUSES, "running") if include_running else _ACTIVE_STATUSES
 
-        def operation(connection: "sqlite3.Connection") -> "bool":
-            row = connection.execute("SELECT payload FROM queue_task WHERE id = ?", (str(task_id),)).fetchone()
-            if row is None:
-                return False
-            record = _decode(row)
+        def mutate(record: "QueuedTaskRecord") -> "bool":
             if record.status not in statuses or (
                 expected_retry_count is not None and record.retry_count != expected_retry_count
             ):
@@ -1035,27 +1003,22 @@ class EphemeralQueueBackend(BaseQueueBackend):
             record.status = "cancelled"
             record.completed_at = _utc_now()
             record.heartbeat_at = None
-            _write(connection, record)
             return True
 
-        return await self._transaction(operation)
+        return await self._transaction(lambda connection: _mutate_record(connection, task_id, mutate)) is not None
 
     async def interrupt_task(
         self, task_id: "UUID", *, expected_retry_count: "int", worker_id: "str", queued_at: "datetime"
     ) -> "QueuedTaskRecord | None":
         """Fenced shutdown-interruption requeue that increments `retry_count` and `metadata['interruptions']`."""
 
-        def operation(connection: "sqlite3.Connection") -> "QueuedTaskRecord | None":
-            row = connection.execute("SELECT payload FROM queue_task WHERE id = ?", (str(task_id),)).fetchone()
-            if row is None:
-                return None
-            record = _decode(row)
+        def mutate(record: "QueuedTaskRecord") -> "bool":
             if (
                 record.status != "running"
                 or record.retry_count != expected_retry_count
                 or record.worker_id != worker_id
             ):
-                return None
+                return False
             record.status = "pending"
             record.queued_at = queued_at
             record.scheduled_at = None
@@ -1066,10 +1029,9 @@ class EphemeralQueueBackend(BaseQueueBackend):
             record.worker_id = None
             record.metadata["interruptions"] = interruption_count(record) + 1
             record.retry_count += 1
-            _write(connection, record)
-            return record
+            return True
 
-        return await self._transaction(operation)
+        return await self._transaction(lambda connection: _mutate_record(connection, task_id, mutate))
 
     async def cancel_tasks(
         self,
@@ -1088,18 +1050,23 @@ class EphemeralQueueBackend(BaseQueueBackend):
         statuses = (*_ACTIVE_STATUSES, "running") if include_running else _ACTIVE_STATUSES
 
         def operation(connection: "sqlite3.Connection") -> "int":
-            placeholders = ",".join("?" * len(statuses))
+            clauses = [f"status IN ({','.join('?' * len(statuses))})"]
+            values: "list[Any]" = [*statuses]
+            if task_name is not None:
+                clauses.append("task_name = ?")
+                values.append(task_name)
+            if queue is not None:
+                clauses.append("queue = ?")
+                values.append(queue)
             rows = connection.execute(
-                f"SELECT payload FROM queue_task WHERE status IN ({placeholders})",  # noqa: S608 - placeholders only
-                statuses,
+                f"SELECT payload FROM queue_task WHERE {' AND '.join(clauses)}",  # noqa: S608
+                values,
             ).fetchall()
             cancelled = 0
             now = _utc_now()
             for row in rows:
                 record = _decode(row)
-                if not record_matches_filters(
-                    record, task_name=task_name, queue=queue, kwargs=kwargs, metadata=metadata
-                ):
+                if not record_matches_filters(record, kwargs=kwargs, metadata=metadata):
                     continue
                 record.status = "cancelled"
                 record.completed_at = now
@@ -1161,6 +1128,8 @@ class EphemeralQueueBackend(BaseQueueBackend):
         Returns:
             The recovery counts and affected task ids.
         """
+        if limit is not None and limit <= 0:
+            return StaleTaskRecoveryResult()
 
         policy = self._stale_requeue_priority_policy()
 
@@ -1168,13 +1137,16 @@ class EphemeralQueueBackend(BaseQueueBackend):
             now = _utc_now()
             cutoff = now - stale_after
             result = StaleTaskRecoveryResult()
-            rows = connection.execute("SELECT payload FROM queue_task WHERE status = 'running'").fetchall()
-            candidates = [
-                record for record in _decode_all(rows) if record.heartbeat_at is None or record.heartbeat_at < cutoff
-            ]
-            candidates.sort(key=_stale_sort_key)
+            sql = (
+                "SELECT payload FROM queue_task WHERE status = 'running' "
+                "AND (heartbeat_at IS NULL OR heartbeat_at < ?) "
+                "ORDER BY COALESCE(heartbeat_at, '') ASC, id ASC"
+            )
+            values: "list[Any]" = [_iso(cutoff)]
             if limit is not None:
-                candidates = candidates[:limit]
+                sql += " LIMIT ?"
+                values.append(limit)
+            candidates = _decode_all(connection.execute(sql, values).fetchall())
             for record in candidates:
                 requeue_on_stale = record.metadata.get("requeue_on_stale", True) is not False
                 if requeue_on_stale and attempts_consumed(record) < record.max_retries:
@@ -1188,6 +1160,7 @@ class EphemeralQueueBackend(BaseQueueBackend):
                     record.error = stale_requeue_error(record.error)
                     record.retry_count += 1
                     result.requeued += 1
+                    result.requeued_task_ids.append(record.id)
                     _write(connection, record)
                     continue
                 record.status = "failed"
@@ -1213,18 +1186,13 @@ class EphemeralQueueBackend(BaseQueueBackend):
             The updated record, or ``None`` when it does not exist.
         """
 
-        def operation(connection: "sqlite3.Connection") -> "QueuedTaskRecord | None":
-            row = connection.execute("SELECT payload FROM queue_task WHERE id = ?", (str(task_id),)).fetchone()
-            if row is None:
-                return None
-            record = _decode(row)
+        def mutate(record: "QueuedTaskRecord") -> "bool":
             record.execution_backend = execution_backend
             record.execution_profile = execution_profile
             record.execution_ref = execution_ref
-            _write(connection, record)
-            return record
+            return True
 
-        return await self._transaction(operation)
+        return await self._transaction(lambda connection: _mutate_record(connection, task_id, mutate))
 
     async def set_execution_backend(
         self, task_id: "UUID", execution_backend: "str", *, execution_profile: "str | None" = None
@@ -1235,18 +1203,13 @@ class EphemeralQueueBackend(BaseQueueBackend):
             The updated record, or ``None`` when it does not exist.
         """
 
-        def operation(connection: "sqlite3.Connection") -> "QueuedTaskRecord | None":
-            row = connection.execute("SELECT payload FROM queue_task WHERE id = ?", (str(task_id),)).fetchone()
-            if row is None:
-                return None
-            record = _decode(row)
+        def mutate(record: "QueuedTaskRecord") -> "bool":
             record.execution_backend = execution_backend
             record.execution_profile = execution_profile
             record.execution_ref = None
-            _write(connection, record)
-            return record
+            return True
 
-        record = await self._transaction(operation)
+        record = await self._transaction(lambda connection: _mutate_record(connection, task_id, mutate))
         if record is not None:
             await self.notify_new_task(record)
         return record
@@ -1332,8 +1295,8 @@ class EphemeralQueueBackend(BaseQueueBackend):
                 sql += " LIMIT ?"
                 values.append(limit)
             ids = [row["id"] for row in connection.execute(sql, values).fetchall()]
-            for task_id in ids:
-                connection.execute("DELETE FROM queue_task WHERE id = ?", (task_id,))
+            if ids:
+                connection.executemany("DELETE FROM queue_task WHERE id = ?", [(task_id,) for task_id in ids])
             return len(ids)
 
         return await self._transaction(operation)
@@ -1427,6 +1390,22 @@ class EphemeralQueueBackend(BaseQueueBackend):
             self._notification_event.set()
             self._record_wakeup_emitted()
 
+    async def notify_worker_control(self, worker_id: "str | None") -> "None":
+        """Rely on durable polling for cross-process cancellation.
+
+        A process-local signal would only reach the emitting process, and the
+        owning worker usually runs in another one.
+        """
+        del worker_id
+
+    async def wait_for_worker_control(self, *, worker_id: "str", timeout: "float | None" = None) -> "bool":
+        """Rely on durable polling for cross-process cancellation.
+
+        Returns:
+            Always False: this backend has no cross-process control transport.
+        """
+        return await super().wait_for_worker_control(worker_id=worker_id, timeout=timeout)
+
     async def wait_for_wakeups(self, timeout: "float | None" = None) -> "bool":
         """Wait for due work using bounded SQLite existence polling.
 
@@ -1455,7 +1434,12 @@ class EphemeralQueueBackend(BaseQueueBackend):
                 remaining = min(interval, deadline - asyncio.get_running_loop().time())
                 if remaining <= 0:
                     return False
-            await asyncio.sleep(remaining)
+            try:
+                await asyncio.wait_for(self._notification_event.wait(), timeout=remaining)
+            except TimeoutError:
+                continue
+            self._notification_event.clear()
+            return True
 
     async def _has_due_work(self) -> "bool":
         def operation(connection: "sqlite3.Connection") -> "bool":
@@ -1504,7 +1488,14 @@ class EphemeralQueueBackend(BaseQueueBackend):
 
         await self._transaction(operation)
         self._notification_event.clear()
-        await self._pending_read.aclose()
+
+    @staticmethod
+    def _belongs_to_invocation(path: "str", nonce: "str") -> "bool":
+        database = Path(path)
+        if not is_private_directory(database.parent) or database.is_symlink():
+            return False
+        runtime = read_runtime(path)
+        return runtime is not None and runtime[0] == SCHEMA_VERSION and runtime[1] == nonce
 
 
 def _active_by_key(connection: "sqlite3.Connection", key: "str") -> "QueuedTaskRecord | None":
@@ -1518,6 +1509,71 @@ def _expire_record(record: "QueuedTaskRecord", completed_at: "datetime") -> "Non
     record.status = "expired"
     record.completed_at = completed_at
     record.heartbeat_at = None
+
+
+def _select_expired_for_claim(
+    connection: "sqlite3.Connection", now_iso: "str | None", queues: "tuple[str, ...]", execution_backend: "str | None"
+) -> "list[QueuedTaskRecord]":
+    expired: "list[QueuedTaskRecord]" = []
+    cursor = connection.execute(
+        "SELECT payload FROM queue_task WHERE status IN (?, ?) AND expires_at IS NOT NULL AND expires_at <= ?",
+        (*_ACTIVE_STATUSES, now_iso),
+    )
+    try:
+        while batch := cursor.fetchmany(_FETCH_BATCH_SIZE):
+            for row in batch:
+                record = _decode(row)
+                if (
+                    record.execution_ref is None
+                    and (not queues or record.queue in queues)
+                    and (execution_backend is None or record.execution_backend == execution_backend)
+                ):
+                    expired.append(record)
+    finally:
+        cursor.close()
+    return expired
+
+
+def _select_claimable(
+    connection: "sqlite3.Connection",
+    limit: "int",
+    now_iso: "str | None",
+    *,
+    queues: "tuple[str, ...]",
+    execution_backend: "str | None",
+    queue_limits: "Mapping[str, int] | None",
+) -> "list[QueuedTaskRecord]":
+    sql = (
+        "SELECT payload FROM queue_task WHERE status IN (?, ?) "
+        "AND (scheduled_at IS NULL OR scheduled_at <= ?) AND (expires_at IS NULL OR expires_at > ?)"
+    )
+    values: "list[Any]" = [*_ACTIVE_STATUSES, now_iso, now_iso]
+    if queues:
+        sql += f" AND queue IN ({','.join('?' * len(queues))})"
+        values.extend(queues)
+    if execution_backend is not None:
+        sql += " AND execution_backend = ?"
+        values.append(execution_backend)
+    sql += " ORDER BY priority DESC, queued_at ASC, created_at ASC, id ASC"
+    claimed: "list[QueuedTaskRecord]" = []
+    remaining = dict(queue_limits or {})
+    cursor = connection.execute(sql, values)
+    try:
+        while len(claimed) < limit and (batch := cursor.fetchmany(_FETCH_BATCH_SIZE)):
+            for row in batch:
+                record = _decode(row)
+                if is_external_dispatch_reservation(record.execution_ref):
+                    continue
+                if record.queue in remaining and remaining[record.queue] <= 0:
+                    continue
+                claimed.append(record)
+                if record.queue in remaining:
+                    remaining[record.queue] -= 1
+                if len(claimed) >= limit:
+                    break
+    finally:
+        cursor.close()
+    return claimed
 
 
 def _locked_record(
@@ -1544,10 +1600,3 @@ def _reservation(connection: "sqlite3.Connection", key: "str") -> "TaskReservati
         task_name=str(row["task_name"]),
         created_at=datetime.fromisoformat(str(row["created_at"])),
     )
-
-
-_MIN_DATETIME = datetime(1, 1, 1, tzinfo=UTC)
-
-
-def _stale_sort_key(record: "QueuedTaskRecord") -> "tuple[datetime, str]":
-    return (record.heartbeat_at or _MIN_DATETIME, str(record.id))

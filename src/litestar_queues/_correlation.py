@@ -10,6 +10,7 @@ module scope: ``QueueService`` imports it directly, and core queue APIs must sta
 importable without the optional extras.
 """
 
+import sys
 from functools import lru_cache
 from importlib import import_module
 from importlib.util import find_spec
@@ -54,11 +55,15 @@ def sqlspec_correlation_context() -> "Any | None":
 
 def preload_correlation_context() -> "None":
     """Resolve the optional SQLSpec correlation bridge during service startup."""
+    if "sqlspec" not in sys.modules:
+        return
     sqlspec_correlation_context()
 
 
 def capture_correlation_id(metadata: "dict[str, Any]") -> "None":
     """Store the currently active correlation ID on a queued record."""
+    if "sqlspec" not in sys.modules:
+        return
     correlation_context = sqlspec_correlation_context()
     if correlation_context is None:
         return
@@ -73,11 +78,11 @@ def bind_correlation_id(metadata: "Mapping[str, Any]") -> "tuple[Any, bool]":
     Returns:
         The previously active correlation ID, and whether it must be restored.
     """
-    correlation_context = sqlspec_correlation_context()
-    if correlation_context is None:
-        return None, False
     correlation_id = metadata.get(CORRELATION_ID_METADATA_KEY)
     if not isinstance(correlation_id, str) or not correlation_id:
+        return None, False
+    correlation_context = sqlspec_correlation_context()
+    if correlation_context is None:
         return None, False
     previous = correlation_context.get()
     correlation_context.set(correlation_id)

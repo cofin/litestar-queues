@@ -14,11 +14,13 @@ By default (`path="/queues/events"`, or `/{namespace}/events` when a custom `Que
 
 | Scope | WebSocket Path | SSE Path | Channel Topic Subscribed |
 | :--- | :--- | :--- | :--- |
-| `"global"` | `WS /queues/events` | `GET /queues/events/sse` | Global queue event channel |
+| `"global"` | `WS /queues/events/global` | `GET /queues/events/sse/global` | Global queue event channel |
 | `"task"` | `WS /queues/events/tasks/{task_id:str}` | `GET /queues/events/sse/tasks/{task_id:str}` | Canonical task channel for `task_id` |
-| `"queue"` | `WS /queues/events/queues/{queue_name:str}` | `GET /queues/events/sse/queues/{queue_name:str}` | Canonical logical queue channel |
+| `"queue"` | `WS /queues/events/queues/{queue:str}` | `GET /queues/events/sse/queues/{queue:str}` | Canonical logical queue channel |
 | `"worker"` | `WS /queues/events/workers/{worker_id:str}` | `GET /queues/events/sse/workers/{worker_id:str}` | Canonical worker lifecycle channel |
-| `"custom"` | `WS /queues/events/channels/{scope_key:str}` | `GET /queues/events/sse/channels/{scope_key:str}` | Adopter-defined custom scope key channel |
+| `"custom"` | `WS /queues/events/custom/{scope_key:str}` | `GET /queues/events/sse/custom/{scope_key:str}` | Adopter-defined custom scope key channel |
+
+`QueueEventsConfig(channels=False)` cannot be combined with `stream` because stream routes require a Channels source.
 
 ## SSE Response Typing & Optional AsyncAPI Metadata
 
@@ -34,7 +36,7 @@ Every SSE stream route handler (`task_sse`, `queue_sse`, `worker_sse`, `global_s
 Protect stream endpoints against unauthorized subscriptions using `guards` and `channel_authorizer` on `EventStreamConfig`:
 
 - **Route Guards (`guards=[...]`)**: Standard Litestar `Guard` callables evaluated before the SSE or WebSocket handshake proceeds.
-- **Per-Channel Authorizer (`channel_authorizer`)**: Async or sync callable `(connection: ASGIConnection, scope: QueueEventScope, key: str | None) -> bool` invoked with the requested scope and path key (`task_id`, `queue_name`, `worker_id`, or `scope_key`). Returning `False` rejects the subscription with `403 Forbidden` (or closes the WebSocket).
+- **Per-Channel Authorizer (`channel_authorizer`)**: Async or sync callable `(connection: ASGIConnection, scope: QueueEventScope, key: str | None) -> bool` invoked with the requested scope and path key (`task_id`, `queue`, `worker_id`, or `scope_key`). Returning `False` rejects SSE with `403 Forbidden` and closes WebSockets with code `4003`.
 - **Unauthenticated Policy (`unauthenticated_access`)**: Defaults to `"warn"` (emits a startup warning if neither `guards` nor `channel_authorizer` is configured). Set to `"error"` to fail startup if streams are unprotected, or `"allow"` in local demos.
 
 ## Planned Stream Rollover, Keepalives & Shielded Cleanup
@@ -42,9 +44,19 @@ Protect stream endpoints against unauthorized subscriptions using `guards` and `
 Long-lived SSE and WebSocket connections traverse reverse proxies and serverless platforms (such as Google Cloud Run's 60-minute request ceiling) that forcibly reset idle or expired connections:
 
 - **Planned Rollover (`max_stream_duration: float | None = None`)**: Set a ceiling such as `max_stream_duration=3000.0` (50 minutes under a 60-minute proxy timeout). The endpoint closes the connection cleanly before the proxy cuts it off, so `EventSource` and WebSocket clients reconnect without an abrupt `504` reset.
-- **SSE Reconnect Hint (`retry_ms: int | None = None`)**: When set (for example `retry_ms=3000`), SSE responses emit an initial `retry: 3000` frame instructing the browser `EventSource` to wait 3 seconds before reconnecting, and echo each event's `event_id` in the SSE `id:` field so reconnecting clients send `Last-Event-ID`.
-- **Keepalive Pings (`heartbeat_interval: float = 25.0`)**: Emits periodic `"ping"` frames every 25 seconds so intermediate load balancers do not drop quiet subscriptions.
+- **SSE Reconnect Hint (`retry_ms: int | None = None`)**: When set (for example `retry_ms=3000`), SSE responses emit an initial `retry: 3000` frame instructing the browser `EventSource` to wait 3 seconds before reconnecting, and echo each event's `id` in the SSE `id:` field so reconnecting clients send `Last-Event-ID`.
+- **Keepalive Pings (`heartbeat_interval: float = 25.0`)**: Sends a `{"type": "ping"}` JSON frame on WebSockets or an SSE comment frame (`: ping`) every 25 seconds so load balancers do not drop quiet subscriptions.
 - **Shielded Disconnect Teardown**: On client disconnect or cancellation, stream handlers shield `ChannelsPlugin` unsubscription (`anyio.move_on_after(5.0, shield=True)`) so subscriber queues never leak under abrupt client disconnects.
+
+### SSE `Last-Event-ID` Reconnect Replay
+
+When a reconnecting SSE client sends `Last-Event-ID` and `replay_limit > 0`, the handler skips initial Channels subscription history and replays up to `replay_limit` events strictly after the matching ID:
+
+- It reads from `QueueEventLog` when durable history is attached.
+- If no `QueueEventLog` is attached (or the anchor ID is missing from the log window), it falls back to the Channels backend's `get_history()` and ignores `NotImplementedError` on backends without history.
+- Unknown or evicted IDs proceed straight to live events without failing the connection.
+
+For `QueueEventLog` replay, `queue` and `global` scopes query records with matching stored `scope` (not fanned-out task events). For `worker` scope, the handler reads the recent `scope="worker"` window and filters by `worker_id` in memory, falling back to Channels history when the anchor ID is not found.
 
 ## Wire JSON Envelope (camelCase)
 

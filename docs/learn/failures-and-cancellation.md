@@ -1,6 +1,6 @@
-# Failures, Retries & Cancellation
+# Failures, Retries and Cancellation
 
-`litestar-queues` provides deterministic retry policies, explicit terminal exit helpers, and cooperative + preemptive cancellation across both local workers and remote serverless execution providers.
+`litestar-queues` gives you retry policies, terminal exit helpers, and cooperative or preemptive cancellation across local workers and remote execution providers.
 
 --8<-- "tools/docs/includes/diagram-task-lifecycle.html"
 
@@ -10,27 +10,30 @@
 --8<-- "docs/examples/learn/failures_and_cancellation.py"
 ```
 
-## Retries & Exponential Backoff
+## Retries and Exponential Backoff
 
-Configure `retries` (maximum retry attempts after the initial attempt fails) and `retry_backoff` on `@task`:
+Configure `retries` (maximum retry attempts after the initial attempt fails), `retry_backoff`, and `non_retryable` on `@task`:
 
 - **Constant Delay**: Pass a `float` in seconds (`retry_backoff=5.0`) to wait a fixed duration before every retry.
-- **Exponential Backoff**: Pass [`RetryBackoff(initial_delay=1.0, multiplier=2.0, max_delay=30.0)`](../reference/tasks-and-models.md#litestar_queues.task.RetryBackoff). For zero-based `retry_count`, the delay in seconds is computed as:
+- **Exponential Backoff with Optional Jitter**: Pass [`RetryBackoff(initial_delay=1.0, multiplier=2.0, max_delay=30.0, jitter=0.0)`](../reference/tasks-and-models.md#litestar_queues.task.RetryBackoff). `jitter` adds a uniform random delay in `[0, jitter]` seconds, capped at `max_delay` when `max_delay` is set. For zero-based `retry_count`, the base delay before jitter is:
 
 $$\text{delay} = \min\left(\text{max\_delay},\ \text{initial\_delay} \times \text{multiplier}^{\text{retry\_count}}\right)$$
 
 When a retryable exception is raised and `record.retry_count < record.max_retries`:
 
 1. `retry_count` increments by `1` (which also advances the lease fence counter).
-2. If the computed backoff delay is greater than `0`, the record transitions to `scheduled` with `scheduled_at = now + delay` and emits `task.retried`.
-3. If the delay is `0`, the record transitions directly to `pending` for immediate reclaiming.
+2. If the computed backoff delay is greater than `0`, the record transitions to `scheduled` with `scheduled_at = now + delay` and emits `task.failed` with `will_retry=True` (along with `task.retried`).
+3. If the delay is `0`, the record transitions directly to `pending` for immediate reclaiming and emits `task.failed` with `will_retry=True`.
+
+When retries are exhausted, the record transitions to `failed` and emits `task.failed` with `will_retry=False`.
 
 ## Explicit Terminal Exits Inside a Task
 
 Task bodies can bypass the remaining retry budget when a failure is permanent or an operation is intentionally aborted:
 
-- **`non_retryable(message)`**: Raises `NonRetryableError`. `QueueService.execute_record` catches it, skips all remaining retries, transitions the record immediately to `failed`, and emits `task.failed` with `will_retry=False`.
-- **`job_cancelled(message)`**: Raises `JobCancelledError`. `QueueService.execute_record` transitions the running record directly to `cancelled` and emits `task.cancelled`.
+- **`@task(..., non_retryable=(ValueError, ...))`**: Lists exception subclasses that fail permanently without consuming retries.
+- **`non_retryable(message)`**: Return type `NoReturn`. Raises `NonRetryableError`. `QueueService.execute_record` catches it, skips remaining retries, marks the record `failed`, and emits `task.failed` with `will_retry=False`.
+- **`job_cancelled(message)`**: Return type `NoReturn`. Raises `JobCancelledError`. `QueueService.execute_record` marks the running record `cancelled` and emits `task.cancelled`.
 
 ## Cancelling Tasks via QueueService
 
@@ -63,15 +66,15 @@ When a task runs on an external execution backend (`cloudtasks` or `cloudrun`) a
 
 ## Cooperative Cancellation Checkpoints
 
-Long-running tasks that perform multi-step I/O or batch processing can inspect [`TaskExecutionContext`](../reference/events.md#litestar_queues.events.TaskExecutionContext) via `get_current_task_context()` (or `current_task_context()`):
+Long-running tasks that perform multi-step I/O or batch processing can inspect [`TaskExecutionContext`](../reference/events.md#litestar_queues.events.TaskExecutionContext) via `get_current_task_context()` (or `require_current_task_context()`):
 
 - **`context.is_cancelled`**: Boolean property reflecting whether the current attempt has been cancelled or lost its heartbeat claim.
-- **`context.raise_if_cancelled()`**: Synchronously raises `JobCancelledError` (or `asyncio.CancelledError` on claim loss) at a safe checkpoint.
+- **`context.raise_if_cancelled()`**: Synchronously raises `JobCancelledError` at a safe checkpoint when `context.is_cancelled` is `True`.
 - **`await context.wait_cancelled()`**: Coroutine that suspends until cancellation is signalled, useful inside `asyncio.wait(..., return_when=FIRST_COMPLETED)` races.
 
 ## Final Failure Hooks
 
-Pass `on_final_failure` to [`@task`](../reference/tasks-and-models.md#litestar_queues.task.task), [`Task`](../reference/tasks-and-models.md#litestar_queues.task.Task), or `Task.using(on_final_failure=...)` to run a callback when a task reaches a permanent `failed` state:
+Pass `on_final_failure` to [`@task`](../reference/tasks-and-models.md#litestar_queues.task.task), [`Task`](../reference/tasks-and-models.md#litestar_queues.task.Task), or `Task.using(on_final_failure=...)` to run a callback when a task reaches a permanent `failed` state. Note that `Task.using(on_final_failure=...)` (like `on_stale_failure`, `actor`, and `service`) is a runtime-only hook and is not serialized onto the queue record for remote workers.
 
 ```python
 from litestar_queues import task

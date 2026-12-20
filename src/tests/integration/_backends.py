@@ -285,6 +285,7 @@ async def _build_mysql_asyncmy(ctx: "FixtureCtx") -> "BaseQueueBackend":
                 "user": svc.user,
                 "password": svc.password,
                 "database": svc.db,
+                "allow_public_key_retrieval": True,
             }
         ),
         queue_table_name=ctx.table_name,

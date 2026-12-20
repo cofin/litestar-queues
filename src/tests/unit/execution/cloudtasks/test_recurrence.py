@@ -398,7 +398,14 @@ async def test_schedule_retry_finishes_same_occurrence_before_current_budget_suc
         def now(cls, tz: "Any" = None) -> "Clock":
             return cls.fromtimestamp(now[0].timestamp(), tz)
 
-    for module in ("service", "models", "task", "backends.memory.backend", "execution.cloudtasks.backend"):
+    for module in (
+        "service",
+        "models",
+        "task",
+        "backends.base",
+        "backends.memory.backend",
+        "execution.cloudtasks.backend",
+    ):
         monkeypatch.setattr(importlib.import_module(f"litestar_queues.{module}"), "datetime", Clock)
     calls = 0
 

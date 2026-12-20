@@ -3,6 +3,7 @@ import threading
 import time
 from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
@@ -13,6 +14,7 @@ from litestar_queues.backends.ephemeral import EphemeralQueueBackend
 from litestar_queues.backends.ephemeral.server import EphemeralServerContext
 from litestar_queues.exceptions import QueueConfigurationError
 from litestar_queues.models import HeartbeatTouch, HeartbeatTouchResult, QueuedTaskRecord
+from litestar_queues.namespace import QueueNamespace
 from litestar_queues.task import clear_task_registry, task
 from litestar_queues.worker.heartbeat import SingleTaskBeatSink, WorkerHeartbeatManager
 from tests.helpers._timing import wait_until
@@ -540,10 +542,11 @@ class BlockingBackend(FakeBackend):
 
 
 class FakeService:
-    __slots__ = ("backend", "claim_lost_calls", "observability_runtime")
+    __slots__ = ("backend", "claim_lost_calls", "config", "observability_runtime")
 
     def __init__(self, backend: "FakeBackend") -> "None":
         self.backend = backend
+        self.config = SimpleNamespace(names=QueueNamespace())
         self.observability_runtime = FakeObservabilityRuntime()
         self.claim_lost_calls: "list[tuple[QueuedTaskRecord, str, str, int | None]]" = []
 
@@ -573,3 +576,113 @@ class FakeObservabilityRuntime:
 
     def record_gauge_delta(self, name: "str", delta: "int" = 1, *, attributes: "Mapping[str, str]") -> "None":
         self.gauges.append((name, delta, dict(attributes)))
+
+
+@pytest.mark.parametrize("failure_site", ["get_task", "publish_claim_lost"])
+async def test_claim_lost_unregisters_and_invokes_callback_when_publish_fails(failure_site: "str") -> "None":
+    """A get_task or publish_claim_lost error must still unregister and invoke on_claim_lost."""
+    task_id = uuid4()
+    record = QueuedTaskRecord(task_name="heartbeat.publish_fail", id=task_id, retry_count=0)
+
+    class _FailingLookupBackend(FakeBackend):
+        async def get_task(self, task_id: "UUID") -> "QueuedTaskRecord | None":
+            self.get_task_calls.append(task_id)
+            if failure_site == "get_task":
+                msg = "lookup failed"
+                raise RuntimeError(msg)
+            return self.records.get(task_id)
+
+    class _FailingPublishService(FakeService):
+        async def publish_claim_lost(
+            self, record: "QueuedTaskRecord", *, phase: "str", worker_id: "str", expected_retry_count: "int | None"
+        ) -> "None":
+            if failure_site == "publish_claim_lost":
+                msg = "publish failed"
+                raise RuntimeError(msg)
+            await super().publish_claim_lost(
+                record, phase=phase, worker_id=worker_id, expected_retry_count=expected_retry_count
+            )
+
+    backend = _FailingLookupBackend(records={task_id: record})
+    backend.touch_results.append(HeartbeatTouchResult(missed_task_ids={task_id}))
+    service = _FailingPublishService(backend)
+    seen: "list[UUID]" = []
+    manager = WorkerHeartbeatManager(
+        service, interval=30, miss_threshold=1, worker_id="worker-a", jitter_fraction=0, on_claim_lost=seen.append
+    )
+
+    manager.register(task_id, expected_retry_count=0)
+    await manager._tick()
+
+    assert seen == [task_id]
+    assert task_id not in manager._registrations
+    failures = [
+        name for name, _value, _attributes in service.observability_runtime.counters if name.endswith("failure")
+    ]
+    assert failures == ["litestar_queues.heartbeat.failure"]
+
+
+async def test_missed_counter_emits_once_per_tick_with_total_count() -> "None":
+    """Multiple misses in one tick emit a single missed counter with value equal to the miss count."""
+    first, second, third = uuid4(), uuid4(), uuid4()
+    backend = FakeBackend()
+    backend.touch_results.append(HeartbeatTouchResult(missed_task_ids={first, second, third}))
+    service = FakeService(backend)
+    manager = WorkerHeartbeatManager(service, interval=30, miss_threshold=2, worker_id="worker-a", jitter_fraction=0)
+
+    for task_id in (first, second, third):
+        manager.register(task_id, expected_retry_count=0)
+    await manager._tick()
+
+    missed_entries = [
+        (name, value)
+        for name, value, _attributes in service.observability_runtime.counters
+        if name == "litestar_queues.heartbeat.missed"
+    ]
+    assert missed_entries == [("litestar_queues.heartbeat.missed", 3)]
+
+
+def test_threaded_missed_counter_emits_once_per_tick_with_total_count() -> "None":
+    """Threaded ticks emit a single missed counter with value equal to the miss count."""
+    first, second = uuid4(), uuid4()
+    backend = FakeBackend()
+    service = FakeService(backend)
+    manager = WorkerHeartbeatManager(service, interval=30, miss_threshold=2, worker_id="worker-a", jitter_fraction=0)
+
+    class _SyncMissHeartbeater:
+        def touch_heartbeats(self, touches: "Sequence[HeartbeatTouch]") -> "HeartbeatTouchResult":
+            return HeartbeatTouchResult(missed_task_ids={touch.task_id for touch in touches})
+
+        def close(self) -> "None":
+            return None
+
+    manager._heartbeater = _SyncMissHeartbeater()
+    manager.register(first, expected_retry_count=0)
+    manager.register(second, expected_retry_count=0)
+    manager._tick_threaded()
+
+    missed_entries = [
+        (name, value)
+        for name, value, _attributes in service.observability_runtime.counters
+        if name == "litestar_queues.heartbeat.missed"
+    ]
+    assert missed_entries == [("litestar_queues.heartbeat.missed", 2)]
+
+
+async def test_claim_lost_does_not_unregister_reclaimed_newer_generation() -> "None":
+    """A stale claim-loss notification must leave a newer generation registered and running."""
+    task_id = uuid4()
+    record = QueuedTaskRecord(task_name="heartbeat.reclaimed", id=task_id, retry_count=1)
+    backend = FakeBackend(records={task_id: record})
+    service = FakeService(backend)
+    seen: "list[UUID]" = []
+    manager = WorkerHeartbeatManager(
+        service, interval=30, miss_threshold=1, worker_id="worker-a", jitter_fraction=0, on_claim_lost=seen.append
+    )
+
+    manager.register(task_id, expected_retry_count=2)
+    await manager._publish_claim_lost(task_id, manager._registrations[task_id].__class__(expected_retry_count=1))
+
+    assert seen == []
+    assert task_id in manager._registrations
+    assert manager._registrations[task_id].expected_retry_count == 2

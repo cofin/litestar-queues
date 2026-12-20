@@ -382,7 +382,7 @@ async def replay_backend(request: "pytest.FixtureRequest", tmp_path: "Path") -> 
             }
         )
     elif adapter == "mysql":
-        service = request.getfixturevalue("mysql_84_service")
+        service = request.getfixturevalue("mysql_service")
         adapter_config = AsyncmyConfig(
             connection_config={
                 "host": service.host,
@@ -390,6 +390,7 @@ async def replay_backend(request: "pytest.FixtureRequest", tmp_path: "Path") -> 
                 "user": service.user,
                 "password": service.password,
                 "db": service.db,
+                "allow_public_key_retrieval": True,
             }
         )
     else:

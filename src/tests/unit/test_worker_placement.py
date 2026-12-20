@@ -12,6 +12,9 @@ from litestar.plugins import CLIPlugin, InitPlugin
 
 from litestar_queues import QueueConfig, QueuePlugin, WorkerConfig
 from litestar_queues.exceptions import QueueConfigurationError
+from litestar_queues.execution import BaseExecutionBackend
+from litestar_queues.execution.cloudrun import CloudRunExecutionConfig
+from litestar_queues.execution.factory import _execution_backend_registry
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -798,3 +801,70 @@ def test_streaming_without_live_delivery_allows_memory_channels(fake_supervisor:
         pass
 
     assert fake_supervisor.events == ["construct", "start", "close"]
+
+
+@pytest.mark.parametrize(
+    ("backend", "execution", "expected_placement"),
+    [
+        ("ephemeral", "local", "server"),
+        ("ephemeral", "immediate", "external"),
+        ("memory", "local", "asgi"),
+        ("memory", "immediate", "external"),
+        ("redis", "local", "server"),
+        ("redis", "immediate", "external"),
+        ("redis", "cloudrun", "external"),
+    ],
+)
+def test_omitted_worker_defaults_to_compatible_placement(
+    backend: "str", execution: "str", expected_placement: "str"
+) -> "None":
+    config = QueueConfig(queue_backend=backend, execution_backend=execution)
+
+    assert config.worker.placement == expected_placement
+
+
+def test_omitted_worker_handles_self_scheduling_and_polled_typed_configs() -> "None":
+    assert QueueConfig(queue_backend="redis", execution_backend=_cloud_tasks_config()).worker.placement == "external"
+    assert (
+        QueueConfig(
+            queue_backend="redis",
+            execution_backend=CloudRunExecutionConfig(project_id="example", job_name="job", schedules_on_enqueue=True),
+        ).worker.placement
+        == "external"
+    )
+    assert (
+        QueueConfig(
+            queue_backend="redis",
+            execution_backend=CloudRunExecutionConfig(project_id="example", job_name="job", schedules_on_enqueue=False),
+        ).worker.placement
+        == "server"
+    )
+    assert (
+        QueueConfig(
+            queue_backend="memory",
+            execution_backend=CloudRunExecutionConfig(project_id="example", job_name="job", schedules_on_enqueue=False),
+        ).worker.placement
+        == "asgi"
+    )
+
+
+def test_omitted_worker_detects_custom_registered_self_scheduling_backend() -> "None":
+    name = "tests-smart-default-self-scheduling"
+
+    class _CustomSelfScheduling(BaseExecutionBackend):
+        __slots__ = ()
+
+        @property
+        def schedules_on_enqueue(self) -> "bool":
+            return True
+
+    _execution_backend_registry[name] = _CustomSelfScheduling
+    try:
+        assert QueueConfig(queue_backend="redis", execution_backend=name).worker.placement == "external"
+    finally:
+        _execution_backend_registry.pop(name, None)
+
+
+def test_explicit_default_worker_with_memory_backend_still_raises() -> "None":
+    with pytest.raises(QueueConfigurationError, match=r"placement='asgi'.*placement='external'"):
+        QueueConfig(queue_backend="memory", worker=WorkerConfig())

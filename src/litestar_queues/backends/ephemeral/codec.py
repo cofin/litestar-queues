@@ -81,6 +81,7 @@ _EVENT_FIELDS = (
     "execution_profile",
     "actor_type",
     "actor_id",
+    "actor",
     "scope",
     "scope_key",
     "entity",
@@ -155,7 +156,7 @@ def _parse_datetime(value: "object") -> "datetime | None":
 
 
 def record_to_payload(record: "QueuedTaskRecord") -> "bytes":
-    """Encode one queue record as a canonical schema-3 mapping.
+    """Encode one queue record as a canonical schema-5 mapping.
 
     Returns:
         The encoded payload blob.
@@ -186,7 +187,7 @@ def record_to_payload(record: "QueuedTaskRecord") -> "bytes":
 
 
 def record_from_payload(payload: "bytes") -> "QueuedTaskRecord":
-    """Rebuild a queue record from its schema-3 payload.
+    """Rebuild a queue record from its schema-5 payload.
 
     Returns:
         The reconstructed record.
@@ -231,7 +232,7 @@ def record_from_payload(payload: "bytes") -> "QueuedTaskRecord":
 
 
 def event_to_payload(record: "QueueEventLogRecord") -> "bytes":
-    """Encode one event-history record as a canonical schema-1 mapping.
+    """Encode one event-history record as a canonical schema-5 mapping.
 
     Returns:
         The encoded payload blob.
@@ -245,7 +246,7 @@ def event_to_payload(record: "QueueEventLogRecord") -> "bytes":
 
 
 def event_from_payload(payload: "bytes") -> "QueueEventLogRecord":
-    """Rebuild an event-history record from its schema-1 payload.
+    """Rebuild an event-history record from its schema-5 payload.
 
     Returns:
         The reconstructed event record.

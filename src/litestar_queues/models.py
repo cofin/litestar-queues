@@ -209,6 +209,11 @@ class TaskReservation:
     created_at: "datetime"
     """UTC timestamp when the permanent identity reservation was recorded."""
 
+    def __post_init__(self) -> "None":
+        normalized = _ensure_utc_datetime(self.created_at)
+        if normalized is not self.created_at:
+            object.__setattr__(self, "created_at", normalized)
+
 
 @dataclass(slots=True)
 class TaskRequest:
@@ -349,6 +354,12 @@ class QueuedTaskRecord:
             self.scheduled_at = _ensure_utc_datetime(self.scheduled_at)
         if self.expires_at is not None:
             self.expires_at = _ensure_utc_datetime(self.expires_at)
+        if self.started_at is not None:
+            self.started_at = _ensure_utc_datetime(self.started_at)
+        if self.completed_at is not None:
+            self.completed_at = _ensure_utc_datetime(self.completed_at)
+        if self.heartbeat_at is not None:
+            self.heartbeat_at = _ensure_utc_datetime(self.heartbeat_at)
 
     @property
     def is_terminal(self) -> "bool":
@@ -367,6 +378,8 @@ class QueuedTaskRecord:
 
 
 def _ensure_utc_datetime(value: "datetime") -> "datetime":
+    if value.tzinfo is UTC:
+        return value
     if value.tzinfo is None:
         return value.replace(tzinfo=UTC)
     return value.astimezone(UTC)

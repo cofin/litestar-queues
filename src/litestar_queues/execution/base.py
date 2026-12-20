@@ -1,8 +1,11 @@
 """Base execution backend contracts, delivery repair summaries, and cancellation models."""
 
+import asyncio
 import logging
+import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, Self
+from typing import TYPE_CHECKING, ClassVar, Literal, Protocol, Self, cast
+from uuid import UUID, uuid4
 
 from litestar_queues.namespace import QueueNamespace
 
@@ -24,6 +27,22 @@ __all__ = (
 )
 
 _MESSAGING_SYSTEM = "litestar_queues"
+_ATTEMPT_PART_COUNT = 4
+
+
+class _OwnedAsyncClient(Protocol):
+    """Async client resource owned and closed by an execution backend."""
+
+    async def __aexit__(
+        self, exc_type: "type[BaseException] | None", exc_val: "BaseException | None", exc_tb: "TracebackType | None"
+    ) -> "object":
+        """Close the owned client resource."""
+        ...
+
+
+async def _close_owned_client(client: "object") -> "None":
+    """Close an owned async context-manager client."""
+    await cast("_OwnedAsyncClient", client).__aexit__(None, None, None)
 
 
 def _queue_observability_attributes(operation: "str", record: "QueuedTaskRecord") -> "dict[str, object]":
@@ -73,11 +92,11 @@ class DispatchRepairResult:
     or not a candidate needed anything done, so the caller can spend what is
     left on its other work.
 
-    Built-in Cloud Tasks repair partitions ``examined`` into ``changed``,
-    ``failed`` and ``unchanged``. Legacy backends may populate only the first
-    two original fields; their unchanged counts are not inferred. A full
-    selection allowance sets ``limit_reached`` conservatively: more work may
-    remain, but no backlog count is performed.
+    Built-in Cloud Tasks and broker repair partition ``examined`` into
+    ``changed``, ``failed`` and ``unchanged``. Legacy backends may populate
+    only the first two original fields; their unchanged counts are not inferred.
+    A full selection allowance sets ``limit_reached`` conservatively: more work
+    may remain, but no backlog count is performed.
     """
 
     examined: "int" = 0
@@ -307,6 +326,145 @@ class BaseConsumerExecutionBackend(BaseExecutionBackend):
 
     __slots__ = ()
 
+    backend_name: "ClassVar[str]" = ""
+    """Registered execution backend identifier used for attempts, repair filtering, and metrics."""
+
+    @property
+    def _dispatch_stale_after(self) -> "float":
+        """Age in seconds after which a reserved attempt can be rotated and republished."""
+        raise NotImplementedError
+
+    async def execute(
+        self, service: "QueueService", record: "QueuedTaskRecord", *, worker_id: "str | None" = None
+    ) -> "QueuedTaskRecord":
+        """Dispatch a record and return its latest persisted state."""
+        del worker_id
+        await self.dispatch(service, record)
+        return await service.get_queue_backend().get_task(record.id) or record
+
+    async def repair(self, service: "QueueService", *, limit: "int") -> "DispatchRepairResult":
+        """Rotate stale dispatch reservations owned by this backend and republish their task IDs.
+
+        Args:
+            service: The queue service whose records to repair.
+            limit: Maximum number of records fetched from ``list_running_external``.
+
+        Returns:
+            Counts partitioned across ``changed``, ``failed``, and ``unchanged``
+            for records belonging to this backend.
+        """
+        if limit <= 0 or not self.backend_name:
+            return DispatchRepairResult()
+        records = await service.get_queue_backend().list_running_external(limit=limit)
+        candidates = [record for record in records if record.execution_backend == self.backend_name]
+        examined = len(candidates)
+        changed = failed = unchanged = 0
+        now_ms = int(time.time() * 1000)
+        stale_ms = self._dispatch_stale_after * 1000
+        for record in candidates:
+            old_ref = record.execution_ref
+            parsed = self._parse_attempt(old_ref)
+            if old_ref is None or parsed is None:
+                unchanged += 1
+                continue
+            attempt_retry, attempt_ms = parsed
+            if attempt_retry == record.retry_count and now_ms - attempt_ms < stale_ms:
+                unchanged += 1
+                continue
+            new_ref = self._new_attempt(record.retry_count)
+            rotated = await service.get_queue_backend().replace_execution_ref(
+                record.id, record.retry_count, old_ref, new_ref
+            )
+            if rotated is None:
+                unchanged += 1
+                continue
+            try:
+                await self._send(service, rotated, new_ref)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self._logger.warning(
+                    "%s delivery repair failed",
+                    self.backend_name,
+                    exc_info=True,
+                    extra={"queue_task_id": str(record.id), "queue_task_queue": record.queue},
+                )
+                self._record_metric(service, rotated, "repair", "error")
+                failed += 1
+            else:
+                self._record_metric(service, rotated, "repair", "republished")
+                changed += 1
+        return DispatchRepairResult(
+            examined=examined, changed=changed, failed=failed, unchanged=unchanged, limit_reached=len(records) >= limit
+        )
+
     async def run_consumer(self, service: "QueueService", *, max_concurrency: "int", drain_timeout: "float") -> "None":
         """Receive and execute deliveries until cancelled."""
         raise NotImplementedError
+
+    async def _send(self, service: "QueueService", record: "QueuedTaskRecord", attempt_ref: "str") -> "None":
+        """Publish an already-reserved attempt reference to the broker."""
+        raise NotImplementedError
+
+    def _new_attempt(self, retry_count: "int") -> "str":
+        """Build a timestamped, unique attempt reference for this backend."""
+        return f"{self.backend_name}:{retry_count}:{int(time.time() * 1000)}:{uuid4()}"
+
+    def _parse_attempt(self, value: "object") -> "tuple[int, int] | None":
+        """Parse an attempt reference into ``(retry_count, timestamp_ms)``."""
+        if not isinstance(value, str):
+            return None
+        parts = value.split(":")
+        if len(parts) != _ATTEMPT_PART_COUNT or parts[0] != self.backend_name:
+            return None
+        try:
+            retry_count = int(parts[1])
+            timestamp = int(parts[2])
+            UUID(parts[3])
+        except (ValueError, TypeError):
+            return None
+        return (retry_count, timestamp) if retry_count >= 0 and timestamp >= 0 else None
+
+    def _record_metric(
+        self, service: "QueueService", record: "QueuedTaskRecord", operation: "str", outcome: "str"
+    ) -> "None":
+        """Record a dispatch or repair counter metric using the shared label set."""
+        label = "queue.repair.outcome" if operation == "repair" else "queue.execution.status"
+        service.observability_runtime.record_counter(
+            f"litestar_queues.execution.{operation}", attributes={**_queue_metric_attributes(record), label: outcome}
+        )
+
+    def _record_delivery_metric(self, service: "QueueService", outcome: "str") -> "None":
+        """Record a consumer delivery outcome counter metric."""
+        service.observability_runtime.record_counter(
+            "litestar_queues.execution.delivery",
+            attributes={"queue.execution.backend": self.backend_name, "queue.delivery.outcome": outcome},
+        )
+
+    def _consumer_task_done(self, running: "set[asyncio.Task[None]]", completed: "asyncio.Task[None]") -> "None":
+        """Remove a finished delivery task and log any unhandled exception."""
+        running.discard(completed)
+        if completed.cancelled():
+            return
+        error = completed.exception()
+        if error is not None:
+            self._logger.error(
+                "%s delivery processing failed",
+                self.backend_name or type(self).__name__,
+                exc_info=(type(error), error, error.__traceback__),
+            )
+
+    async def _drain_tasks(self, running: "set[asyncio.Task[None]]", drain_timeout: "float") -> "None":
+        """Wait up to ``drain_timeout`` for running tasks, cancelling survivors on timeout or re-cancellation."""
+        if not running:
+            return
+        try:
+            done, pending = await asyncio.wait(running, timeout=drain_timeout)
+        except asyncio.CancelledError:
+            for task in running:
+                task.cancel()
+            await asyncio.gather(*running, return_exceptions=True)
+            raise
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*done, *pending, return_exceptions=True)

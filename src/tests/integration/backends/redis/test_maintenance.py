@@ -206,20 +206,19 @@ async def test_redis_dispatch_repair_interrupted_rebuild_fails_closed(
 
     await redis_backend.enqueue("repair.interrupted", execution_backend="cloudtasks")
     client = cast("Any", await redis_backend._get_client())
-    original_execute = backend_module._execute_pipeline
 
     async def interrupt_pipeline(_pipeline: "Any") -> "Any":
         msg = "interrupted rebuild"
         raise RuntimeError(msg)
 
-    monkeypatch.setattr(backend_module, "_execute_pipeline", interrupt_pipeline)
-    with pytest.raises(RuntimeError, match="interrupted rebuild"):
-        await redis_backend.rebuild_maintenance_indexes()
-    assert await client.get(redis_backend._maintenance_index_version_key) is None
-    with pytest.raises(QueueConfigurationError, match="rebuild_maintenance_indexes"):
-        await redis_backend.list_dispatch_repair_candidates("cloudtasks", limit=1)
+    with monkeypatch.context() as patch_ctx:
+        patch_ctx.setattr(backend_module, "_execute_pipeline", interrupt_pipeline)
+        with pytest.raises(RuntimeError, match="interrupted rebuild"):
+            await redis_backend.rebuild_maintenance_indexes()
+        assert await client.get(redis_backend._maintenance_index_version_key) is None
+        with pytest.raises(QueueConfigurationError, match="rebuild_maintenance_indexes"):
+            await redis_backend.list_dispatch_repair_candidates("cloudtasks", limit=1)
 
-    monkeypatch.setattr(backend_module, "_execute_pipeline", original_execute)
     ghost_key = redis_backend._dispatch_repair_key("removed-backend")
     await client.sadd(redis_backend._dispatch_repair_registry_key, ghost_key)
     await client.zadd(ghost_key, {str(UUID(int=1)): 0})

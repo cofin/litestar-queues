@@ -149,6 +149,8 @@ async def _cancel_tasks(*tasks: "asyncio.Task[object] | None") -> "None":
 
 
 def _task_exception(task: "asyncio.Task[None]") -> "Exception | None":
+    if task.cancelled():
+        return None
     exception = task.exception()
     if exception is None:
         return None
@@ -262,6 +264,8 @@ async def _run_until_stopped(
         return await _force_worker(worker, worker_task)
     if graceful_wait_task in done:
         return await _gracefully_stop_worker(worker, worker_task, force_wait_task)
+    if worker_task.cancelled():
+        await worker_task
     _task_crashed(worker_task)
     return WorkerRunResult.CRASHED
 
@@ -309,7 +313,7 @@ async def _start_and_run_worker(
 
 def _load_worker_tasks(config: "QueueConfig", task_loader: "_TaskLoader") -> "None":
     try:
-        task_loader(config.task_modules)
+        task_loader(tuple(config.task_modules))
     except Exception as exc:  # noqa: BLE001 - startup failures are sanitized at this boundary.
         _raise_stage_error(_WorkerStage.LOAD_TASKS, exc)
 

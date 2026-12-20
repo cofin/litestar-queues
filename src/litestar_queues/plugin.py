@@ -7,13 +7,14 @@ import os
 import warnings
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from litestar.channels import ChannelsPlugin
 from litestar.plugins import CLIPlugin, InitPlugin
 
 from litestar_queues.config import MigrationConfiguringBackend, QueueConfig, execution_backend_name, queue_backend_name
-from litestar_queues.exceptions import QueueConfigurationError
+from litestar_queues.events.sinks import _raise_lifecycle_errors
+from litestar_queues.exceptions import QueueConfigurationError, QueueWarning
 from litestar_queues.service import QueueService
 from litestar_queues.task import get_default_service, load_task_modules, set_default_service
 from litestar_queues.worker import Worker
@@ -30,6 +31,7 @@ if TYPE_CHECKING:
     from litestar_queues.backends import BaseQueueBackend
     from litestar_queues.events import QueueEventPublisher
     from litestar_queues.events.typing import ChannelsLike
+    from litestar_queues.observability import QueueObservabilityRuntimeProtocol
 
 __all__ = ("QueuePlugin",)
 
@@ -56,6 +58,9 @@ _MISSING_APP_PATH_ERROR = (
     "requires an explicit app path. Start with 'litestar --app module:app run' or set the "
     "LITESTAR_APP environment variable; application autodiscovery is not supported for server "
     "placement."
+)
+_STANDALONE_WORKER_SERVICES: "ContextVar[tuple[tuple[int, QueueService], ...]]" = ContextVar(
+    "litestar_queues_standalone_worker_services", default=()
 )
 
 
@@ -92,10 +97,11 @@ class QueuePlugin(InitPlugin, CLIPlugin):
         "_auto_channels_backend",
         "_config",
         "_event_publisher",
+        "_event_publisher_closed",
         "_logger",
+        "_manage_channels_lifecycle",
         "_queue_backend",
         "_service",
-        "_standalone_worker_service",
         "_worker",
         "_worker_task",
     )
@@ -105,11 +111,10 @@ class QueuePlugin(InitPlugin, CLIPlugin):
         self._config = config or QueueConfig()
         self._logger = logging.getLogger(self._config.names.logger("plugin"))
         self._service: "QueueService | None" = None
-        self._standalone_worker_service: "ContextVar[QueueService | None]" = ContextVar(
-            "litestar_queues_standalone_worker_service", default=None
-        )
         self._queue_backend: "BaseQueueBackend | None" = None
         self._event_publisher: "QueueEventPublisher | None" = None
+        self._event_publisher_closed = False
+        self._manage_channels_lifecycle = False
         self._auto_bound_dependency_provider: "object | None" = None
         self._auto_channels_backend: "ChannelsLike | None" = None
         self._worker: "Worker | None" = None
@@ -122,9 +127,14 @@ class QueuePlugin(InitPlugin, CLIPlugin):
 
     def get_service(self, state: "State | None" = None) -> "QueueService":
         """Return a QueueService for this plugin."""
+        if state is not None:
+            candidate = state.get(self._config.service_state_key)
+            if isinstance(candidate, QueueService):
+                return candidate
         if self._service is not None:
             return self._service
-        return QueueService(self._config, queue_backend=self._queue_backend, event_publisher=self._event_publisher)
+        event_publisher = self._ensure_event_publisher() if self._event_publisher_closed else self._event_publisher
+        return QueueService(self._config, queue_backend=self._queue_backend, event_publisher=event_publisher)
 
     def get_running_service(self) -> "QueueService":
         """Return this plugin's active worker service or application service.
@@ -132,21 +142,24 @@ class QueuePlugin(InitPlugin, CLIPlugin):
         Raises:
             RuntimeError: If the service is outside its running lifecycle.
         """
-        standalone = self._standalone_worker_service.get()
+        standalone = self._get_standalone_worker_service()
         service = standalone if standalone is not None else self._service
         if service is None or not service.is_open:
             msg = f"QueueService is not running for placement={self._config.worker.placement!r}."
             raise RuntimeError(msg)
         return service
 
-    def create_worker_service(self) -> "QueueService":
+    def create_worker_service(
+        self, *, manage_channels_lifecycle: "bool" = True, app: "Litestar | None" = None
+    ) -> "QueueService":
         """Create a fresh service that owns its process-local event resources."""
         return QueueService(
             self._config,
             queue_backend=self._config.get_queue_backend(),
             event_publisher=self._config.get_event_publisher(
-                channels_backend=self._auto_channels_backend, manage_channels_lifecycle=True
+                channels_backend=self._auto_channels_backend, manage_channels_lifecycle=manage_channels_lifecycle
             ),
+            observability_runtime=self._create_observability_runtime(app) if app is not None else None,
         )
 
     @asynccontextmanager
@@ -162,19 +175,27 @@ class QueuePlugin(InitPlugin, CLIPlugin):
         Yields:
             The active `QueueService` with `get_default_service()` bound.
         """
-        target = service if service is not None else self.create_worker_service()
+        target = (
+            service
+            if service is not None
+            else self.create_worker_service(
+                manage_channels_lifecycle=self._standalone_manage_channels_lifecycle(app), app=app
+            )
+        )
         previous_default = get_default_service()
-        token = self._standalone_worker_service.set(target)
+        current = _STANDALONE_WORKER_SERVICES.get()
+        token = _STANDALONE_WORKER_SERVICES.set((*current, (id(self), target)))
         set_default_service(target)
         try:
-            if app is not None and self._config.worker.run_app_lifespan and callable(getattr(app, "lifespan", None)):
+            if app is not None and self._config.worker.run_app_lifespan:
                 async with app.lifespan():
                     yield target
             else:
                 yield target
         finally:
-            set_default_service(previous_default)
-            self._standalone_worker_service.reset(token)
+            if get_default_service() is target:
+                set_default_service(previous_default)
+            _STANDALONE_WORKER_SERVICES.reset(token)
 
     @asynccontextmanager
     async def open_worker_service(self, app: "Litestar | None" = None) -> "AsyncIterator[QueueService]":
@@ -186,8 +207,8 @@ class QueuePlugin(InitPlugin, CLIPlugin):
         Yields:
             The worker-owned ``QueueService``.
         """
-        async with self.standalone_app_lifespan(app, service=self.create_worker_service()) as service:
-            yield service
+        async with self.standalone_app_lifespan(app) as active:
+            yield active
 
     def _configure_backend_migrations(self) -> "None":
         """Let the configured backend register whatever migrations it owns."""
@@ -211,18 +232,20 @@ class QueuePlugin(InitPlugin, CLIPlugin):
         ):
             self._auto_channels_backend = _find_registered_channels_plugin(app_config.plugins)
         explicit_channels = event_config.channels if event_config is not None else None
+        self._manage_channels_lifecycle = self._is_unregistered_explicit_channels(explicit_channels, app_config.plugins)
         self._event_publisher = self._config.get_event_publisher(
-            channels_backend=self._auto_channels_backend,
-            manage_channels_lifecycle=self._is_unregistered_explicit_channels(explicit_channels, app_config.plugins),
+            channels_backend=self._auto_channels_backend, manage_channels_lifecycle=self._manage_channels_lifecycle
         )
+        self._event_publisher_closed = False
         app_config.dependencies.update(self._config.dependencies)
         app_config.signature_namespace.update(self._config.signature_namespace)
         state = {
             self._config.service_state_key: self._config,
             self._config.event_publisher_state_key: self._event_publisher,
         }
-        if self._config.events is not None and self._effective_channels_backend() is not None:
-            state[self._config.event_channels_state_key] = self._effective_channels_backend()
+        effective_channels = self._effective_channels_backend()
+        if self._config.events is not None and effective_channels is not None:
+            state[self._config.event_channels_state_key] = effective_channels
         stream_config = self._config.events.stream if self._config.events is not None else None
         if stream_config is not None:
             from litestar_queues.events.streaming import _build_stream_router
@@ -236,15 +259,16 @@ class QueuePlugin(InitPlugin, CLIPlugin):
             ):
                 message = (
                     "Queue event streams have no configured authorization. Set a guard or channel_authorizer, "
-                    "or explicitly set unauthenticated_access='allow'. See docs/usage/event-streams.rst."
+                    "or explicitly set unauthenticated_access='allow'. See docs/events/streams.md."
                 )
                 if stream_config.unauthenticated_access == "error":
                     raise QueueConfigurationError(message)
                 self._logger.warning(message)
             app_config.route_handlers.append(
-                _build_stream_router(self._config, stream_config, channels_backend=self._effective_channels_backend())
+                _build_stream_router(self._config, stream_config, channels_backend=effective_channels)
             )
-        cloud_tasks_cfg = self._config.resolved_execution_backends().get(_CLOUD_TASKS_BACKEND)
+        resolved_execution_backends = self._config.resolved_execution_backends()
+        cloud_tasks_cfg = resolved_execution_backends.get(_CLOUD_TASKS_BACKEND)
         if cloud_tasks_cfg is not None and getattr(cloud_tasks_cfg, "mount_route", True):
             from litestar_queues.execution.cloudtasks.routes import build_cloud_tasks_route
 
@@ -260,14 +284,14 @@ class QueuePlugin(InitPlugin, CLIPlugin):
                 name in _EXTERNAL_EXECUTION_BACKENDS
                 or getattr(cfg, "schedules_on_enqueue", False)
                 or getattr(cfg, "is_external", False)
-                for name, cfg in self._config.resolved_execution_backends().items()
+                for name, cfg in resolved_execution_backends.items()
             )
         ):
             warnings.warn(
                 "QueueConfig(worker=WorkerConfig(placement='external')) with an external or self-scheduling "
                 "execution backend has maintenance=None. Configure QueueMaintenanceConfig to repair missing "
                 "deliveries, recover stale tasks, expire overdue records, and reassert recurring schedules.",
-                UserWarning,
+                QueueWarning,
                 stacklevel=2,
             )
         app_config.state.update(state)
@@ -275,15 +299,25 @@ class QueuePlugin(InitPlugin, CLIPlugin):
         return app_config
 
     @staticmethod
-    def _is_unregistered_explicit_channels(explicit: "ChannelsLike | None", plugins: "Iterable[object]") -> "bool":
-        return explicit is not None and not any(
-            plugin is explicit or (isinstance(plugin, ChannelsPlugin) and getattr(plugin, "_backend", None) is explicit)
-            for plugin in plugins
+    def _is_unregistered_explicit_channels(
+        explicit: "ChannelsLike | Literal[False] | None", plugins: "Iterable[object]"
+    ) -> "bool":
+        return (
+            explicit is not None
+            and explicit is not False
+            and not any(
+                plugin is explicit
+                or (isinstance(plugin, ChannelsPlugin) and getattr(plugin, "_backend", None) is explicit)
+                for plugin in plugins
+            )
         )
 
     def _effective_channels_backend(self) -> "ChannelsLike | None":
-        if self._config.events is not None and self._config.events.channels is not None:
-            return self._config.events.channels
+        if self._config.events is not None:
+            if self._config.events.channels is False:
+                return None
+            if self._config.events.channels is not None:
+                return self._config.events.channels
         return self._auto_channels_backend
 
     def _validate_channels_shutdown_order(self, app: "Litestar") -> "None":
@@ -306,7 +340,7 @@ class QueuePlugin(InitPlugin, CLIPlugin):
         if self._config.worker.placement != "asgi":
             return
         event_config = self._config.events
-        if event_config is None or event_config.delivery is None or event_config.delivery.sinks:
+        if event_config is None or event_config.delivery is None:
             return
         target = self._effective_channels_backend()
         if target is None:
@@ -330,18 +364,21 @@ class QueuePlugin(InitPlugin, CLIPlugin):
     def _verify_stream_channels_source(self, app_config: "AppConfig") -> "None":
         source: "object | None" = None
         if self._config.events is not None:
+            if self._config.events.channels is False:
+                return
             source = self._config.events.channels
         if source is None:
-            source = next((plugin for plugin in app_config.plugins if type(plugin).__name__ == "ChannelsPlugin"), None)
-        if source is None or type(source).__name__ != "ChannelsPlugin":
+            source = _find_registered_channels_plugin(app_config.plugins)
+        if source is None or not isinstance(source, ChannelsPlugin):
             return
         if getattr(source, "_arbitrary_channels_allowed", False):
             return
 
+        example_channel = self._config.names.channel("task", "<id>", "events")
         msg = (
             "Queue event streaming requires a ChannelsPlugin created with "
             "arbitrary_channels_allowed=True because queue channel names are dynamic "
-            "(litestar_queues:task:<id>:events, ...). Reconstruct the plugin as "
+            f"({example_channel}, ...). Reconstruct the plugin as "
             "ChannelsPlugin(backend=..., arbitrary_channels_allowed=True)."
         )
         raise QueueConfigurationError(msg)
@@ -429,6 +466,37 @@ class QueuePlugin(InitPlugin, CLIPlugin):
             finally:
                 server_worker.close()
 
+    def _get_standalone_worker_service(self) -> "QueueService | None":
+        plugin_id = id(self)
+        for entry_id, service in reversed(_STANDALONE_WORKER_SERVICES.get()):
+            if entry_id == plugin_id:
+                return service
+        return None
+
+    def _standalone_manage_channels_lifecycle(self, app: "Litestar | None") -> "bool":
+        if app is None or not self._config.worker.run_app_lifespan:
+            return True
+        event_config = self._config.events
+        explicit_channels = event_config.channels if event_config is not None else None
+        target = explicit_channels if explicit_channels is not None else self._auto_channels_backend
+        return self._is_unregistered_explicit_channels(target, app.plugins)
+
+    def _create_observability_runtime(self, app: "Litestar") -> "QueueObservabilityRuntimeProtocol | None":
+        observability_config = self._config.observability
+        if observability_config is None:
+            return None
+        from litestar_queues.observability import create_observability_runtime
+
+        return create_observability_runtime(observability_config, app=app, namespace=self._config.names)
+
+    def _ensure_event_publisher(self) -> "QueueEventPublisher":
+        if self._event_publisher is None or self._event_publisher_closed:
+            self._event_publisher = self._config.get_event_publisher(
+                channels_backend=self._auto_channels_backend, manage_channels_lifecycle=self._manage_channels_lifecycle
+            )
+            self._event_publisher_closed = False
+        return self._event_publisher
+
     def _bind_dependency_provider(self, app: "Litestar") -> "None":
         provider = self._config.task_dependency_provider
         bind_app_state = getattr(provider, "bind_app_state", None)
@@ -442,47 +510,62 @@ class QueuePlugin(InitPlugin, CLIPlugin):
             if callable(unbind_app_state):
                 unbind_app_state()
 
-    def _bind_standalone_lifespan_state(self, app: "Litestar", service: "QueueService") -> "QueueService | None":
+    def _bind_standalone_lifespan_state(
+        self, app: "Litestar", service: "QueueService", *, bind_provider: "bool" = True
+    ) -> "QueueService | None":
         previous_default = get_default_service()
-        self._bind_dependency_provider(app)
+        if bind_provider:
+            self._bind_dependency_provider(app)
         app.state[self._config.service_state_key] = service
-        app.state[self._config.event_publisher_state_key] = (
-            service.get_event_publisher() if hasattr(service, "get_event_publisher") else self._event_publisher
-        )
+        app.state[self._config.event_publisher_state_key] = service.get_event_publisher()
         effective_channels = self._effective_channels_backend()
         if self._config.events is not None and effective_channels is not None:
             app.state[self._config.event_channels_state_key] = effective_channels
         set_default_service(service)
         return previous_default
 
-    async def _open_lifespan_service(self, app: "Litestar") -> "QueueService":
-        observability_runtime = None
-        observability_config = self._config.observability
-        if observability_config is not None:
-            from litestar_queues.observability import create_observability_runtime
-
-            observability_runtime = create_observability_runtime(
-                observability_config, app=app, namespace=self._config.names
-            )
+    async def _open_lifespan_service(self, app: "Litestar") -> "tuple[QueueService, QueueService | None]":
+        event_publisher = self._ensure_event_publisher()
+        observability_runtime = self._create_observability_runtime(app)
         service = QueueService(
             self._config,
             queue_backend=self._queue_backend,
-            event_publisher=self._event_publisher,
+            event_publisher=event_publisher,
             observability_runtime=observability_runtime,
         )
         self._bind_dependency_provider(app)
         try:
             await service.open()
         except BaseException:
+            self._event_publisher_closed = True
             self._unbind_dependency_provider()
             raise
         if observability_runtime is not None:
             app.state[self._config.observability_runtime_state_key] = observability_runtime
         self._service = service
-        self._bind_standalone_lifespan_state(app, service)
-        return service
+        previous_default = self._bind_standalone_lifespan_state(app, service, bind_provider=False)
+        return service, previous_default
 
-    async def _close_lifespan_resources(self) -> "None":
+    @staticmethod
+    async def _await_worker_task(worker_task: "asyncio.Task[None]", errors: "list[BaseException]") -> "None":
+        try:
+            await worker_task
+        except asyncio.CancelledError as exc:
+            current = asyncio.current_task()
+            externally_cancelled = not worker_task.done() or (current is not None and current.cancelling() > 0)
+            if not worker_task.done():
+                worker_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await worker_task
+            if externally_cancelled:
+                errors.append(exc)
+        except BaseException as exc:  # noqa: BLE001 - still close service and unbind provider.
+            if not isinstance(exc, Exception):
+                errors.append(exc)
+
+    async def _close_lifespan_resources(
+        self, app: "Litestar | None" = None, *, previous_default: "QueueService | None" = None
+    ) -> "None":
         worker, self._worker = self._worker, None
         worker_task, self._worker_task = self._worker_task, None
         service, self._service = self._service, None
@@ -490,34 +573,41 @@ class QueuePlugin(InitPlugin, CLIPlugin):
         if worker is not None:
             try:
                 await worker.stop()
-            except BaseException as exc:  # noqa: BLE001
+            except BaseException as exc:  # noqa: BLE001 - still cancel worker_task and close service.
                 errors.append(exc)
                 if worker_task is not None and not worker_task.done():
                     worker_task.cancel()
         if worker_task is not None:
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await worker_task
+            await self._await_worker_task(worker_task, errors)
+        if worker is not None and app is not None and app.state.get(self._config.worker_state_key) is worker:
+            app.state.pop(self._config.worker_state_key, None)
         if service is not None:
+            self._event_publisher_closed = True
             if get_default_service() is service:
-                set_default_service(None)
+                set_default_service(previous_default)
             try:
                 await service.close()
-            except BaseException as exc:  # noqa: BLE001
+            except BaseException as exc:  # noqa: BLE001 - still unbind provider.
                 errors.append(exc)
-        self._unbind_dependency_provider()
-        if errors:
-            first_fatal = next((err for err in errors if not isinstance(err, Exception)), None)
-            raise first_fatal if first_fatal is not None else errors[0]
+        try:
+            self._unbind_dependency_provider()
+        except BaseException as exc:  # noqa: BLE001 - preserve earlier errors and report unbind failures.
+            errors.append(exc)
+        _raise_lifecycle_errors(errors, self._logger, "Queue plugin lifespan teardown also failed")
 
     @asynccontextmanager
     async def _lifespan(self, app: "Litestar") -> "AsyncIterator[None]":
-        standalone_service = self._standalone_worker_service.get()
+        standalone_service = self._get_standalone_worker_service()
         if standalone_service is not None:
+            previous_state = app.state.get(self._config.service_state_key, self._config)
             previous_default = self._bind_standalone_lifespan_state(app, standalone_service)
             try:
                 yield
             finally:
-                set_default_service(previous_default)
+                if get_default_service() is standalone_service:
+                    set_default_service(previous_default)
+                if app.state.get(self._config.service_state_key) is standalone_service:
+                    app.state[self._config.service_state_key] = previous_state
                 self._unbind_dependency_provider()
             return
         placement = self._config.worker.placement
@@ -530,10 +620,11 @@ class QueuePlugin(InitPlugin, CLIPlugin):
         if self._config.task_modules:
             load_task_modules(self._config.task_modules)
 
-        service = await self._open_lifespan_service(app)
+        service, previous_default = await self._open_lifespan_service(app)
         try:
-            owns_schedules = placement == "asgi" or any(
-                backend.schedules_on_enqueue for backend in service.get_execution_backends().values()
+            owns_schedules = placement == "asgi" or (
+                placement == "external"
+                and any(backend.schedules_on_enqueue for backend in service.get_execution_backends().values())
             )
             if owns_schedules and self._config.initialize_schedules:
                 if placement == "external":
@@ -548,7 +639,7 @@ class QueuePlugin(InitPlugin, CLIPlugin):
                 app.state[self._config.worker_state_key] = self._worker
             yield
         finally:
-            await self._close_lifespan_resources()
+            await self._close_lifespan_resources(app, previous_default=previous_default)
 
     def _log_worker_task_result(self, task: "asyncio.Task[None]") -> "None":
         if task.cancelled():

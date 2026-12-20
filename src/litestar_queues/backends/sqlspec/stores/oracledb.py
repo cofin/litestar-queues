@@ -1,5 +1,6 @@
 """oracledb SQLSpec queue stores."""
 
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from enum import StrEnum
 from hashlib import sha256
@@ -9,12 +10,15 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 from sqlspec import sql
 from sqlspec.utils.serializers import from_json, to_json
 from sqlspec.utils.sync_tools import async_
+from sqlspec.utils.text import split_qualified_identifier
 
 from litestar_queues.backends.sqlspec.extension import QUEUE_EXTENSION_NAME
 from litestar_queues.backends.sqlspec.stores.base import SQLSpecQueueStore
 from litestar_queues.exceptions import QueueConfigurationError
 
 if TYPE_CHECKING:
+    from uuid import UUID
+
     from sqlspec.builder import Update
 
     from litestar_queues.backends.sqlspec._typing import DatetimeParam
@@ -23,6 +27,8 @@ __all__ = ("OracledbAsyncQueueStore", "OracledbSyncQueueStore")
 
 _ORACLE_IDENTIFIER_MAX_LENGTH = 30
 _ORACLE_ERROR_MAX_LENGTH = 4000
+_ORACLE_QUALIFIED_TABLE_PARTS = 2
+_ORACLE_CONTAINER_JSON_COLUMNS = frozenset({"args_json", "kwargs_json", "metadata_json"})
 
 
 class _OracledbQueueStore(SQLSpecQueueStore):
@@ -34,8 +40,11 @@ class _OracledbQueueStore(SQLSpecQueueStore):
 
     data_dictionary_dialect: "ClassVar[str | None]" = "oracle"
     identifier_quote_style: 'ClassVar[Literal["double", "backtick", "none"]]' = "none"
+    supports_native_uuid_id: "ClassVar[bool]" = False
 
-    def mark_dispatch_checked(self, *, task_id: "str", execution_backend: "str", now: "DatetimeParam") -> "Update":
+    def mark_dispatch_checked(
+        self, *, task_id: "UUID | str", execution_backend: "str", now: "DatetimeParam"
+    ) -> "Update":
         """Preserve scan microseconds instead of binding Python datetimes as Oracle DATE."""
         stamp = datetime.fromisoformat(now) if isinstance(now, str) else now
         if stamp.tzinfo is None:
@@ -48,7 +57,7 @@ class _OracledbQueueStore(SQLSpecQueueStore):
             sql
             .update(self.table_name)
             .set(**{checked_column: sql.raw(timestamp_sql, checked_now=checked_now)})
-            .where_eq(self._col("id"), task_id)
+            .where_eq(self._col("id"), self.serialize_id(task_id))
             .where_eq(self._col("execution_backend"), execution_backend)
             .where_in(self._col("status"), ("pending", "scheduled"))
             .where(f"{self._col('expires_at')} IS NULL OR {self._col('expires_at')} > :repair_now", repair_now=now)
@@ -61,12 +70,20 @@ class _OracledbQueueStore(SQLSpecQueueStore):
             return
         sync_driver = getattr(driver, "_driver", None)
         raw_driver = driver if sync_driver is None else sync_driver
+        detected = _sync_oracle_column_json_storage(self, raw_driver)
+        if detected is not None:
+            self._apply_json_storage(detected)
+            return
         version_info = _sync_oracle_version_info(raw_driver)
         self._apply_json_storage(_json_storage_from_version_info(version_info))
 
     async def prepare_schema_async(self, driver: "Any") -> "None":
         """Detect Oracle JSON column storage on the active async or bridged driver."""
         if self._json_storage is not None:
+            return
+        detected = await _oracle_column_json_storage(self, driver)
+        if detected is not None:
+            self._apply_json_storage(detected)
             return
         version_info = await _oracle_version_info(driver)
         self._apply_json_storage(_json_storage_from_version_info(version_info))
@@ -76,9 +93,7 @@ class _OracledbQueueStore(SQLSpecQueueStore):
         if not self._manage_schema:
             return ""
         storage_type = self._configured_json_storage()
-        return _create_table_block(
-            self, storage_type, bool(getattr(self, "_in_memory", False)), include_expiration=True
-        )
+        return _create_table_block(self, storage_type, bool(getattr(self, "_in_memory", False)))
 
     def companion_indexes(self) -> "tuple[tuple[str, str], ...]":
         """Return 30-char-capped Oracle index ``(index_name, plsql_block)`` tuples."""
@@ -124,7 +139,7 @@ class _OracledbQueueStore(SQLSpecQueueStore):
 
     def create_statements(self) -> "list[str]":
         """Return statements that create Oracle queue artifacts."""
-        return self._create_statements_with_storage(self._configured_json_storage(), include_expiration=True)
+        return self._create_statements_with_storage(self._configured_json_storage())
 
     async def create_statements_for_driver(self, driver: "Any") -> "list[str]":
         """Return schema statements using cached Oracle version-aware JSON storage."""
@@ -150,7 +165,9 @@ class _OracledbQueueStore(SQLSpecQueueStore):
         Returns:
             A string for native JSON or bytes for BLOB-backed JSON.
         """
-        return _serialize_oracle_json(value, self._configured_json_storage())
+        if self._configured_json_storage() == _OracleJSONStorageType.JSON_NATIVE:
+            return to_json(value)
+        return to_json(value, as_bytes=True)
 
     def deserialize_json(self, canonical: "str", value: "Any") -> "Any":
         """Deserialize Oracle JSON, BLOB, or LOB values.
@@ -163,8 +180,11 @@ class _OracledbQueueStore(SQLSpecQueueStore):
         return _deserialize_oracle_json(value)
 
     def serialize_error(self, error: "str") -> "str":
-        """Return an Oracle-safe error value for the VARCHAR2 error column."""
-        return error[:_ORACLE_ERROR_MAX_LENGTH]
+        """Return an Oracle-safe error value bounded to 4000 UTF-8 bytes."""
+        encoded = error.encode("utf-8")
+        if len(encoded) <= _ORACLE_ERROR_MAX_LENGTH:
+            return error
+        return encoded[:_ORACLE_ERROR_MAX_LENGTH].decode("utf-8", errors="ignore")
 
     def _string_type(self, length: "int | None" = None) -> "str":
         return "CLOB" if length is None else f"VARCHAR2({length})"
@@ -182,16 +202,12 @@ class _OracledbQueueStore(SQLSpecQueueStore):
         configured = self._json_storage
         return configured if configured is not None else _OracleJSONStorageType.BLOB_JSON
 
-    def _create_statements_with_storage(
-        self, storage_type: "_OracleJSONStorageType", *, include_expiration: "bool"
-    ) -> "list[str]":
+    def _create_statements_with_storage(self, storage_type: "_OracleJSONStorageType") -> "list[str]":
         if not self._manage_schema:
             return []
         self._apply_json_storage(storage_type)
         return [
-            _create_table_block(
-                self, storage_type, bool(getattr(self, "_in_memory", False)), include_expiration=include_expiration
-            ),
+            _create_table_block(self, storage_type, bool(getattr(self, "_in_memory", False))),
             *(stmt for _, stmt in self.companion_indexes()),
         ]
 
@@ -209,6 +225,10 @@ class _OracledbQueueStore(SQLSpecQueueStore):
             ._select_all()
             .where_in(self._col("status"), ("pending", "scheduled"))
             .where(f"{self._col('scheduled_at')} IS NULL OR {self._col('scheduled_at')} <= :now", now=now)
+            .where(f"{self._col('expires_at')} IS NULL OR {self._col('expires_at')} > :expires_now", expires_now=now)
+            .where(
+                self._not_reserved_sql(self._col("execution_ref")), reservation_prefix=self.reservation_prefix_param()
+            )
         )
         if queue is not None:
             statement = statement.where_eq(self._col("queue"), queue)
@@ -216,7 +236,9 @@ class _OracledbQueueStore(SQLSpecQueueStore):
             statement = statement.where_eq(self._col("execution_backend"), execution_backend)
         return statement.order_by(
             cast("Any", sql.raw(f"{self._col('priority')} DESC")),
+            cast("Any", sql.raw(f"{self._col('queued_at')} ASC")),
             cast("Any", sql.raw(f"{self._col('created_at')} ASC")),
+            cast("Any", sql.raw(f"{self._col('id')} ASC")),
         ).for_update(skip_locked=True)
 
 
@@ -251,7 +273,9 @@ class OracledbAsyncQueueStore(_OracledbQueueStore):
 
     def __init__(self, config: "Any", *, table_name: "str | None" = None, **kwargs: "Any") -> "None":
         super().__init__(config, table_name=table_name, **kwargs)
-        _disable_async_lob_fetching(config)
+        driver_features = getattr(config, "driver_features", None)
+        if isinstance(driver_features, dict):
+            driver_features["fetch_lobs"] = False
         queue_settings = _queue_settings(config)
         self._in_memory = bool(queue_settings.get("in_memory", False))
         self._json_storage = _json_storage_from_settings(queue_settings)
@@ -271,18 +295,9 @@ class _OracleJSONStorageType(StrEnum):
     BLOB_PLAIN = "blob"
 
 
-_ORACLE_CONTAINER_JSON_COLUMNS = frozenset({"args_json", "kwargs_json", "metadata_json"})
-
-
 def _queue_settings(config: "Any") -> "dict[str, Any]":
     extension_config = cast("dict[str, Any]", getattr(config, "extension_config", {}) or {})
     return cast("dict[str, Any]", extension_config.get(QUEUE_EXTENSION_NAME, {}) or {})
-
-
-def _disable_async_lob_fetching(config: "Any") -> "None":
-    driver_features = getattr(config, "driver_features", None)
-    if isinstance(driver_features, dict):
-        driver_features["fetch_lobs"] = False
 
 
 def _json_storage_from_settings(settings: "dict[str, Any]") -> "_OracleJSONStorageType | None":
@@ -310,6 +325,61 @@ def _json_storage_from_version_info(version_info: "Any") -> "_OracleJSONStorageT
     if callable(supports_json_blob) and supports_json_blob():
         return _OracleJSONStorageType.BLOB_JSON
     return _OracleJSONStorageType.BLOB_PLAIN
+
+
+def _split_oracle_table(table_name: "str") -> "tuple[str | None, str]":
+    parts = split_qualified_identifier(table_name)
+    if len(parts) >= _ORACLE_QUALIFIED_TABLE_PARTS:
+        return parts[-2], parts[-1]
+    return None, table_name
+
+
+def _json_storage_from_columns(store: "SQLSpecQueueStore", columns: "Any") -> "_OracleJSONStorageType | None":
+    if not columns:
+        return None
+    target = store._col("args_json").upper()
+    for column in columns:
+        if isinstance(column, Mapping):
+            name = column.get("column_name")
+            raw_type = column.get("data_type")
+        else:
+            name = getattr(column, "column_name", None)
+            raw_type = getattr(column, "data_type", None)
+        if not isinstance(name, str) or name.upper() != target:
+            continue
+        if not isinstance(raw_type, str):
+            return None
+        data_type = raw_type.upper()
+        if data_type == "JSON":
+            return _OracleJSONStorageType.JSON_NATIVE
+        if data_type == "BLOB":
+            return _OracleJSONStorageType.BLOB_JSON
+        return None
+    return None
+
+
+def _sync_oracle_column_json_storage(store: "SQLSpecQueueStore", driver: "Any") -> "_OracleJSONStorageType | None":
+    data_dictionary = getattr(driver, "data_dictionary", None)
+    get_columns = getattr(data_dictionary, "get_columns", None)
+    if not callable(get_columns):
+        return None
+    schema, table = _split_oracle_table(store.table_name)
+    return _json_storage_from_columns(store, get_columns(driver, table=table, schema=schema))
+
+
+async def _oracle_column_json_storage(store: "SQLSpecQueueStore", driver: "Any") -> "_OracleJSONStorageType | None":
+    sync_driver = getattr(driver, "_driver", None)
+    if sync_driver is not None:
+        return await async_(_sync_oracle_column_json_storage)(store, sync_driver)
+    data_dictionary = getattr(driver, "data_dictionary", None)
+    get_columns = getattr(data_dictionary, "get_columns", None)
+    if not callable(get_columns):
+        return None
+    schema, table = _split_oracle_table(store.table_name)
+    columns = get_columns(driver, table=table, schema=schema)
+    if isawaitable(columns):
+        columns = await columns
+    return _json_storage_from_columns(store, columns)
 
 
 async def _oracle_version_info(driver: "Any") -> "Any":
@@ -355,19 +425,13 @@ def _json_column_type(column_name: "str", storage_type: "_OracleJSONStorageType"
     return "BLOB"
 
 
-def _serialize_oracle_json(value: "Any", storage_type: "_OracleJSONStorageType") -> "str | bytes":
-    if storage_type == _OracleJSONStorageType.JSON_NATIVE:
-        return to_json(value)
-    return to_json(value, as_bytes=True)
-
-
 def _deserialize_oracle_json(value: "Any") -> "Any":
     if value is None:
         return None
     read = getattr(value, "read", None)
     if callable(read):
         value = read()
-    if isinstance(value, (dict, list)):
+    if isinstance(value, (dict, list, int, float, bool)):
         return value
     return from_json(value)
 
@@ -381,8 +445,7 @@ def _deserialize_native_oracle_json(canonical: "str", value: "Any") -> "Any":
     if isinstance(value, bytes):
         return from_json(value)
     if isinstance(value, str):
-        stripped = value.lstrip()
-        if canonical in _ORACLE_CONTAINER_JSON_COLUMNS or stripped.startswith(("{", "[", '"')):
+        if canonical in _ORACLE_CONTAINER_JSON_COLUMNS:
             return from_json(value)
         return value
     return value
@@ -407,12 +470,9 @@ def _index_name(store: "SQLSpecQueueStore", suffix: "str") -> "str":
     return f"{prefix}{digest[:table_budget]}{suffix_text}"
 
 
-def _create_table_block(
-    store: "SQLSpecQueueStore", storage_type: "_OracleJSONStorageType", in_memory: "bool", *, include_expiration: "bool"
-) -> "str":
+def _create_table_block(store: "SQLSpecQueueStore", storage_type: "_OracleJSONStorageType", in_memory: "bool") -> "str":
     table_name = store.table_name
     in_memory_clause = " INMEMORY PRIORITY HIGH" if in_memory else ""
-    expiration_column = f"{store._col('expires_at')} {store._timestamp_type()}," if include_expiration else ""
     return f"""
     BEGIN
         EXECUTE IMMEDIATE 'CREATE TABLE {table_name} (
@@ -430,7 +490,7 @@ def _create_table_block(
             {store._col("max_retries")} {store._integer_type()} NOT NULL,
             {store._col("retry_count")} {store._integer_type()} NOT NULL,
             {store._col("scheduled_at")} {store._timestamp_type()},
-            {expiration_column}
+            {store._col("expires_at")} {store._timestamp_type()},
             {store._col("created_at")} {store._timestamp_type()} NOT NULL,
             {store._col("queued_at")} {store._timestamp_type()} NOT NULL,
             {store._col("started_at")} {store._timestamp_type()},

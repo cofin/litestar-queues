@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+import litestar_queues
+
 
 def test_public_exports() -> "None":
     """Test that the package exposes the public queue API.
@@ -642,3 +644,22 @@ def test_worker_config_threaded_heartbeat_rejects_non_booleans(invalid_value: "o
 
     with pytest.raises(QueueConfigurationError, match="threaded_heartbeat"):
         WorkerConfig(threaded_heartbeat=invalid_value)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "CONFIG_FACTORY_ENV",
+        "TASK_ID_ENV",
+        "TaskDependencyGroup",
+        "QueueWarning",
+        "QueueEventBufferFull",
+        "StaleFailureHandler",
+        "clear_task_registry",
+    ],
+)
+def test_additional_root_exports_and_deduplicated_dir(name: "str") -> "None":
+    assert name in litestar_queues.__all__
+    assert getattr(litestar_queues, name) is not None
+    directory = dir(litestar_queues)
+    assert len(directory) == len(set(directory))

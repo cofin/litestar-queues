@@ -72,7 +72,6 @@ Set `SQLSpecBackendConfig(maintenance_coordination="advisory_lock")` (default `"
       show_source: false
       members:
         - __init__
-        - adapter_name
 
 ::: litestar_queues.backends.sqlspec.stores.factory.create_queue_store
 
@@ -132,14 +131,14 @@ Set `SQLSpecBackendConfig(maintenance_coordination="advisory_lock")` (default `"
     options:
       inherited_members: false
 
+`ValkeyQueueBackend` inherits `open`, `close`, and all queue operations from `RedisQueueBackend`.
+
 ::: litestar_queues.backends.valkey.ValkeyQueueBackend
     options:
       inherited_members: false
       show_source: false
       members:
         - __init__
-        - open
-        - close
 
 ## Ephemeral & In-Memory Backends
 
@@ -153,12 +152,13 @@ Set `SQLSpecBackendConfig(maintenance_coordination="advisory_lock")` (default `"
         - close
         - open_threaded_heartbeater
 
+`InMemoryQueueBackend` inherits `open` from `BaseQueueBackend`.
+
 ::: litestar_queues.backends.memory.backend.InMemoryQueueBackend
     options:
       inherited_members: false
       show_source: false
       members:
         - __init__
-        - open
         - close
         - open_threaded_heartbeater

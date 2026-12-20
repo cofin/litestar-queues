@@ -1,6 +1,7 @@
 """Unit tests for adopter-declared extra columns on the SQLSpec event-history table."""
 
 import asyncio
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -13,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 from sqlspec.adapters.aiosqlite import AiosqliteConfig
 from sqlspec.adapters.spanner import SpannerSyncConfig
+from sqlspec.adapters.sqlite import SqliteConfig
 from sqlspec.migrations import SchemaTarget
 
 from litestar_queues.backends.sqlspec import SQLSpecBackendConfig
@@ -22,6 +24,7 @@ from litestar_queues.backends.sqlspec.event_log import (
     SQLSpecQueueEventLogStore,
     create_event_log_store,
 )
+from litestar_queues.backends.sqlspec.migrations.reconcile import reconcile_stores_sync
 from litestar_queues.backends.sqlspec.schema import EVENT_HISTORY_COLUMNS
 from litestar_queues.events import EventHistoryExtraColumn, QueueEventQuery, validate_event_history_extra_columns
 from litestar_queues.exceptions import QueueConfigurationError
@@ -541,3 +544,30 @@ async def test_event_log_schema_and_storage_hooks_are_noops(dialect: "str", nati
     await store.reconcile_storage_options_async(spy)
 
     assert spy.mock_calls == []
+
+
+def test_sqlite_strict_reconcile_upgrades_legacy_event_id_primary_key() -> "None":
+    """Strict SQLite reconciliation accepts event_id PRIMARY KEY columns with notnull=0."""
+    config = SqliteConfig(connection_config={"database": ":memory:"})
+    store = create_event_log_store(config, queue_table_name="queue_task")
+    with config.provide_session() as driver:
+        driver.execute_script(
+            "CREATE TABLE queue_task_event_history ("
+            "event_id VARCHAR(255) PRIMARY KEY, "
+            "event_type VARCHAR(255) NOT NULL, "
+            "detail TEXT NOT NULL, "
+            "occurred_at TIMESTAMP NOT NULL, "
+            "created_at TIMESTAMP NOT NULL"
+            ")"
+        )
+        reconcile_stores_sync(driver, [store], config=config)
+
+
+def test_select_event_ids_before_empty_exclude_and_invalid_limit() -> "None":
+    """select_event_ids_before blocks deletion on empty exclude and rejects limit < 1."""
+    store = _store_for_dialect("sqlite")
+    cutoff = datetime(2026, 1, 2, tzinfo=UTC)
+    built = store.select_event_ids_before(before=cutoff, limit=10, exclude=(QueueEventQuery(),)).build(dialect="sqlite")
+    assert "1 = 0" in built.sql
+    with pytest.raises(ValueError, match="at least 1"):
+        store.select_event_ids_before(before=cutoff, limit=0)

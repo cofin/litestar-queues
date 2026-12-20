@@ -12,7 +12,7 @@ API reference for the Litestar plugin, root configuration dataclasses, queue ser
 
 ## Configuration
 
-`QueueConfig.payload_protector` accepts a `TaskPayloadProtector` for at-rest keyword argument sealing, and `QueueMaintenanceConfig.opt` (like `CloudTasksExecutionConfig.opt`) merges optional route metadata over `{"exclude_from_csrf": True, "exclude_from_auth": True}`.
+`QueueConfig.payload_protector` accepts a `TaskPayloadProtector` for at-rest sealing of keyword arguments (`kwargs` only, not positional `args`), and `QueueMaintenanceConfig.opt` (like `CloudTasksExecutionConfig.opt`) merges optional route metadata over `{"exclude_from_csrf": True, "exclude_from_auth": True}`.
 
 ::: litestar_queues.config.QueueConfig
     options:

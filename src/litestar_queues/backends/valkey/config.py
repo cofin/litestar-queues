@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar
 
-from litestar_queues.exceptions import QueueConfigurationError
+from litestar_queues.backends.base import _validate_terminal_ttl
 
 if TYPE_CHECKING:
     from valkey.asyncio.client import Valkey
@@ -46,6 +46,4 @@ class ValkeyBackendConfig:
 
     def __post_init__(self) -> "None":
         """Validate configuration bounds."""
-        if self.terminal_ttl is not None and self.terminal_ttl <= 0:
-            msg = "ValkeyBackendConfig.terminal_ttl must be greater than 0."
-            raise QueueConfigurationError(msg)
+        _validate_terminal_ttl(self.terminal_ttl, name="ValkeyBackendConfig.terminal_ttl")

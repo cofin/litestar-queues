@@ -27,16 +27,6 @@ __all__ = (
 )
 
 
-def _is_unquoted_identifier_part(identifier: "str") -> "bool":
-    """Return whether an identifier part is safe unquoted text."""
-    return (
-        identifier.isascii()
-        and bool(identifier)
-        and (identifier[0].isalpha() or identifier[0] == "_")
-        and all(character.isalnum() or character == "_" for character in identifier)
-    )
-
-
 _EVENT_HISTORY_COLUMN_NAMES = frozenset({
     "event_id",
     "event_type",
@@ -63,10 +53,10 @@ _EVENT_HISTORY_COLUMN_NAMES = frozenset({
 
 
 RESERVED_EVENT_HISTORY_COLUMNS = frozenset({"actor", "entity", "scope", "scope_key"})
-"""Names held for built-in event-history scoping dimensions.
+"""Built-in event-history scoping dimension names.
 
-These are not columns on the table yet. They are reserved so an adopter-declared
-extra column cannot claim a name the package intends to own.
+Reserved so an adopter-declared extra column cannot collide with package-owned
+scoping dimensions.
 """
 
 BUILTIN_EVENT_EXTRA_FILTERS = frozenset({"actor_id", "actor_type"})
@@ -202,17 +192,30 @@ class EventHistoryConfig:
 
     def __post_init__(self) -> "None":
         """Validate event-history configuration."""
-        if self.batch_size <= 0:
-            msg = "EventHistoryConfig.batch_size must be greater than 0."
+        if isinstance(self.batch_size, bool) or not isinstance(self.batch_size, int) or self.batch_size <= 0:
+            msg = "EventHistoryConfig.batch_size must be a positive integer."
             raise QueueConfigurationError(msg)
-        if not isfinite(self.flush_interval) or self.flush_interval <= 0:
+        if (
+            isinstance(self.flush_interval, bool)
+            or not isinstance(self.flush_interval, (int, float))
+            or not isfinite(self.flush_interval)
+            or self.flush_interval <= 0
+        ):
             msg = "EventHistoryConfig.flush_interval must be finite and greater than 0."
             raise QueueConfigurationError(msg)
-        if self.max_pending < self.batch_size:
-            msg = "EventHistoryConfig.max_pending must be at least batch_size."
+        if (
+            isinstance(self.max_pending, bool)
+            or not isinstance(self.max_pending, int)
+            or self.max_pending < self.batch_size
+        ):
+            msg = "EventHistoryConfig.max_pending must be an integer at least batch_size."
             raise QueueConfigurationError(msg)
-        if self.memory_capacity <= 0:
-            msg = "EventHistoryConfig.memory_capacity must be greater than 0."
+        if (
+            isinstance(self.memory_capacity, bool)
+            or not isinstance(self.memory_capacity, int)
+            or self.memory_capacity <= 0
+        ):
+            msg = "EventHistoryConfig.memory_capacity must be a positive integer."
             raise QueueConfigurationError(msg)
         self.extra_columns = validate_event_history_extra_columns(self.extra_columns)
 
@@ -374,3 +377,13 @@ class QueueEventLog(Protocol):
     ) -> "int":
         """Delete persisted event history records older than `before` matching the retention filter."""
         ...
+
+
+def _is_unquoted_identifier_part(identifier: "str") -> "bool":
+    """Return whether an identifier part is safe unquoted text."""
+    return (
+        identifier.isascii()
+        and bool(identifier)
+        and (identifier[0].isalpha() or identifier[0] == "_")
+        and all(character.isalnum() or character == "_" for character in identifier)
+    )

@@ -34,7 +34,7 @@ from sqlspec.exceptions import UniqueViolationError
 from litestar_queues import EventHistoryConfig, HeartbeatTouch, QueueConfig, QueueService, WorkerConfig, task
 from litestar_queues.backends import InMemoryQueueBackend, get_queue_backend_class, list_queue_backends
 from litestar_queues.backends.sqlspec import SQLSpecBackendConfig, SQLSpecQueueBackend, SQLSpecWorkerWakeupConfig
-from litestar_queues.backends.sqlspec.backend import _bridge_session
+from litestar_queues.backends.sqlspec.backend import _bridge_session, _transaction
 from litestar_queues.backends.sqlspec.extension import QUEUE_EXTENSION_NAME
 from litestar_queues.backends.sqlspec.schema import migration_directory
 from litestar_queues.backends.sqlspec.stores import create_queue_store
@@ -62,7 +62,7 @@ from litestar_queues.backends.sqlspec.stores.spanner import SpannerQueueStore
 from litestar_queues.backends.sqlspec.stores.sqlite import SqliteQueueStore
 from litestar_queues.events import QueueEventsConfig
 from litestar_queues.exceptions import QueueConfigurationError
-from litestar_queues.models import QueuedTaskRecord, TaskListPage
+from litestar_queues.models import QueuedTaskRecord, TaskListPage, TaskRequest
 from tests.integration._backends import QUEUE_BACKENDS
 from tests.integration._names import table_name_for_test
 from tests.integration.backends.sqlspec._schema import bootstrap_queue_schema, run_queue_migrations
@@ -493,7 +493,7 @@ def test_postgres_and_duckdb_stores_build_bulk_heartbeat_updates() -> "None":
     assert "CAST(:expected_retry_count_0 AS INTEGER)" in postgres_statement.sql
     assert 'target."metadata" || heartbeat_updates.metadata_json' in postgres_statement.sql
     assert "CAST(? AS INTEGER)" in duckdb_statement.sql
-    assert "json_group_object(merged.key, merged.value)" in duckdb_statement.sql
+    assert "json_group_object(combined.key, combined.value)" in duckdb_statement.sql
     assert isinstance(postgres_statement.parameters, dict)
     assert isinstance(duckdb_statement.parameters, list)
     assert postgres_statement.parameters["task_id_0"] == "task-1"
@@ -592,7 +592,7 @@ def test_postgres_claim_with_expired_sql_is_one_tagged_statement() -> "None":
 
     assert sql.startswith("WITH expired_candidates AS")
     assert sql.count("FOR UPDATE SKIP LOCKED") == 2
-    assert '"id" NOT IN (SELECT "id" FROM expired_candidates)' in sql
+    assert "NOT IN (SELECT" not in sql
     assert "UNION ALL" in sql
     assert "'expired' AS \"_claim_outcome\"" in sql
     assert "'claimed' AS \"_claim_outcome\"" in sql
@@ -641,12 +641,12 @@ def test_sqlspec_fail_returning_sql_uses_case_retry_branch() -> "None":
 
     sql = store.fail_returning_sql(fence_retry_count=False)
 
-    can_retry = (
-        ':retry = TRUE AND ("retry_count" - COALESCE(("metadata" ->> \'interruptions\')::INT, 0)) < "max_retries"'
-    )
+    can_retry = f':retry = TRUE AND GREATEST("retry_count" - {store.interruptions_expression()}, 0) < "max_retries"'
     assert (
         f"CASE WHEN {can_retry} THEN "
-        "CASE WHEN CAST(:retry_at AS TIMESTAMPTZ) IS NULL THEN 'pending' ELSE 'scheduled' END ELSE 'failed' END" in sql
+        "CASE WHEN CAST(:retry_at AS TIMESTAMPTZ) IS NOT NULL "
+        "AND CAST(:retry_at AS TIMESTAMPTZ) > CAST(:queued_at AS TIMESTAMPTZ) "
+        "THEN 'scheduled' ELSE 'pending' END ELSE 'failed' END" in sql
     )
     assert '"heartbeat_at" = NULL' in sql
     assert '"error" = :error' in sql
@@ -993,13 +993,15 @@ async def test_sqlspec_backend_uses_spanner_update_ddl_for_schema_bootstrap() ->
     from litestar_queues.backends.sqlspec.maintenance import create_maintenance_store
     from litestar_queues.backends.sqlspec.reservation import create_task_reservation_store
 
-    assert database.statement_batches
-    assert all(len(batch) == 1 for batch in database.statement_batches)
+    expected_queue = create_queue_store(config, table_name="queue_tasks").create_statements()
+    expected_maintenance = create_maintenance_store(config, queue_table_name="queue_tasks").create_statements()
+    expected_reservation = create_task_reservation_store(config, queue_table_name="queue_tasks").create_statements()
+    assert database.statement_batches == [
+        tuple(expected_queue),
+        tuple(expected_maintenance),
+        tuple(expected_reservation),
+    ]
     statements = [statement for batch in database.statement_batches for statement in batch]
-    expected = create_queue_store(config, table_name="queue_tasks").create_statements()
-    expected += create_maintenance_store(config, queue_table_name="queue_tasks").create_statements()
-    expected += create_task_reservation_store(config, queue_table_name="queue_tasks").create_statements()
-    assert statements == expected
     assert "PRIMARY KEY (`id`)" in statements[0]
     assert any("queue_tasks_maintenance" in statement for statement in statements)
     assert any("queue_tasks_reservation" in statement for statement in statements)
@@ -1482,7 +1484,9 @@ async def test_sqlspec_backend_deduplicates_active_keys_and_replaces_terminal_ke
     assert duplicate.id == first.id
     assert duplicate.kwargs == {"account_id": "acct-1"}
 
-    await sqlspec_backend.complete_task(first.id, result={"ok": True})
+    claimed = await sqlspec_backend.claim_task(first.id)
+    assert claimed is not None
+    await sqlspec_backend.complete_task(claimed.id, result={"ok": True})
     replacement = await sqlspec_backend.enqueue("tasks.sync", kwargs={"account_id": "acct-2"}, key="sync:acct-1")
 
     assert replacement.id != first.id
@@ -2434,9 +2438,18 @@ class _InsertOnlyStore:
         del params
         return "insert into queue_tasks"
 
+    def insert_tasks_template(self) -> "str":
+        return "insert into queue_tasks"
+
+    def bulk_values(self, rows: "list[dict[str, object]]") -> "list[dict[str, object]]":
+        return rows
+
     def serialize_json(self, canonical: "str", value: "object") -> "object":
         del canonical
         return value
+
+    def serialize_id(self, value: "Any") -> "str":
+        return str(value)
 
 
 class _UniqueViolationDriver:
@@ -2453,8 +2466,8 @@ class _UniqueViolationDriver:
     async def rollback(self) -> "None":
         self.rolled_back = True
 
-    async def execute(self, statement: "object") -> "None":
-        del statement
+    async def execute(self, statement: "object", *parameters: "object") -> "None":
+        del statement, parameters
         msg = "UNIQUE constraint failed: queue_task.task_key"
         raise self.error or UniqueViolationError(msg)
 
@@ -3172,3 +3185,252 @@ async def test_sqlspec_duckdb_list_tasks_runs_single_session_and_skips_empty_pag
 ) -> "None":
     """DuckDB count and page queries share one session and skip row fetch on empty pages."""
     await _assert_list_tasks_single_session_skip(duckdb_backend, monkeypatch)
+
+
+async def test_sqlspec_get_tasks_preserves_order_and_chunks_in_one_session(
+    sqlspec_backend: "SQLSpecQueueBackend", monkeypatch: "pytest.MonkeyPatch"
+) -> "None":
+    """get_tasks uses chunked IN queries in one session and preserves input ordering."""
+    assert await sqlspec_backend.get_tasks([]) == []
+    first = await sqlspec_backend.enqueue("tasks.bulk.get.first")
+    second = await sqlspec_backend.enqueue("tasks.bulk.get.second")
+    missing = uuid4()
+    requested = [second.id, missing, first.id, second.id, *(uuid4() for _ in range(505))]
+
+    original_select_rows = SQLSpecQueueBackend._select_rows
+    original_session = SQLSpecQueueBackend._session
+    select_calls = 0
+    session_calls = 0
+
+    async def counting_select_rows(
+        self: "SQLSpecQueueBackend", driver: "Any", statement: "Any", *parameters: "Any", **kwargs: "Any"
+    ) -> "list[dict[str, Any]]":
+        nonlocal select_calls
+        select_calls += 1
+        return await original_select_rows(self, driver, statement, *parameters, **kwargs)
+
+    @asynccontextmanager
+    async def counting_session(self: "SQLSpecQueueBackend") -> "AsyncIterator[Any]":
+        nonlocal session_calls
+        session_calls += 1
+        async with original_session(self) as driver:
+            yield driver
+
+    monkeypatch.setattr(SQLSpecQueueBackend, "_select_rows", counting_select_rows)
+    monkeypatch.setattr(SQLSpecQueueBackend, "_session", counting_session)
+
+    found = await sqlspec_backend.get_tasks(requested)
+    assert [record.id for record in found] == [second.id, first.id, second.id]
+    assert select_calls == 2
+    assert session_calls == 1
+
+
+async def test_sqlspec_null_heartbeats_fences_in_sql_without_selects(
+    sqlspec_backend: "SQLSpecQueueBackend", monkeypatch: "pytest.MonkeyPatch"
+) -> "None":
+    """null_heartbeats updates matching retry counts directly in SQL without per-row SELECTs."""
+    first = await sqlspec_backend.enqueue("tasks.hb.fence.first")
+    second = await sqlspec_backend.enqueue("tasks.hb.fence.second", max_retries=1)
+    claimed_first = await sqlspec_backend.claim_task(first.id)
+    claimed_second = await sqlspec_backend.claim_task(second.id)
+    assert claimed_first is not None and claimed_second is not None
+    await sqlspec_backend.fail_task(second.id, "retry once")
+    reclaimed_second = await sqlspec_backend.claim_task(second.id)
+    assert reclaimed_second is not None and reclaimed_second.retry_count == 1
+
+    async def fail_select(*_args: "Any", **_kwargs: "Any") -> "Any":
+        msg = "null_heartbeats must not issue SELECT queries"
+        raise AssertionError(msg)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(SQLSpecQueueBackend, "_select_task", fail_select)
+        await sqlspec_backend.null_heartbeats([claimed_first.id, reclaimed_second.id], expected_retry_count=0)
+    stored_first = await sqlspec_backend.get_task(first.id)
+    stored_second = await sqlspec_backend.get_task(second.id)
+    assert stored_first is not None and stored_first.heartbeat_at is None
+    assert stored_second is not None and stored_second.heartbeat_at is not None
+
+
+async def test_sqlspec_claim_task_with_expired_respects_fences(sqlspec_backend: "SQLSpecQueueBackend") -> "None":
+    """claim_task_with_expired does not expire an overdue task when caller fences do not match."""
+    overdue = datetime.now(UTC) - timedelta(seconds=5)
+    record = await sqlspec_backend.enqueue("tasks.expire.fenced", expires_at=overdue)
+
+    assert await sqlspec_backend.claim_task_with_expired(record.id, expected_retry_count=9) == (None, None)
+    assert await sqlspec_backend.claim_task_with_expired(record.id, expected_execution_ref="other-ref") == (None, None)
+    stored = await sqlspec_backend.get_task(record.id)
+    assert stored is not None and stored.status == "pending"
+
+    claimed, expired = await sqlspec_backend.claim_task_with_expired(record.id, expected_retry_count=0)
+    assert claimed is None
+    assert expired is not None and expired.id == record.id and expired.status == "expired"
+
+
+async def test_sqlspec_select_one_row_closes_stream_after_first_row() -> "None":
+    """_select_one_row stops after the first row and closes the driver stream."""
+    closed = False
+    yielded = 0
+
+    class CountingStream:
+        def __aiter__(self) -> "CountingStream":
+            return self
+
+        async def __anext__(self) -> "dict[str, int]":
+            nonlocal yielded
+            yielded += 1
+            if yielded > 5:
+                raise StopAsyncIteration
+            return {"id": yielded}
+
+        async def aclose(self) -> "None":
+            nonlocal closed
+            closed = True
+
+    class StreamDriver:
+        def select_stream(self, *_args: "Any", **_kwargs: "Any") -> "CountingStream":
+            return CountingStream()
+
+    backend = SQLSpecQueueBackend()
+    row = await backend._select_one_row(cast("Any", StreamDriver()), "SELECT 1", chunk_size=1)
+    assert row == {"id": 1}
+    assert yielded == 1
+    assert closed is True
+
+
+async def test_sqlspec_open_skips_closing_preexisting_pool(tmp_path: "Path") -> "None":
+    """Pre-opened main and heartbeat pools passed into SQLSpecQueueBackend are not closed by backend.close()."""
+    config = AiosqliteConfig(connection_config={"database": str(tmp_path / "preopened.db")})
+    hb_config = AiosqliteConfig(connection_config={"database": str(tmp_path / "preopened-hb.db")})
+    pool = await config.provide_pool()
+    hb_pool = await hb_config.provide_pool()
+    config.connection_instance = pool
+    hb_config.connection_instance = hb_pool
+    backend = SQLSpecQueueBackend(
+        backend_config=SQLSpecBackendConfig(sqlspec_config=config, heartbeat_pool_config=hb_config, worker_wakeups=None)
+    )
+    await backend.open()
+    await backend.create_schema()
+    await backend.close()
+    assert config.connection_instance is pool
+    assert hb_config.connection_instance is hb_pool
+    await config.close_pool()
+    await hb_config.close_pool()
+
+
+async def test_sqlspec_transaction_rolls_back_when_commit_fails() -> "None":
+    """_transaction rolls back when commit raises an error or cancellation."""
+    events: list[str] = []
+
+    class FailingCommitDriver:
+        async def begin(self) -> "None":
+            events.append("begin")
+
+        async def commit(self) -> "None":
+            events.append("commit")
+            msg = "commit boom"
+            raise RuntimeError(msg)
+
+        async def rollback(self) -> "None":
+            events.append("rollback")
+
+    with pytest.raises(RuntimeError, match="commit boom"):
+        async with _transaction(cast("Any", FailingCommitDriver())):
+            events.append("body")
+
+    assert events == ["begin", "body", "commit", "rollback"]
+
+
+async def test_sqlspec_backend_forwards_native_uuid_id_and_store_class(tmp_path: "Path") -> "None":
+    """SQLSpecQueueBackend forwards native_uuid_id and queue_store_class to create_queue_store."""
+
+    class CustomAiosqliteStore(AiosqliteQueueStore):
+        __slots__ = ()
+
+    config = AiosqliteConfig(connection_config={"database": str(tmp_path / "custom-store.db")})
+    backend = SQLSpecQueueBackend(
+        backend_config=SQLSpecBackendConfig(
+            sqlspec_config=config, native_uuid_id=True, queue_store_class=CustomAiosqliteStore, worker_wakeups=None
+        )
+    )
+    store = backend._get_store()
+    assert type(store) is CustomAiosqliteStore
+    assert store._native_uuid_id is True
+
+
+async def test_sqlspec_postgres_native_uuid_id_round_trip(
+    postgres_service: "PostgresService", request: "FixtureRequest"
+) -> "None":
+    """native_uuid_id=True creates a PostgreSQL uuid column and supports core task operations."""
+    pytest.importorskip("asyncpg")
+    from sqlspec.adapters.asyncpg import AsyncpgConfig
+
+    table_name = table_name_for_test("lq_native_uuid", "asyncpg", request.node.nodeid)
+    backend = SQLSpecQueueBackend(
+        backend_config=SQLSpecBackendConfig(
+            sqlspec_config=AsyncpgConfig(
+                connection_config={
+                    "host": postgres_service.host,
+                    "port": postgres_service.port,
+                    "user": postgres_service.user,
+                    "password": postgres_service.password,
+                    "database": postgres_service.database,
+                }
+            ),
+            queue_table_name=table_name,
+            native_uuid_id=True,
+            worker_wakeups=None,
+        )
+    )
+    await backend.open()
+    await backend.create_schema()
+    try:
+        async with backend._session() as driver:
+            col = await driver.select_one_or_none(
+                "SELECT data_type FROM information_schema.columns WHERE table_name = :table_name AND column_name = 'id'",
+                {"table_name": table_name.lower()},
+            )
+        assert col is not None
+        assert col["data_type"] == "uuid"
+
+        first = await backend.enqueue("tasks.uuid.one", metadata={"keep": 1})
+        batch = await backend.enqueue_many([
+            TaskRequest(task_name="tasks.uuid.two", max_retries=0),
+            TaskRequest(task_name="tasks.uuid.three"),
+        ])
+        assert len(batch) == 2
+        fetched = await backend.get_tasks([batch[1].id, first.id])
+        assert [item.id for item in fetched] == [batch[1].id, first.id]
+
+        claimed_first = await backend.claim_task(first.id)
+        claimed_second = await backend.claim_task(batch[0].id)
+        assert claimed_first is not None
+        assert claimed_second is not None
+
+        touched = await backend.touch_heartbeats([
+            HeartbeatTouch(
+                task_id=claimed_first.id,
+                expected_retry_count=claimed_first.retry_count,
+                metadata_patch={"step": "done"},
+            ),
+            HeartbeatTouch(task_id=claimed_second.id, expected_retry_count=claimed_second.retry_count),
+        ])
+        assert touched.touched_task_ids == {first.id, batch[0].id}
+        await backend.null_heartbeats([first.id])
+
+        completed = await backend.complete_task(
+            first.id, result={"ok": True}, expected_retry_count=claimed_first.retry_count
+        )
+        assert completed is not None
+        assert completed.status == "completed"
+        assert completed.metadata == {"keep": 1, "step": "done"}
+
+        failed = await backend.fail_task(batch[0].id, "boom", expected_retry_count=claimed_second.retry_count)
+        assert failed is not None
+        assert failed.status == "failed"
+
+        assert await backend.cancel_tasks(task_name="tasks.uuid.three") == 1
+        cancelled = await backend.get_task(batch[1].id)
+        assert cancelled is not None
+        assert cancelled.status == "cancelled"
+    finally:
+        await backend.close()

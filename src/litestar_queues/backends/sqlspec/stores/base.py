@@ -1,11 +1,11 @@
 """Shared SQLSpec queue store primitives."""
 
-import importlib
 from dataclasses import dataclass
-from functools import cache
+from datetime import datetime
 from hashlib import sha256
 from importlib.util import find_spec
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
+from uuid import UUID
 
 from sqlglot import exp
 from sqlglot.dialects import Dialect
@@ -15,11 +15,14 @@ from sqlspec.utils.serializers import from_json, to_json
 from sqlspec.utils.text import quote_backtick_identifier, quote_identifier, split_qualified_identifier
 
 from litestar_queues.backends.base import EXTERNAL_DISPATCH_RESERVATION_PREFIX
-from litestar_queues.backends.sqlspec.extension import QUEUE_EXTENSION_NAME
+from litestar_queues.backends.sqlspec._typing import _resolve_config_adapter_name
 from litestar_queues.backends.sqlspec.schema import (
     DEFAULT_TABLE_NAME,
+    QUEUE_EXTENSION_NAME,
     resolve_column_map,
     validate_native_json_columns,
+    validate_native_uuid_id,
+    validate_positive_finite_float,
     validate_table_name,
 )
 from litestar_queues.exceptions import QueueConfigurationError
@@ -35,15 +38,6 @@ if TYPE_CHECKING:
 
 __all__ = ("BulkHeartbeatStatement", "SQLSpecQueueStore")
 
-try:
-    _sqlspec_resolve_adapter_name = getattr(
-        importlib.import_module("sqlspec.utils.adapters"), "resolve_adapter_name", None
-    )
-except ImportError:
-    _sqlspec_resolve_adapter_name = None
-
-_ADAPTERS_MODULE_PREFIX = "sqlspec.adapters."
-_MIN_ADAPTER_MODULE_PARTS = 3
 _TASK_COLUMNS = (
     "id",
     "task_name",
@@ -73,6 +67,8 @@ _TASK_COLUMNS = (
 )
 _DUE_STATUSES = ("pending", "scheduled")
 _MAX_REPAIR_INDEX_LENGTH = 63
+_MAX_BULK_HEARTBEAT_CACHE_BATCH_SIZE = 128
+_MAX_CACHED_SQL_ENTRIES = 64
 _BOUNDED_INDEX_SUFFIXES = frozenset({"dispatch_repair", "created", "list"})
 _SQLGLOT_DIALECT_ALIASES: "dict[str, str]" = {
     "cockroachdb": "postgres",
@@ -102,6 +98,7 @@ class SQLSpecQueueStore:
         "_config",
         "_manage_schema",
         "_native_json_columns",
+        "_native_uuid_id",
         "_supports_for_update",
         "_supports_skip_locked",
         "_table_name",
@@ -121,6 +118,8 @@ class SQLSpecQueueStore:
     supports_dml_returning: "ClassVar[bool]" = False
     supports_returning_claim: "ClassVar[bool]" = False
     supports_combined_expiry_claim: "ClassVar[bool]" = False
+    supports_native_uuid_id: "ClassVar[bool]" = True
+    bind_native_uuid_id: "ClassVar[bool]" = False
 
     def __init__(
         self,
@@ -131,8 +130,13 @@ class SQLSpecQueueStore:
         native_json_columns: "frozenset[str] | None" = None,
         manage_schema: "bool" = True,
         terminal_ttl: "float | None" = None,
+        native_uuid_id: "bool" = False,
     ) -> "None":
         self._config = config
+        self._native_uuid_id = validate_native_uuid_id(native_uuid_id, name="SQLSpecQueueStore native_uuid_id")
+        if self._native_uuid_id and not type(self).supports_native_uuid_id:
+            msg = f"{type(self).__name__} does not support native_uuid_id=True."
+            raise QueueConfigurationError(msg)
         self._table_name = _configured_table_name(config, table_name)
         extension = config.extension_config or {}
         settings = cast("Mapping[str, Any]", extension.get(QUEUE_EXTENSION_NAME, {}) or {})
@@ -142,14 +146,11 @@ class SQLSpecQueueStore:
         self._native_json_columns = configured | type(self).auto_native_json_columns
         self._manage_schema = manage_schema
         raw_ttl = terminal_ttl if terminal_ttl is not None else settings.get("terminal_ttl")
-        if raw_ttl is not None:
-            resolved_ttl = float(raw_ttl)
-            if resolved_ttl <= 0:
-                msg = "SQLSpecQueueStore terminal_ttl must be greater than 0."
-                raise QueueConfigurationError(msg)
-            self._terminal_ttl: "float | None" = resolved_ttl
-        else:
-            self._terminal_ttl = None
+        self._terminal_ttl: "float | None" = (
+            validate_positive_finite_float(raw_ttl, name="SQLSpecQueueStore terminal_ttl")
+            if raw_ttl is not None
+            else None
+        )
         self._cached_sql: "dict[str, str]" = {}
         self._supports_for_update = False
         self._supports_skip_locked = False
@@ -206,7 +207,18 @@ class SQLSpecQueueStore:
         """
         if not getattr(type(self._config), "supports_native_arrow_import", False):
             return False
-        return _pyarrow_available()
+        return find_spec("pyarrow") is not None
+
+    def serialize_id(self, value: "UUID | str") -> "UUID | str":
+        """Shape a task ID bind parameter for this store's column type and driver.
+
+        Returns:
+            A ``UUID`` instance for stores that bind native UUID parameters,
+            otherwise the string representation.
+        """
+        if self._native_uuid_id and type(self).bind_native_uuid_id:
+            return UUID(value) if isinstance(value, str) else value
+        return str(value)
 
     def sqlglot_dialect(self) -> "str | None":
         """Return the SQLGlot dialect name compatible with ``SchemaTarget.from_ddl``."""
@@ -226,7 +238,7 @@ class SQLSpecQueueStore:
         """Return ``(index_name, create_sql)`` pairs for non-table indexes."""
         if not self._manage_schema:
             return ()
-        return self._companion_index_specs(include_expiration=True)
+        return self._companion_index_specs()
 
     def prepare_schema_sync(self, driver: "Any") -> "None":
         """Prepare dialect capabilities using a synchronous driver prior to DDL inspection."""
@@ -270,10 +282,14 @@ class SQLSpecQueueStore:
         sequence of ``bulk_values`` rows can be batched in a single
         ``execute_many`` call. Identifiers are quoted per the store dialect.
         """
-        columns = [self._col(canonical) for canonical in _TASK_COLUMNS]
-        quoted_columns = ", ".join(self._quote_identifier(column) for column in columns)
-        placeholders = ", ".join(f":{column}" for column in columns)
-        return f"INSERT INTO {self._quoted_table_name()} ({quoted_columns}) VALUES ({placeholders})"  # noqa: S608
+
+        def build() -> "str":
+            columns = [self._col(canonical) for canonical in _TASK_COLUMNS]
+            quoted_columns = ", ".join(self._quote_identifier(column) for column in columns)
+            placeholders = ", ".join(f":{column}" for column in columns)
+            return f"INSERT INTO {self._quoted_table_name()} ({quoted_columns}) VALUES ({placeholders})"  # noqa: S608
+
+        return self._cached("insert_tasks_template", build)
 
     def bulk_values(self, rows: "Sequence[dict[str, Any]]") -> "list[dict[str, Any]]":
         """Return column-mapped parameter rows for bulk insert.
@@ -402,7 +418,7 @@ class SQLSpecQueueStore:
                 f"{status_col} IN ('pending', 'scheduled')",
                 f"({scheduled_col} IS NULL OR {scheduled_col} <= :now)",
                 f"({expires_col} IS NULL OR {expires_col} > :expires_now)",
-                (f"({execution_ref_col} IS NULL OR {execution_ref_col} NOT LIKE :reservation_prefix)"),
+                self._not_reserved_sql(execution_ref_col),
             ]
             if queue_count:
                 placeholders = ", ".join(f":queue_{index}" for index in range(queue_count))
@@ -477,8 +493,13 @@ class SQLSpecQueueStore:
         def build() -> "str":
             retry_count_col = self._quoted_col("retry_count")
             max_retries_col = self._quoted_col("max_retries")
-            retry_at = f"CAST(:retry_at AS {self._timestamp_type()})"
-            can_retry = f":retry = TRUE AND ({retry_count_col} - {self.interruptions_expression()}) < {max_retries_col}"
+            timestamp_type = self._timestamp_type()
+            retry_at = f"CAST(:retry_at AS {timestamp_type})"
+            queued_at = f"CAST(:queued_at AS {timestamp_type})"
+            can_retry = (
+                f":retry = TRUE AND GREATEST({retry_count_col} - {self.interruptions_expression()}, 0) "
+                f"< {max_retries_col}"
+            )
             where = f"{self._quoted_col('id')} = :id AND {self._quoted_col('status')} = 'running'"
             if fence_retry_count:
                 where += f" AND {retry_count_col} = :expected_retry_count"
@@ -486,7 +507,8 @@ class SQLSpecQueueStore:
                 f"UPDATE {self._quoted_table_name()} SET "  # noqa: S608
                 f"{self._quoted_col('error')} = :error, "
                 f"{self._quoted_col('status')} = CASE WHEN {can_retry} THEN "
-                f"CASE WHEN {retry_at} IS NULL THEN 'pending' ELSE 'scheduled' END ELSE 'failed' END, "
+                f"CASE WHEN {retry_at} IS NOT NULL AND {retry_at} > {queued_at} THEN 'scheduled' ELSE 'pending' END "
+                f"ELSE 'failed' END, "
                 f"{retry_count_col} = CASE WHEN {can_retry} THEN {retry_count_col} + 1 ELSE {retry_count_col} END, "
                 f"{self._quoted_col('queued_at')} = CASE WHEN {can_retry} THEN :queued_at "
                 f"ELSE {self._quoted_col('queued_at')} END, "
@@ -495,16 +517,16 @@ class SQLSpecQueueStore:
                 f"{self._quoted_col('started_at')} = CASE WHEN {can_retry} THEN NULL "
                 f"ELSE {self._quoted_col('started_at')} END, "
                 f"{self._quoted_col('completed_at')} = CASE WHEN {can_retry} THEN NULL "
-                f"ELSE CAST(:completed_at AS {self._timestamp_type()}) END, "
+                f"ELSE CAST(:completed_at AS {timestamp_type}) END, "
                 f"{self._quoted_col('heartbeat_at')} = NULL "
                 f"WHERE {where} RETURNING {self._returning_columns_sql()}"
             )
 
         return self._cached(cache_key, build)
 
-    def select_task(self, task_id: "str") -> "Select":
+    def select_task(self, task_id: "UUID | str") -> "Select":
         """Return a SELECT statement for one task id."""
-        return self._select_all().where_eq(self._col("id"), task_id)
+        return self._select_all().where_eq(self._col("id"), self.serialize_id(task_id))
 
     def select_task_by_key(self, key: "str") -> "Select":
         """Return a SELECT statement for one task key."""
@@ -518,13 +540,13 @@ class SQLSpecQueueStore:
         """
         return self._select_all().where_in(self._col("task_key"), list(keys))
 
-    def select_tasks_by_ids(self, task_ids: "Sequence[str]") -> "Select":
+    def select_tasks_by_ids(self, task_ids: "Sequence[UUID | str]") -> "Select":
         """Return a SELECT statement for all tasks matching any of ``task_ids``.
 
         Used by the native batch claim to reload the rows it transitioned to
         ``running`` in the same transaction, preserving candidate order.
         """
-        return self._select_all().where_in(self._col("id"), list(task_ids))
+        return self._select_all().where_in(self._col("id"), [self.serialize_id(task_id) for task_id in task_ids])
 
     def list_pending(
         self, *, now: "DatetimeParam", limit: "int", queue: "str | None" = None, execution_backend: "str | None" = None
@@ -537,8 +559,7 @@ class SQLSpecQueueStore:
             .where(f"{self._col('scheduled_at')} IS NULL OR {self._col('scheduled_at')} <= :now", now=now)
             .where(f"{self._col('expires_at')} IS NULL OR {self._col('expires_at')} > :expires_now", expires_now=now)
             .where(
-                f"{self._col('execution_ref')} IS NULL OR {self._col('execution_ref')} NOT LIKE :reservation_prefix",
-                reservation_prefix=f"{EXTERNAL_DISPATCH_RESERVATION_PREFIX}%",
+                self._not_reserved_sql(self._col("execution_ref")), reservation_prefix=self.reservation_prefix_param()
             )
         )
         if queue is not None:
@@ -584,7 +605,7 @@ class SQLSpecQueueStore:
     def claim_task(
         self,
         *,
-        task_id: "str",
+        task_id: "UUID | str",
         due_at: "DatetimeParam",
         started_at: "DatetimeParam",
         heartbeat_at: "DatetimeParam",
@@ -596,7 +617,7 @@ class SQLSpecQueueStore:
             sql
             .update(self.table_name)
             .set(**self._mapped_values({"status": "running", "started_at": started_at, "heartbeat_at": heartbeat_at}))
-            .where_eq(self._col("id"), task_id)
+            .where_eq(self._col("id"), self.serialize_id(task_id))
             .where_in(self._col("status"), _DUE_STATUSES)
             .where(f"{self._col('scheduled_at')} IS NULL OR {self._col('scheduled_at')} <= :due_at", due_at=due_at)
             .where(
@@ -605,8 +626,7 @@ class SQLSpecQueueStore:
                 expires_due_at=due_at,
             )
             .where(
-                f"{self._col('execution_ref')} IS NULL OR {self._col('execution_ref')} NOT LIKE :reservation_prefix",
-                reservation_prefix=f"{EXTERNAL_DISPATCH_RESERVATION_PREFIX}%",
+                self._not_reserved_sql(self._col("execution_ref")), reservation_prefix=self.reservation_prefix_param()
             )
         )
         if expected_retry_count is not None:
@@ -618,7 +638,7 @@ class SQLSpecQueueStore:
     def claim_tasks(
         self,
         *,
-        task_ids: "Sequence[str]",
+        task_ids: "Sequence[UUID | str]",
         due_at: "DatetimeParam",
         started_at: "DatetimeParam",
         heartbeat_at: "DatetimeParam",
@@ -633,7 +653,7 @@ class SQLSpecQueueStore:
             sql
             .update(self.table_name)
             .set(**self._mapped_values({"status": "running", "started_at": started_at, "heartbeat_at": heartbeat_at}))
-            .where_in(self._col("id"), list(task_ids))
+            .where_in(self._col("id"), [self.serialize_id(task_id) for task_id in task_ids])
             .where_in(self._col("status"), _DUE_STATUSES)
             .where(f"{self._col('scheduled_at')} IS NULL OR {self._col('scheduled_at')} <= :due_at", due_at=due_at)
             .where(
@@ -641,16 +661,16 @@ class SQLSpecQueueStore:
                 expires_due_at=due_at,
             )
             .where(
-                f"{self._col('execution_ref')} IS NULL OR {self._col('execution_ref')} NOT LIKE :reservation_prefix",
-                reservation_prefix=f"{EXTERNAL_DISPATCH_RESERVATION_PREFIX}%",
+                self._not_reserved_sql(self._col("execution_ref")), reservation_prefix=self.reservation_prefix_param()
             )
         )
 
     def select_expired(self, *, now: "DatetimeParam", limit: "int | None" = None) -> "Select":
-        """Return overdue pending or scheduled records in deterministic order."""
+        """Return overdue pending or scheduled record IDs in deterministic order."""
         statement = (
-            self
-            ._select_all()
+            sql
+            .select(self._select_column("id"))
+            .from_(self.table_name)
             .where_in(self._col("status"), _DUE_STATUSES)
             .where(f"{self._col('execution_ref')} IS NULL")
             .where(
@@ -661,13 +681,13 @@ class SQLSpecQueueStore:
         )
         return statement.limit(limit) if limit is not None else statement
 
-    def expire_task(self, *, task_id: "str", now: "DatetimeParam") -> "Update":
+    def expire_task(self, *, task_id: "UUID | str", now: "DatetimeParam") -> "Update":
         """Return a fenced update transitioning one overdue record to expired."""
         return (
             sql
             .update(self.table_name)
             .set(**self._mapped_values({"status": "expired", "completed_at": now, "heartbeat_at": None}))
-            .where_eq(self._col("id"), task_id)
+            .where_eq(self._col("id"), self.serialize_id(task_id))
             .where_in(self._col("status"), _DUE_STATUSES)
             .where(f"{self._col('execution_ref')} IS NULL")
             .where(
@@ -677,7 +697,13 @@ class SQLSpecQueueStore:
         )
 
     def expire_task_owned(
-        self, *, task_id: "str", now: "DatetimeParam", ownership_ref: "str", expected_execution_ref: "str | None"
+        self,
+        *,
+        task_id: "UUID | str",
+        now: "DatetimeParam",
+        ownership_ref: "str",
+        expected_execution_ref: "str | None",
+        expected_retry_count: "int | None" = None,
     ) -> "Update":
         """Return a fenced single-record expiry update with reporting ownership."""
         statement = (
@@ -691,18 +717,20 @@ class SQLSpecQueueStore:
                     "execution_ref": ownership_ref,
                 })
             )
-            .where_eq(self._col("id"), task_id)
+            .where_eq(self._col("id"), self.serialize_id(task_id))
             .where_in(self._col("status"), _DUE_STATUSES)
             .where(
                 f"{self._col('expires_at')} IS NOT NULL AND {self._col('expires_at')} <= :expires_before",
                 expires_before=now,
             )
         )
+        if expected_retry_count is not None:
+            statement = statement.where_eq(self._col("retry_count"), expected_retry_count)
         if expected_execution_ref is None:
             return statement.where(f"{self._col('execution_ref')} IS NULL")
         return statement.where_eq(self._col("execution_ref"), expected_execution_ref)
 
-    def expire_tasks(self, *, task_ids: "Sequence[str]", now: "DatetimeParam", ownership_ref: "str") -> "Update":
+    def expire_tasks(self, *, task_ids: "Sequence[UUID | str]", now: "DatetimeParam", ownership_ref: "str") -> "Update":
         """Return one fenced update transitioning overdue records to expired."""
         return (
             sql
@@ -715,7 +743,7 @@ class SQLSpecQueueStore:
                     "execution_ref": ownership_ref,
                 })
             )
-            .where_in(self._col("id"), list(task_ids))
+            .where_in(self._col("id"), [self.serialize_id(task_id) for task_id in task_ids])
             .where_in(self._col("status"), _DUE_STATUSES)
             .where(f"{self._col('execution_ref')} IS NULL")
             .where(
@@ -724,26 +752,27 @@ class SQLSpecQueueStore:
             )
         )
 
-    def clear_expiry_ownership(self, *, task_ids: "Sequence[str]", ownership_ref: "str") -> "Update":
+    def clear_expiry_ownership(self, *, task_ids: "Sequence[UUID | str]", ownership_ref: "str") -> "Update":
         """Clear the temporary marker owned by one expiry sweep."""
         return (
             sql
             .update(self.table_name)
             .set(**self._mapped_values({"execution_ref": None}))
-            .where_in(self._col("id"), list(task_ids))
+            .where_in(self._col("id"), [self.serialize_id(task_id) for task_id in task_ids])
             .where_eq(self._col("execution_ref"), ownership_ref)
         )
 
     def complete_task(
         self,
         *,
-        task_id: "str",
+        task_id: "UUID | str",
         completed_at: "DatetimeParam",
-        heartbeat_at: "DatetimeParam",
+        heartbeat_at: "DatetimeParam | None" = None,
         result_json: "Any",
         expected_retry_count: "int | None" = None,
     ) -> "Update":
         """Return an UPDATE statement that completes a task."""
+        del heartbeat_at
         statement = (
             sql
             .update(self.table_name)
@@ -751,12 +780,12 @@ class SQLSpecQueueStore:
                 **self._mapped_values({
                     "status": "completed",
                     "completed_at": completed_at,
-                    "heartbeat_at": heartbeat_at,
+                    "heartbeat_at": None,
                     "result_json": result_json,
                     "error": None,
                 })
             )
-            .where_eq(self._col("id"), task_id)
+            .where_eq(self._col("id"), self.serialize_id(task_id))
         )
         if expected_retry_count is not None:
             statement = statement.where_eq(self._col("status"), "running").where_eq(
@@ -767,7 +796,7 @@ class SQLSpecQueueStore:
     def retry_task(
         self,
         *,
-        task_id: "str",
+        task_id: "UUID | str",
         error: "str",
         retry_count: "int",
         expected_retry_count: "int | None" = None,
@@ -778,7 +807,7 @@ class SQLSpecQueueStore:
     ) -> "Update":
         """Return an UPDATE statement that schedules a retry."""
         values = {
-            "status": "scheduled" if retry_at is not None else "pending",
+            "status": "scheduled" if _is_future_retry(retry_at, queued_at) else "pending",
             "retry_count": retry_count,
             "queued_at": queued_at,
             "scheduled_at": retry_at,
@@ -792,7 +821,7 @@ class SQLSpecQueueStore:
             sql
             .update(self.table_name)
             .set(**self._mapped_values(values))
-            .where_eq(self._col("id"), task_id)
+            .where_eq(self._col("id"), self.serialize_id(task_id))
             .where_eq(self._col("status"), "running")
         )
         if expected_retry_count is not None:
@@ -807,14 +836,15 @@ class SQLSpecQueueStore:
     def fail_task(
         self,
         *,
-        task_id: "str",
+        task_id: "UUID | str",
         completed_at: "DatetimeParam",
-        heartbeat_at: "DatetimeParam",
+        heartbeat_at: "DatetimeParam | None" = None,
         error: "str",
         expected_retry_count: "int | None" = None,
         heartbeat_cutoff: "DatetimeParam | None" = None,
     ) -> "Update":
         """Return an UPDATE statement that permanently fails a task."""
+        del heartbeat_at
         statement = (
             sql
             .update(self.table_name)
@@ -822,11 +852,11 @@ class SQLSpecQueueStore:
                 **self._mapped_values({
                     "status": "failed",
                     "completed_at": completed_at,
-                    "heartbeat_at": heartbeat_at,
+                    "heartbeat_at": None,
                     "error": self.serialize_error(error),
                 })
             )
-            .where_eq(self._col("id"), task_id)
+            .where_eq(self._col("id"), self.serialize_id(task_id))
             .where_eq(self._col("status"), "running")
         )
         if expected_retry_count is not None:
@@ -838,13 +868,13 @@ class SQLSpecQueueStore:
             )
         return statement
 
-    def assign_worker(self, *, task_id: "str", worker_id: "str", expected_retry_count: "int") -> "Update":
+    def assign_worker(self, *, task_id: "UUID | str", worker_id: "str", expected_retry_count: "int") -> "Update":
         """Return a fenced UPDATE statement that persists running-record ownership."""
         return (
             sql
             .update(self.table_name)
             .set(**self._mapped_values({"worker_id": worker_id}))
-            .where_eq(self._col("id"), task_id)
+            .where_eq(self._col("id"), self.serialize_id(task_id))
             .where_eq(self._col("status"), "running")
             .where_eq(self._col("retry_count"), expected_retry_count)
         )
@@ -852,7 +882,7 @@ class SQLSpecQueueStore:
     def interrupt_task(
         self,
         *,
-        task_id: "str",
+        task_id: "UUID | str",
         expected_retry_count: "int",
         worker_id: "str",
         queued_at: "DatetimeParam",
@@ -877,7 +907,7 @@ class SQLSpecQueueStore:
                     "metadata_json": metadata_json,
                 })
             )
-            .where_eq(self._col("id"), task_id)
+            .where_eq(self._col("id"), self.serialize_id(task_id))
             .where_eq(self._col("status"), "running")
             .where_eq(self._col("retry_count"), expected_retry_count)
             .where_eq(self._col("worker_id"), worker_id)
@@ -886,7 +916,7 @@ class SQLSpecQueueStore:
     def cancel_task(
         self,
         *,
-        task_id: "str",
+        task_id: "UUID | str",
         completed_at: "DatetimeParam",
         include_running: "bool" = False,
         expected_retry_count: "int | None" = None,
@@ -897,12 +927,25 @@ class SQLSpecQueueStore:
             sql
             .update(self.table_name)
             .set(**self._mapped_values({"status": "cancelled", "completed_at": completed_at, "heartbeat_at": None}))
-            .where_eq(self._col("id"), task_id)
+            .where_eq(self._col("id"), self.serialize_id(task_id))
             .where_in(self._col("status"), statuses)
         )
         if expected_retry_count is not None:
             stmt = stmt.where_eq(self._col("retry_count"), expected_retry_count)
         return stmt
+
+    def cancel_tasks(
+        self, *, task_ids: "Sequence[UUID | str]", completed_at: "DatetimeParam", include_running: "bool" = False
+    ) -> "Update":
+        """Return an UPDATE statement that cancels a batch of due or running tasks."""
+        statuses = (*_DUE_STATUSES, "running") if include_running else _DUE_STATUSES
+        return (
+            sql
+            .update(self.table_name)
+            .set(**self._mapped_values({"status": "cancelled", "completed_at": completed_at, "heartbeat_at": None}))
+            .where_in(self._col("id"), [self.serialize_id(task_id) for task_id in task_ids])
+            .where_in(self._col("status"), statuses)
+        )
 
     def list_cancellable(
         self, *, include_running: "bool" = False, task_name: "str | None" = None, queue: "str | None" = None
@@ -919,7 +962,7 @@ class SQLSpecQueueStore:
     def touch_heartbeats(
         self,
         *,
-        task_id: "str",
+        task_id: "UUID | str",
         heartbeat_at: "DatetimeParam",
         expected_retry_count: "int | None" = None,
         metadata_json: "Any" = None,
@@ -932,7 +975,7 @@ class SQLSpecQueueStore:
             sql
             .update(self.table_name)
             .set(**self._mapped_values(values))
-            .where_eq(self._col("id"), task_id)
+            .where_eq(self._col("id"), self.serialize_id(task_id))
             .where_eq(self._col("status"), "running")
         )
         if expected_retry_count is not None:
@@ -946,60 +989,73 @@ class SQLSpecQueueStore:
         if not type(self).supports_bulk_touch_heartbeats or not touches:
             return None
 
+        batch_size = len(touches)
         parameters: "dict[str, Any]" = {"heartbeat_at": heartbeat_at}
-        metadata_type = self._metadata_json_type("metadata_json")
-        value_rows: "list[str]" = []
         for index, touch in enumerate(touches):
-            task_id_param = f"task_id_{index}"
-            retry_count_param = f"expected_retry_count_{index}"
-            metadata_param = f"metadata_json_{index}"
-            parameters[task_id_param] = touch["task_id"]
-            parameters[retry_count_param] = touch["expected_retry_count"]
-            parameters[metadata_param] = touch["metadata_json"]
-            value_rows.append(
-                f"(CAST(:{task_id_param} AS {self._id_type()}), "
-                f"CAST(:{retry_count_param} AS {self._integer_type()}), "
-                f"CAST(:{metadata_param} AS {metadata_type}))"
-            )
+            parameters[f"task_id_{index}"] = self.serialize_id(touch["task_id"])
+            parameters[f"expected_retry_count_{index}"] = touch["expected_retry_count"]
+            parameters[f"metadata_json_{index}"] = touch["metadata_json"]
 
-        target = "target"
-        source = "heartbeat_updates"
-        id_col = self._quoted_col("id")
-        status_col = self._quoted_col("status")
-        retry_count_col = self._quoted_col("retry_count")
-        heartbeat_col = self._quoted_col("heartbeat_at")
-        metadata_col = self._quoted_col("metadata_json")
-        target_metadata = f"{target}.{metadata_col}"
-        source_metadata = f"{source}.metadata_json"
-        values_sql = ", ".join(value_rows)
-        statement = f"""
+        def build() -> "str":
+            id_type = self._id_type()
+            integer_type = self._integer_type()
+            metadata_type = self._metadata_json_type("metadata_json")
+            timestamp_type = self._timestamp_type()
+            value_rows = [
+                (
+                    f"(CAST(:task_id_{index} AS {id_type}), "
+                    f"CAST(:expected_retry_count_{index} AS {integer_type}), "
+                    f"CAST(:metadata_json_{index} AS {metadata_type}))"
+                )
+                for index in range(batch_size)
+            ]
+            target = "target"
+            source = "heartbeat_updates"
+            id_col = self._quoted_col("id")
+            status_col = self._quoted_col("status")
+            retry_count_col = self._quoted_col("retry_count")
+            heartbeat_col = self._quoted_col("heartbeat_at")
+            metadata_col = self._quoted_col("metadata_json")
+            target_metadata = f"{target}.{metadata_col}"
+            source_metadata = f"{source}.metadata_json"
+            values_sql = ", ".join(value_rows)
+            return f"""
 WITH {source}(task_id, expected_retry_count, metadata_json) AS (
     VALUES {values_sql}
 )
 UPDATE {self._quoted_table_name()} AS {target}
-SET {heartbeat_col} = CAST(:heartbeat_at AS {self._timestamp_type()}),
+SET {heartbeat_col} = CAST(:heartbeat_at AS {timestamp_type}),
     {metadata_col} = {
-            self._bulk_metadata_merge_expression(target_metadata=target_metadata, source_metadata=source_metadata)
-        }
+                self._bulk_metadata_merge_expression(target_metadata=target_metadata, source_metadata=source_metadata)
+            }
 FROM {source}
 WHERE {target}.{id_col} = {source}.task_id
   AND {target}.{status_col} = 'running'
   AND ({source}.expected_retry_count IS NULL OR {target}.{retry_count_col} = {source}.expected_retry_count)
 RETURNING {target}.{id_col} AS id
 """.strip()  # noqa: S608
-        return BulkHeartbeatStatement(sql=statement, parameters=parameters)
+
+        sql_text = (
+            build()
+            if batch_size > _MAX_BULK_HEARTBEAT_CACHE_BATCH_SIZE or len(self._cached_sql) >= _MAX_CACHED_SQL_ENTRIES
+            else self._cached(f"bulk_touch_heartbeats:{batch_size}", build)
+        )
+        return BulkHeartbeatStatement(sql=sql_text, parameters=parameters)
 
     def _bulk_metadata_merge_expression(self, *, target_metadata: "str", source_metadata: "str") -> "str":
         return f"COALESCE({source_metadata}, {target_metadata})"
 
-    def null_heartbeats(self, *, task_ids: "list[str]") -> "Update":
+    def null_heartbeats(self, *, task_ids: "list[UUID | str]", expected_retry_count: "int | None" = None) -> "Update":
         """Return an UPDATE statement that clears task heartbeats."""
-        return (
+        statement = (
             sql
             .update(self.table_name)
             .set(**self._mapped_values({"heartbeat_at": None}))
-            .where_in(self._col("id"), task_ids)
+            .where_in(self._col("id"), [self.serialize_id(task_id) for task_id in task_ids])
         )
+        if expected_retry_count is not None:
+            statement = statement.where_eq(self._col("retry_count"), expected_retry_count)
+        return statement
 
     def list_stale_running(self, *, cutoff: "DatetimeParam", limit: "int | None" = None) -> "Select":
         """Return a SELECT statement for stale running tasks.
@@ -1021,17 +1077,26 @@ RETURNING {target}.{id_col} AS id
             ).limit(limit)
         return statement
 
-    def clear_key(self, *, task_id: "str") -> "Update":
+    def clear_key(self, *, task_id: "UUID | str") -> "Update":
         """Return an UPDATE statement that releases a terminal task key."""
         return (
             sql
             .update(self.table_name)
             .set(**self._mapped_values({"task_key": None}))
-            .where_eq(self._col("id"), task_id)
+            .where_eq(self._col("id"), self.serialize_id(task_id))
+        )
+
+    def clear_keys(self, *, task_ids: "Sequence[UUID | str]") -> "Update":
+        """Return an UPDATE statement that releases terminal task keys in batch."""
+        return (
+            sql
+            .update(self.table_name)
+            .set(**self._mapped_values({"task_key": None}))
+            .where_in(self._col("id"), [self.serialize_id(task_id) for task_id in task_ids])
         )
 
     def set_execution_ref(
-        self, *, task_id: "str", execution_backend: "str", execution_ref: "str", execution_profile: "str | None"
+        self, *, task_id: "UUID | str", execution_backend: "str", execution_ref: "str", execution_profile: "str | None"
     ) -> "Update":
         """Return an UPDATE statement that stores an external execution reference."""
         return (
@@ -1044,13 +1109,13 @@ RETURNING {target}.{id_col} AS id
                     "execution_ref": execution_ref,
                 })
             )
-            .where_eq(self._col("id"), task_id)
+            .where_eq(self._col("id"), self.serialize_id(task_id))
         )
 
     def reserve_external_dispatch(
         self,
         *,
-        task_id: "str",
+        task_id: "UUID | str",
         execution_backend: "str",
         execution_ref: "str",
         execution_profile: "str | None",
@@ -1068,7 +1133,7 @@ RETURNING {target}.{id_col} AS id
                     "execution_ref": execution_ref,
                 })
             )
-            .where_eq(self._col("id"), task_id)
+            .where_eq(self._col("id"), self.serialize_id(task_id))
             .where_in(self._col("status"), _DUE_STATUSES)
             .where(
                 f"{self._col('scheduled_at')} IS NULL OR {self._col('scheduled_at')} <= :dispatch_now", dispatch_now=now
@@ -1081,35 +1146,40 @@ RETURNING {target}.{id_col} AS id
         return statement
 
     def clear_execution_ref(
-        self, *, task_id: "str", expected_retry_count: "int", expected_execution_ref: "str"
+        self, *, task_id: "UUID | str", expected_retry_count: "int", expected_execution_ref: "str"
     ) -> "Update":
         """Return a fenced UPDATE statement that clears ``execution_ref``."""
         return (
             sql
             .update(self.table_name)
             .set(**self._mapped_values({"execution_ref": None}))
-            .where_eq(self._col("id"), task_id)
+            .where_eq(self._col("id"), self.serialize_id(task_id))
             .where_in(self._col("status"), _DUE_STATUSES)
             .where_eq(self._col("retry_count"), expected_retry_count)
             .where_eq(self._col("execution_ref"), expected_execution_ref)
         )
 
     def replace_execution_ref(
-        self, *, task_id: "str", expected_retry_count: "int", expected_execution_ref: "str", execution_ref: "str"
+        self, *, task_id: "UUID | str", expected_retry_count: "int", expected_execution_ref: "str", execution_ref: "str"
     ) -> "Update":
         """Return a fenced UPDATE statement that replaces ``execution_ref``."""
         return (
             sql
             .update(self.table_name)
             .set(**self._mapped_values({"execution_ref": execution_ref}))
-            .where_eq(self._col("id"), task_id)
+            .where_eq(self._col("id"), self.serialize_id(task_id))
             .where_in(self._col("status"), _DUE_STATUSES)
             .where_eq(self._col("retry_count"), expected_retry_count)
             .where_eq(self._col("execution_ref"), expected_execution_ref)
         )
 
     def release_external_dispatch(
-        self, *, task_id: "str", reservation_ref: "str", execution_backend: "str", execution_profile: "str | None"
+        self,
+        *,
+        task_id: "UUID | str",
+        reservation_ref: "str",
+        execution_backend: "str",
+        execution_profile: "str | None",
     ) -> "Update":
         """Return a compare-and-clear external-dispatch reservation update."""
         return (
@@ -1122,14 +1192,14 @@ RETURNING {target}.{id_col} AS id
                     "execution_ref": None,
                 })
             )
-            .where_eq(self._col("id"), task_id)
+            .where_eq(self._col("id"), self.serialize_id(task_id))
             .where_eq(self._col("execution_ref"), reservation_ref)
         )
 
     def finalize_external_dispatch(
         self,
         *,
-        task_id: "str",
+        task_id: "UUID | str",
         reservation_ref: "str",
         execution_backend: "str",
         execution_profile: "str | None",
@@ -1146,13 +1216,13 @@ RETURNING {target}.{id_col} AS id
                     "execution_ref": execution_ref,
                 })
             )
-            .where_eq(self._col("id"), task_id)
+            .where_eq(self._col("id"), self.serialize_id(task_id))
             .where_eq(self._col("execution_ref"), reservation_ref)
             .where_in(self._col("status"), _DUE_STATUSES)
         )
 
     def set_execution_backend(
-        self, *, task_id: "str", execution_backend: "str", execution_profile: "str | None"
+        self, *, task_id: "UUID | str", execution_backend: "str", execution_profile: "str | None"
     ) -> "Update":
         """Return an UPDATE statement that changes execution routing."""
         return (
@@ -1165,13 +1235,13 @@ RETURNING {target}.{id_col} AS id
                     "execution_ref": None,
                 })
             )
-            .where_eq(self._col("id"), task_id)
+            .where_eq(self._col("id"), self.serialize_id(task_id))
         )
 
     def list_dispatch_repair_candidates(
         self, *, execution_backend: "str", now: "DatetimeParam", limit: "int"
     ) -> "Select":
-        """Select a bounded page of eligible delivery records, including unnamed attempts."""
+        """Select a bounded page of eligible delivery record IDs, including unnamed attempts."""
         checked_order = f"COALESCE({self._col('dispatch_checked_at')}, {self._col('created_at')})"
         orders = (
             (
@@ -1182,8 +1252,9 @@ RETURNING {target}.{id_col} AS id
             else (_raw_order(f"{checked_order} ASC"), _raw_order(f"{self._col('id')} ASC"))
         )
         return (
-            self
-            ._select_all()
+            sql
+            .select(self._select_column("id"))
+            .from_(self.table_name)
             .where_eq(self._col("execution_backend"), execution_backend)
             .where_in(self._col("status"), _DUE_STATUSES)
             .where(f"{self._col('expires_at')} IS NULL OR {self._col('expires_at')} > :repair_now", repair_now=now)
@@ -1191,13 +1262,15 @@ RETURNING {target}.{id_col} AS id
             .limit(limit)
         )
 
-    def mark_dispatch_checked(self, *, task_id: "str", execution_backend: "str", now: "DatetimeParam") -> "Update":
+    def mark_dispatch_checked(
+        self, *, task_id: "UUID | str", execution_backend: "str", now: "DatetimeParam"
+    ) -> "Update":
         """Advance an eligible record's scan time without overwriting a newer mark."""
         return (
             sql
             .update(self.table_name)
             .set(**self._mapped_values({"dispatch_checked_at": now}))
-            .where_eq(self._col("id"), task_id)
+            .where_eq(self._col("id"), self.serialize_id(task_id))
             .where_eq(self._col("execution_backend"), execution_backend)
             .where_in(self._col("status"), _DUE_STATUSES)
             .where(f"{self._col('expires_at')} IS NULL OR {self._col('expires_at')} > :repair_now", repair_now=now)
@@ -1208,13 +1281,13 @@ RETURNING {target}.{id_col} AS id
         )
 
     def get_dispatch_repair_candidate(
-        self, *, task_id: "str", execution_backend: "str", now: "DatetimeParam"
+        self, *, task_id: "UUID | str", execution_backend: "str", now: "DatetimeParam"
     ) -> "Select":
         """Recheck eligibility using a current read on snapshot-isolated databases."""
         statement = (
             self
             ._select_all()
-            .where_eq(self._col("id"), task_id)
+            .where_eq(self._col("id"), self.serialize_id(task_id))
             .where_eq(self._col("execution_backend"), execution_backend)
             .where_in(self._col("status"), _DUE_STATUSES)
             .where(f"{self._col('expires_at')} IS NULL OR {self._col('expires_at')} > :repair_now", repair_now=now)
@@ -1226,7 +1299,7 @@ RETURNING {target}.{id_col} AS id
     def reserve_scheduled_execution_ref(
         self,
         *,
-        task_id: "str",
+        task_id: "UUID | str",
         execution_backend: "str",
         execution_ref: "str",
         expected_retry_count: "int",
@@ -1238,7 +1311,7 @@ RETURNING {target}.{id_col} AS id
             sql
             .update(self.table_name)
             .set(**self._mapped_values({"execution_ref": execution_ref}))
-            .where_eq(self._col("id"), task_id)
+            .where_eq(self._col("id"), self.serialize_id(task_id))
             .where_eq(self._col("execution_backend"), execution_backend)
             .where_eq(self._col("retry_count"), expected_retry_count)
             .where_in(self._col("status"), _DUE_STATUSES)
@@ -1355,7 +1428,11 @@ RETURNING {target}.{id_col} AS id
     ) -> "Select":
         """Return a SELECT statement for completed records by task name."""
         statement = (
-            self._select_all().where_eq(self._col("task_name"), task_name).where_eq(self._col("status"), "completed")
+            self
+            ._select_all()
+            .where_eq(self._col("task_name"), task_name)
+            .where_eq(self._col("status"), "completed")
+            .where(f"{self._col('completed_at')} IS NOT NULL")
         )
         if since is not None:
             statement = statement.where(f"{self._col('completed_at')} >= :completed_since", completed_since=since)
@@ -1409,9 +1486,11 @@ RETURNING {target}.{id_col} AS id
             .limit(limit)
         )
 
-    def delete_by_ids(self, *, task_ids: "Sequence[str]") -> "Delete":
+    def delete_by_ids(self, *, task_ids: "Sequence[UUID | str]") -> "Delete":
         """Return a DELETE statement scoped to the given record ids."""
-        return sql.delete(self.table_name).where_in(self._col("id"), list(task_ids))
+        return sql.delete(self.table_name).where_in(
+            self._col("id"), [self.serialize_id(task_id) for task_id in task_ids]
+        )
 
     def serialize_json(self, canonical: "str", value: "Any") -> "Any":
         """Serialize a JSON value for a canonical queue column.
@@ -1455,7 +1534,7 @@ RETURNING {target}.{id_col} AS id
             value = read()
         if canonical in self._native_json_columns:
             return value
-        if isinstance(value, (list, dict)):
+        if isinstance(value, (list, dict, int, float, bool)):
             return value
 
         return from_json(value)
@@ -1490,8 +1569,15 @@ RETURNING {target}.{id_col} AS id
             statement = statement.where_eq(self._col("task_key"), key)
         return statement
 
-    def _create_table_statement(self, *, include_expiration: "bool" = True) -> "CreateTable":
-        statement = (
+    def reservation_prefix_param(self) -> "str":
+        """Return the escaped ``LIKE`` pattern matching external-dispatch reservations."""
+        return f"{_escape_like_prefix(EXTERNAL_DISPATCH_RESERVATION_PREFIX)}%"
+
+    def _not_reserved_sql(self, column: "str") -> "str":
+        return f"({column} IS NULL OR {column} NOT LIKE :reservation_prefix ESCAPE '!')"
+
+    def _create_table_statement(self) -> "CreateTable":
+        return (
             sql
             .create_table(self.table_name)
             .if_not_exists()
@@ -1509,11 +1595,7 @@ RETURNING {target}.{id_col} AS id
             .column(self._col("max_retries"), self._integer_type(), not_null=True)
             .column(self._col("retry_count"), self._integer_type(), not_null=True)
             .column(self._col("scheduled_at"), self._timestamp_type())
-        )
-        if include_expiration:
-            statement = statement.column(self._col("expires_at"), self._timestamp_type())
-        return (
-            statement
+            .column(self._col("expires_at"), self._timestamp_type())
             .column(self._col("created_at"), self._timestamp_type(), not_null=True)
             .column(self._col("queued_at"), self._timestamp_type(), not_null=True)
             .column(self._col("started_at"), self._timestamp_type())
@@ -1530,10 +1612,6 @@ RETURNING {target}.{id_col} AS id
         rendered = self._to_sql(self._create_table_statement())
         return self._qualify_created_table(rendered)
 
-    def _create_initial_table_sql(self) -> "str":
-        rendered = self._to_sql(self._create_table_statement(include_expiration=False))
-        return self._qualify_created_table(rendered)
-
     def _qualify_created_table(self, rendered: "str") -> "str":
         unsplit_target = self._quote_unsplit_identifier(self.table_name)
         split_target = self._quoted_table_name()
@@ -1541,11 +1619,17 @@ RETURNING {target}.{id_col} AS id
             rendered = rendered.replace(unsplit_target, split_target, 1)
         return rendered
 
-    def _companion_index_specs(self, *, include_expiration: "bool" = True) -> "tuple[tuple[str, str], ...]":
-        pending_columns = ["status", "queue", "execution_backend", "scheduled_at"]
-        if include_expiration:
-            pending_columns.append("expires_at")
-        pending_columns.extend(("priority", "queued_at", "created_at"))
+    def _companion_index_specs(self) -> "tuple[tuple[str, str], ...]":
+        pending_columns = (
+            "status",
+            "queue",
+            "execution_backend",
+            "scheduled_at",
+            "expires_at",
+            "priority",
+            "queued_at",
+            "created_at",
+        )
         dispatch_repair_name = self._index_name("dispatch_repair")
         pending_name = self._index_name("pending")
         heartbeat_name = self._index_name("heartbeat")
@@ -1642,6 +1726,8 @@ RETURNING {target}.{id_col} AS id
         return name
 
     def _id_type(self) -> "str":
+        if self._native_uuid_id:
+            return "UUID"
         return self._string_type(64)
 
     def _text_type(self) -> "str":
@@ -1756,71 +1842,38 @@ def _configured_table_name(config: "SQLSpecStoreConfig", table_name: "str | None
     return validate_table_name(str(queue_settings.get("queue_table_name", DEFAULT_TABLE_NAME)))
 
 
-def _extract_bound_config(config_or_store: "object", target_cls: "type[object]") -> "object | None":
-    """Extract bound inner configuration from a store instance while avoiding mock recursion."""
-    has_slot = any("_config" in getattr(cls, "__slots__", ()) for cls in target_cls.__mro__)
-    has_attr = "_config" in getattr(config_or_store, "__dict__", {}) or has_slot
-    if not has_attr:
+def _validate_queue_store_class(value: "object", *, name: "str") -> "type[SQLSpecQueueStore] | None":
+    if value is None:
         return None
-    return getattr(config_or_store, "_config", None)
-
-
-def _resolve_adapter_name_from_mro(target_cls: "type[object]") -> "str | None":
-    for cls in target_cls.__mro__:
-        explicit = cls.__dict__.get("adapter_name")
-        if isinstance(explicit, str):
-            stripped = explicit.strip()
-            if stripped:
-                return stripped
-        module_name = cls.__module__
-        if module_name.startswith(_ADAPTERS_MODULE_PREFIX):
-            parts = module_name.split(".")
-            if len(parts) >= _MIN_ADAPTER_MODULE_PARTS and parts[2]:
-                return parts[2]
-    return None
-
-
-def _resolve_adapter_name_from_instance(config: "object", target_cls: "type[object]") -> "str":
-    instance_dict = getattr(config, "__dict__", {})
-    is_mock = hasattr(config, "_mock_return_value")
-    val = instance_dict.get("adapter_name") if is_mock else getattr(config, "adapter_name", None)
-    if isinstance(val, str) and val.strip():
-        return val.strip()
-    inner_config = instance_dict.get("_config") if is_mock else _extract_bound_config(config, target_cls)
-    if inner_config is not None and inner_config is not config:
-        return _adapter_name(inner_config)
-    return ""
+    if not (isinstance(value, type) and issubclass(value, SQLSpecQueueStore)):
+        msg = f"{name} must be a SQLSpecQueueStore subclass."
+        raise QueueConfigurationError(msg)
+    return value
 
 
 def _adapter_name(config: "object") -> "str":
-    """Resolve the adapter name for a SQLSpec configuration or store.
+    """Resolve the adapter name for a SQLSpec configuration or store."""
+    return _resolve_config_adapter_name(config)
 
-    Checks:
-        1. Upstream ``resolve_adapter_name`` when available in ``sqlspec.utils.adapters``.
-        2. Explicit ``adapter_name`` attribute declared on any class in ``__mro__``.
-        3. Module path starting with ``sqlspec.adapters.<name>``.
-        4. Explicit ``adapter_name`` attribute or inner ``_config`` attribute on instances.
-    """
-    if config is None:
-        return ""
-    if _sqlspec_resolve_adapter_name is not None:
-        resolved = _sqlspec_resolve_adapter_name(config)
-        if isinstance(resolved, str) and resolved:
-            return resolved
-    target_cls = config if isinstance(config, type) else type(config)
-    resolved_mro = _resolve_adapter_name_from_mro(target_cls)
-    if resolved_mro is not None:
-        return resolved_mro
-    if not isinstance(config, type):
-        return _resolve_adapter_name_from_instance(config, target_cls)
-    return ""
+
+def _escape_like_prefix(prefix: "str", *, escape_char: "str" = "!") -> "str":
+    return (
+        prefix
+        .replace(escape_char, f"{escape_char}{escape_char}")
+        .replace("%", f"{escape_char}%")
+        .replace("_", f"{escape_char}_")
+    )
+
+
+def _is_future_retry(retry_at: "DatetimeParam | None", queued_at: "DatetimeParam | None") -> "bool":
+    if retry_at is None:
+        return False
+    if queued_at is None:
+        return True
+    parsed_retry = datetime.fromisoformat(retry_at) if isinstance(retry_at, str) else retry_at
+    parsed_queued = datetime.fromisoformat(queued_at) if isinstance(queued_at, str) else queued_at
+    return parsed_retry > parsed_queued
 
 
 def _raw_order(expression: "str") -> "Any":
     return sql.raw(expression)
-
-
-@cache
-def _pyarrow_available() -> "bool":
-    """Return whether ``pyarrow`` is importable, caching the lookup."""
-    return find_spec("pyarrow") is not None

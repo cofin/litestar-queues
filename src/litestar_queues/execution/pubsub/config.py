@@ -71,7 +71,11 @@ class PubSubExecutionConfig:
 
 
 def _execution_config_from_queue_config(config: "QueueConfig | None") -> "PubSubExecutionConfig":
-    if config is not None and isinstance(config.execution_backend, PubSubExecutionConfig):
-        return config.execution_backend
+    if config is not None:
+        if isinstance(config.execution_backend, PubSubExecutionConfig):
+            return config.execution_backend
+        resolved = config.resolved_execution_backends().get("pubsub")
+        if isinstance(resolved, PubSubExecutionConfig):
+            return resolved
     msg = "Pub/Sub execution requires QueueConfig.execution_backend=PubSubExecutionConfig(...)."
     raise QueueConfigurationError(msg)

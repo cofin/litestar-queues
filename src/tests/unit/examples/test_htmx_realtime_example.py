@@ -127,7 +127,7 @@ def test_htmx_realtime_examples_keep_simple_queue_and_vite_config() -> None:
         assert "HTMXPlugin()" in app_source
         assert 'mode="htmx"' in app_source
         assert 'PathConfig(root=SHARED_ROOT, resource_dir="resources")' in app_source
-        assert 'signature_namespace={"NamedDependency": NamedDependency}' in app_source
+        assert "signature_namespace=" not in app_source
         assert "RuntimeConfig(" not in app_source
         assert 'executor="bun"' not in app_source
         assert "sync_to_thread=False" not in app_source
@@ -280,12 +280,12 @@ def test_htmx_realtime_examples_use_litestar_asset_commands_and_current_packages
 
     package = json.loads((SHARED_ROOT / "package.json").read_text())
     assert package["name"] == "litestar-queues-htmx-realtime-examples"
-    assert package["dependencies"]["htmx.org"] == "^2.0.10"
+    assert package["dependencies"]["htmx.org"] == "^2.0.11"
     assert package["dependencies"]["htmx-ext-sse"] == "^2.2.4"
     assert package["dependencies"]["htmx-ext-ws"] == "^2.0.4"
-    assert package["devDependencies"]["litestar-vite-plugin"] == "^0.26.1"
-    assert package["devDependencies"]["vite"] == "^8.1.3"
-    assert package["devDependencies"]["typescript"] == "^6.0.3"
+    assert package["devDependencies"]["litestar-vite-plugin"] == "^0.36.2"
+    assert package["devDependencies"]["vite"] == "^8.4.4"
+    assert package["devDependencies"]["typescript"] == "^7.1.2"
 
     gitignore_source = (ROOT / ".gitignore").read_text()
     assert "examples/**/node_modules/" in gitignore_source

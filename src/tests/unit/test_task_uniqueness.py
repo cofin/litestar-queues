@@ -1,6 +1,7 @@
 """Task uniqueness policy: decorator/``using`` validation and enqueue precedence."""
 
 import asyncio
+import inspect
 from datetime import UTC
 from typing import TYPE_CHECKING
 from unittest.mock import patch
@@ -11,6 +12,7 @@ import pytest
 from litestar_queues import QueueConfig, QueueConfigurationError, QueueService, WorkerConfig, task
 from litestar_queues._identity import IDENTITY_VERSION, arguments_identity, task_identity
 from litestar_queues.backends import InMemoryQueueBackend
+from litestar_queues.exceptions import TaskIdentityError
 from litestar_queues.task import clear_task_registry
 
 if TYPE_CHECKING:
@@ -70,8 +72,43 @@ def test_using_propagates_and_revalidates() -> "None":
     assert forever.unique_by == "arguments"
     assert forever.unique_until == "forever"
 
+    switched_to_key = render.using(key="fixed")
+    assert switched_to_key.key == "fixed"
+    assert switched_to_key.unique_by is None
+
+    switched_to_unique_by = switched_to_key.using(unique_by="task")
+    assert switched_to_unique_by.key is None
+    assert switched_to_unique_by.unique_by == "task"
+
     with pytest.raises(ValueError, match="ambiguous"):
-        render.using(key="fixed")
+        render.using(key="fixed", unique_by="task")
+
+
+def test_arguments_identity_rejects_lone_surrogate_and_allows_required_task_context() -> "None":
+    def plain(value: "str") -> "None": ...
+
+    def with_required_context(value: "str", _task_context: "object") -> "None": ...
+
+    def with_middle_required_context(first: "str", _task_context: "object", second: "str") -> "None": ...
+
+    def with_default_context(first: "str", _task_context: "object | None" = None, second: "str" = "d") -> "None": ...
+
+    with pytest.raises(TaskIdentityError):
+        arguments_identity("t", inspect.signature(plain), ("\ud800",), {})
+
+    key_a = arguments_identity("t", inspect.signature(plain), ("hello",), {}).key
+    key_b = arguments_identity("t", inspect.signature(with_required_context), ("hello",), {}).key
+    assert key_a == key_b
+
+    pos_shifted = arguments_identity("t", inspect.signature(with_middle_required_context), ("a", "ctx", "b"), {}).key
+    kw_bound = arguments_identity(
+        "t", inspect.signature(with_middle_required_context), (), {"first": "a", "second": "b"}
+    ).key
+    assert pos_shifted == kw_bound
+
+    default_a = arguments_identity("t", inspect.signature(with_default_context), ("a",), {}).key
+    default_b = arguments_identity("t", inspect.signature(with_default_context), ("a",), {"second": "d"}).key
+    assert default_a == default_b
 
 
 def _service(backend: "InMemoryQueueBackend") -> "QueueService":

@@ -1,51 +1,43 @@
 # Runtime Namespace Customization
 
-By default, `QueuePlugin` registers dependency injection providers and application state keys under the default [`QueueNamespace`](../reference/plugin-and-config.md#litestar_queues.namespace.QueueNamespace) (`DEFAULT_NAMESPACE`). Customizing `QueueConfig.names` isolates state keys, dependency injection targets, and telemetry identifiers.
+[`QueueNamespace`](../reference/plugin-and-config.md#litestar_queues.namespace.QueueNamespace) renders package-owned dependency keys, state keys, channel names, logger names, metrics, and coordination identifiers from one validated root string. Set `QueueConfig(namespace="...")` to isolate multiple queue deployments or match your application naming rules.
 
-## Default Namespace Keys
+## Validation Rules
 
-| Field on `QueueNamespace` | Default Value | Purpose |
-| :--- | :--- | :--- |
-| `service` | `"queue_service"` | Litestar DI dependency key and `app.state` key for `QueueService` |
-| `worker` | `"queue_worker"` | `app.state` key for the in-app `Worker` instance when `placement="asgi"` |
-| `event_publisher` | `"queue_event_publisher"` | Litestar DI dependency key and `app.state` key for `QueueEventPublisher` |
-| `event_producer` | `"queue_event_producer"` | Litestar DI dependency key for `QueueEventProducer` |
-| `event_channels` | `"queue_event_channels"` | `app.state` key for the auto-created `ChannelsPlugin` bridge |
-| `event_channel` | `"litestar_queues.events"` | Channel topic name used by `ChannelsQueueEventSink` |
-| `observability_runtime` | `"queue_observability_runtime"` | `app.state` key for the active `QueueObservabilityRuntime` |
-| `lifespan_task_name` | `"litestar-queues-worker"` | `asyncio.Task` name assigned to the in-app worker loop |
-| `logger_name` | `"litestar_queues"` | Python `logging.Logger` name used by `QueueService` and `Worker` |
-| `instrumentation_name` | `"litestar_queues"` | OpenTelemetry tracer and meter instrumentation scope name |
-
-## Deriving a Prefixed Namespace
-
-Use `QueueNamespace.prefixed(prefix)` to generate a collision-free namespace when integrating alongside custom application state keys:
+`QueueNamespace` holds a single frozen field, `root` (default `"litestar_queues"`). `root` must start with a lowercase ASCII letter and contain only lowercase letters, digits, and single underscores between non-empty segments. Invalid roots raise `QueueConfigurationError`.
 
 ```python
 from litestar_queues import QueueConfig, QueueNamespace
 
-billing_names = QueueNamespace.prefixed("billing")
-config = QueueConfig(
-    queue_backend="memory",
-    names=billing_names,
-)
+config = QueueConfig(queue_backend="memory", namespace="billing_queues")
+assert config.names == QueueNamespace("billing_queues")
+assert config.service_dependency_key == "billing_queues_service"
 ```
 
-`QueueNamespace.prefixed("billing")` produces:
+When `root == "litestar_queues"` (`is_default` is `True`), `registration()`, `coordination()`, and `package_task()` preserve the short default names shown below.
 
-- `service="billing_queue_service"`
-- `worker="billing_queue_worker"`
-- `event_publisher="billing_queue_event_publisher"`
-- `event_producer="billing_queue_event_producer"`
-- `event_channel="billing.queues.events"`
-- `logger_name="billing.queues"`
-- `instrumentation_name="billing.queues"`
+## Rendering Methods
 
-`QueueNamespace` validates that all state and DI keys (`service`, `worker`, `event_publisher`, `event_producer`, `event_channels`, `observability_runtime`) are valid Python identifiers and pairwise distinct, raising `QueueConfigurationError` on collisions.
+Every helper method accepts non-empty string parts and raises `QueueConfigurationError` if any part is empty or no parts are passed:
 
-## Subprocess Environment Contract Stability
+| Method | Separator | Default Output (`root="litestar_queues"`) | Custom Output (`root="billing_queues"`) |
+| :--- | :--- | :--- | :--- |
+| `metric("enqueue", "count")` | `.` | `"litestar_queues.enqueue.count"` | `"billing_queues.enqueue.count"` |
+| `logger("service")` | `.` | `"litestar_queues.service"` | `"billing_queues.service"` |
+| `channel("events")` | `:` | `"litestar_queues:events"` | `"billing_queues:events"` |
+| `key("ready")` | `:` | `"litestar_queues:ready"` | `"billing_queues:ready"` |
+| `database_channel("tasks")` | `_` | `"litestar_queues_tasks"` | `"billing_queues_tasks"` |
+| `registration("service")` | `_` | `"queue_service"` | `"billing_queues_service"` |
+| `environment("task", "id")` | `_` (upper) | `"LITESTAR_QUEUES_TASK_ID"` | `"BILLING_QUEUES_TASK_ID"` |
+| `resource("sqlspec", "sync")` | `-` | `"litestar-queues-sqlspec-sync"` | `"billing-queues-sqlspec-sync"` |
+| `coordination("maintenance")` | `-` | `"queue-maintenance"` | `"billing-queues-maintenance"` |
+| `package_task("scheduler", "heartbeat")` | `.` | `"scheduler.heartbeat"` | `"billing_queues.scheduler.heartbeat"` |
 
-While `QueueNamespace` customizes in-process Litestar DI keys, `app.state` slots, and logger/tracer names, subprocess bootstrap environment variables remain fixed across all namespaces:
+`QueueConfig` uses `config.names` automatically for `service_dependency_key`, `events_dependency_key`, `sync_thread_name_prefix`, `scheduler_canary_task`, `app.state` keys, and the default `maintenance_name`.
 
-- **`QUEUES_CONFIG_FACTORY`**: Dotted `module:callable` path used by standalone CLI commands (`litestar queues ...`) and Cloud Run Jobs (`python -m litestar_queues.consumer`) when starting without a Litestar `--app` target.
-- **`QUEUES_TASK_ID`**: Default environment variable read by `litestar queues run-task` (`python -m litestar_queues.consumer`) and injected by `CloudRunExecutionBackend` for one-shot task execution.
+## Fixed Bootstrap Environment Variables
+
+Subprocess bootstrap variables remain constant across all namespaces and are exported from the package root (`litestar_queues`):
+
+- **`CONFIG_FACTORY_ENV` (`"QUEUES_CONFIG_FACTORY"`)**: Dotted `module:callable` path read by standalone CLI commands (`litestar queues ...`) and Cloud Run Jobs (`python -m litestar_queues.consumer`) when no Litestar `--app` target is given.
+- **`TASK_ID_ENV` (`"QUEUES_TASK_ID"`)**: Environment variable read by `litestar queues run-task` (`python -m litestar_queues.consumer`) and injected by `CloudRunExecutionBackend` for single-task execution.

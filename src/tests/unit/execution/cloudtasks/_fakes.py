@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
+    from types import TracebackType
 
 __all__ = ("AlreadyExists", "CreateCall", "FakeCloudTasksClient", "NotFound", "ServiceUnavailable")
 
@@ -142,6 +143,9 @@ class FakeCloudTasksClient:
             raise NotFound(msg)
         self.existing.discard(name)
 
-    async def close(self) -> "None":
+    async def __aexit__(
+        self, exc_type: "type[BaseException] | None", exc_val: "BaseException | None", exc_tb: "TracebackType | None"
+    ) -> "None":
         """Release the client's transport."""
+        del exc_type, exc_val, exc_tb
         self.close_calls += 1

@@ -61,10 +61,13 @@ class RabbitMQExecutionConfig:
 
 
 def _execution_config_from_queue_config(config: "QueueConfig | None") -> "RabbitMQExecutionConfig":
-    if config is not None and isinstance(config.execution_backend, RabbitMQExecutionConfig):
-        execution_config = config.execution_backend
-        if execution_config.queue_name is None:
-            return replace(execution_config, queue_name=config.names.resource("rabbitmq"))
-        return execution_config
+    if config is not None:
+        execution_config: "object" = config.execution_backend
+        if not isinstance(execution_config, RabbitMQExecutionConfig):
+            execution_config = config.resolved_execution_backends().get("rabbitmq")
+        if isinstance(execution_config, RabbitMQExecutionConfig):
+            if execution_config.queue_name is None:
+                return replace(execution_config, queue_name=config.names.resource("rabbitmq"))
+            return execution_config
     msg = "RabbitMQ execution requires QueueConfig.execution_backend=RabbitMQExecutionConfig(...)."
     raise QueueConfigurationError(msg)

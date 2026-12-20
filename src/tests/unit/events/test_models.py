@@ -4,7 +4,8 @@ import sys
 
 import pytest
 
-from litestar_queues.events import QueueEvent
+from litestar_queues.events import InMemoryQueueEventSink, QueueEvent, QueueEventPublisher, TaskExecutionContext
+from litestar_queues.events.context import _active_task_contexts, bind_task_context
 
 pytestmark = pytest.mark.anyio
 
@@ -140,3 +141,55 @@ async def test_queue_event_supports_event_key_field() -> "None":
 
     keyed_event = QueueEvent(type="task.progress", scope="task", event_key="dedup-1")
     assert keyed_event.event_key == "dedup-1"
+
+
+@pytest.mark.parametrize("raw", [b"[]", b"123", b"null", b'"text"'])
+def test_queue_event_from_json_rejects_non_object_payloads(raw: bytes) -> "None":
+    with pytest.raises(TypeError, match="must decode to an object"):
+        QueueEvent.from_json(raw)
+
+
+@pytest.mark.parametrize("raw", [b"{}", b"{bad"])
+def test_queue_event_from_json_rejects_invalid_payloads(raw: bytes) -> "None":
+    with pytest.raises(ValueError):
+        QueueEvent.from_json(raw)
+
+
+@pytest.mark.parametrize("mode", ["bytes", "bytearray", "str"])
+def test_queue_event_from_json_accepts_input_types(mode: str) -> "None":
+    event = QueueEvent(type="task.log", scope="task", task_id="task-1", message="ok")
+    encoded = event.to_json()
+    raw: "str | bytes | bytearray" = (
+        bytearray(encoded) if mode == "bytearray" else encoded.decode("utf-8") if mode == "str" else encoded
+    )
+    assert QueueEvent.from_json(raw) == event
+
+
+def test_bind_task_context_does_not_overwrite_newer_replacement() -> "None":
+    publisher = QueueEventPublisher(InMemoryQueueEventSink())
+    first = TaskExecutionContext(
+        task_id="task-race",
+        task_name="tasks.a",
+        queue="default",
+        worker_id=None,
+        execution_backend="local",
+        execution_profile=None,
+        attempt=1,
+        event_publisher=publisher,
+    )
+    second = TaskExecutionContext(
+        task_id="task-race",
+        task_name="tasks.a",
+        queue="default",
+        worker_id=None,
+        execution_backend="local",
+        execution_profile=None,
+        attempt=2,
+        event_publisher=publisher,
+    )
+    with bind_task_context(first):
+        _active_task_contexts["task-race"] = second
+    try:
+        assert _active_task_contexts.get("task-race") is second
+    finally:
+        _active_task_contexts.pop("task-race", None)

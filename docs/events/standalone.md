@@ -1,6 +1,6 @@
 # Standalone Event Publishing
 
-The `litestar_queues.events` subpackage can be used outside a queue worker—for example in CLI scripts, webhook receivers, or external job runners—using `bind_task_context`, `bind_beat_sink`, and `create_event_producer`.
+The `litestar_queues.events` subpackage works outside a queue worker (for example in CLI scripts, webhook receivers, or external job runners) using `bind_task_context`, `bind_beat_sink`, and `create_event_producer`.
 
 ## Runnable Example
 
@@ -17,7 +17,7 @@ When running domain functions that call `publish_task_progress`, `publish_task_l
 
 ## Actor Attribution Precedence
 
-Every `QueueEvent` can carry a [`QueueEventActor(type="user" | "system" | "service", id="...")`](../reference/events.md#litestar_queues.events.QueueEventActor) identifying who initiated or emitted the event. Actor attribution resolves in strict precedence order:
+Every `QueueEvent` can carry a [`QueueEventActor(type="user" | "system" | "service", id="...")`](../reference/events.md#litestar_queues.events.QueueEventActor) identifying who initiated or emitted the event. Actor attribution resolves in this order:
 
 | Precedence | Source | Scope | Example |
 | :--- | :--- | :--- | :--- |
@@ -34,4 +34,4 @@ To publish scoped events from a CLI command or auxiliary microservice without op
 - **`producer.worker(worker_id)`**: Publishes events scoped to a worker (`scope="worker"`).
 - **`producer.channel(scope_key)`**: Publishes events to a custom channel key (`scope="custom"`, `scope_key=scope_key`).
 
-`create_event_producer(config)` opens any configured `QueueEventsConfig.channels` and custom `EventDeliveryConfig.sinks` on `__aenter__`, starts the event delivery buffer, and drains and closes acquired resources in reverse order on `__aexit__`.
+`create_event_producer(config)` opens any configured `QueueEventsConfig.channels` and custom `EventDeliveryConfig.sinks` on `__aenter__` (calling `__aenter__` / `__aexit__` when wrapping a `ChannelsPlugin`, or `on_startup` / `on_shutdown` for bare backends), starts the event delivery buffer, and drains and closes acquired resources in reverse order on `__aexit__`.

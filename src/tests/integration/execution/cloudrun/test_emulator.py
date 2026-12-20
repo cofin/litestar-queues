@@ -16,6 +16,7 @@ from tests.integration.execution.cloudrun.helpers import (
     FakeCloudRunExecution,
     FakeExecutionsClient,
     FakeJobsClient,
+    FakeOperation,
     NotFoundError,
     env_map,
     task_id_from_request,
@@ -773,7 +774,7 @@ async def test_cloudrun_cancel_execution_uses_the_stored_resource_name() -> "Non
         kwargs={},
         execution_profile=None,
     )
-    result = await backend.cancel_execution(None, record)  # type: ignore
+    result = await backend.cancel_execution(cast("QueueService", None), record)
     assert result.status == "accepted"
     assert client.cancelled_names == [record.execution_ref]
     assert client.names == []
@@ -804,7 +805,7 @@ async def test_cloudrun_cancel_execution_not_found_is_idempotent() -> "None":
         kwargs={},
         execution_profile=None,
     )
-    result = await backend.cancel_execution(None, record)  # type: ignore
+    result = await backend.cancel_execution(cast("QueueService", None), record)
     assert result.status == "already_cancelled"
 
 
@@ -832,7 +833,7 @@ async def test_cloudrun_cancel_execution_transient_error_is_retryable() -> "None
         kwargs={},
         execution_profile=None,
     )
-    result = await backend.cancel_execution(None, record)  # type: ignore
+    result = await backend.cancel_execution(cast("QueueService", None), record)
     assert result.status == "retryable"
     assert result.detail and "503" in result.detail
 
@@ -862,11 +863,11 @@ async def test_cloudrun_cancel_execution_without_a_reference_is_unsupported() ->
         kwargs={},
         execution_profile=None,
     )
-    result = await backend.cancel_execution(None, record)  # type: ignore
+    result = await backend.cancel_execution(cast("QueueService", None), record)
     assert result.status == "unsupported"
 
     record.execution_ref = f"{EXTERNAL_DISPATCH_RESERVATION_PREFIX}:res"
-    result = await backend.cancel_execution(None, record)  # type: ignore
+    result = await backend.cancel_execution(cast("QueueService", None), record)
     assert result.status == "unsupported"
 
 
@@ -880,10 +881,10 @@ async def test_cloudrun_cancel_execution_does_not_await_the_operation() -> "None
     class InspectableFakeExecutionsClient(FakeExecutionsClient):
         def __init__(self, execution: "FakeCloudRunExecution") -> "None":
             super().__init__(execution)
-            self.last_op: "object" = None
+            self.last_op: "FakeOperation | None" = None
 
-        async def cancel_execution(self, *, name: "str") -> "object":
-            op = await super().cancel_execution(name=name)
+        async def cancel_execution(self, *, name: "str") -> "FakeOperation":
+            op = cast("FakeOperation", await super().cancel_execution(name=name))
             self.last_op = op
             return op
 
@@ -904,9 +905,9 @@ async def test_cloudrun_cancel_execution_does_not_await_the_operation() -> "None
         kwargs={},
         execution_profile=None,
     )
-    result = await backend.cancel_execution(None, record)  # type: ignore
+    result = await backend.cancel_execution(cast("QueueService", None), record)
     assert result.status == "accepted"
-    assert client.last_op is not None and not client.last_op.result_called  # type: ignore
+    assert client.last_op is not None and not client.last_op.result_called
 
 
 async def test_cancel_task_cancels_a_cloudrun_execution_before_the_durable_write() -> "None":

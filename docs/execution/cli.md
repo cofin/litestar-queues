@@ -9,7 +9,7 @@ For full auto-generated option tables of every command and flag, see the [CLI Re
 | Command | Target Role | Description |
 | :--- | :--- | :--- |
 | `litestar queues run` | Local Worker / Broker Dispatcher | Starts a long-lived `Worker` claiming due tasks from storage (or dispatching ID-only records to configured message brokers) |
-| `litestar queues run-consumer` | Broker Consumer Fleet | Runs a long-lived pull consumer for `--backend pubsub`, `sqs`, `rabbitmq`, or `kafka` |
+| `litestar queues run-consumer` | Broker Consumer Fleet | Runs a long-lived pull consumer for `--backend pubsub`, `sqs`, `rabbitmq`, or `kafka` (including secondary configs in `QueueConfig.execution_backends`) |
 | `litestar queues run-task` | Serverless One-Shot Job | Claims and executes a single task record by `--task-id` or `QUEUES_TASK_ID` (also runnable via `python -m litestar_queues.consumer`) |
 | `litestar queues run-maintenance` | Scheduled Maintenance Runner | Executes one finite, token-fenced `QueueMaintenanceService` pass |
 | `litestar queues status` | Operator Diagnostics | Displays queue record counts by status (`pending`, `scheduled`, `running`, `completed`, `failed`, `cancelled`, `expired`) plus `total` |
@@ -32,7 +32,7 @@ By default (`WorkerConfig.run_app_lifespan=True`), `litestar queues run`, `run-c
 
 ## Signal Handling & Graceful Shutdown Escalation
 
-Long-lived worker and broker consumer commands install deterministic POSIX signal handlers for `SIGTERM` and `SIGINT`:
+Long-lived worker and broker consumer commands install POSIX signal handlers for `SIGTERM` and `SIGINT`:
 
 1. **First Signal (`SIGTERM` or `SIGINT`)**: Initiates graceful shutdown. The worker stops claiming new records and waits up to `WorkerConfig.graceful_shutdown_timeout` (`30.0s`) for in-flight tasks to complete.
 2. **Post-Drain Cancellation**: Tasks still running after `graceful_shutdown_timeout` are cancelled and given `WorkerConfig.final_cancel_timeout` (`5.0s`) to exit `task_dependency_provider` scopes. If `WorkerConfig.requeue_on_shutdown=True`, interrupted tasks are returned to `pending` (up to `max_interruptions`).
@@ -40,7 +40,11 @@ Long-lived worker and broker consumer commands install deterministic POSIX signa
 
 ## Bootstrapping Without a Litestar App (`QUEUES_CONFIG_FACTORY`)
 
-In minimal worker or Cloud Run Job containers that do not import the full HTTP web application, set `QUEUES_CONFIG_FACTORY` to a `module:callable` returning a `QueueConfig` and `LITESTAR_QUEUES_TASK_MODULES` to a comma-separated list of task modules:
+The root `litestar_queues` package exports `TASK_ID_ENV` (`"QUEUES_TASK_ID"`) and `CONFIG_FACTORY_ENV` (`"QUEUES_CONFIG_FACTORY"`).
+
+When you run `litestar queues run-task` without `--config-factory` or `QUEUES_CONFIG_FACTORY`, it falls back to the loaded Litestar app on `ctx.obj`. If no app is present and no config factory is set, it exits with `TaskExitCode.MISSING_CONFIG_FACTORY` (`8`), or `TaskExitCode.MISSING_TASK_ID` (`2`) when no task ID is provided.
+
+In minimal worker or Cloud Run Job containers that do not import the web app, run `python -m litestar_queues.consumer`. It uses stdlib `argparse` with no Click dependency and accepts `--task-id`, `--config-factory`, and comma-separated `--task-modules`:
 
 ```bash
 export QUEUES_CONFIG_FACTORY="my_app.queues:build_queue_config"

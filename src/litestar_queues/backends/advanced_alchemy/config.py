@@ -1,6 +1,6 @@
 """Advanced Alchemy backend configuration."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar
 
 from litestar_queues.backends.advanced_alchemy.models import (
@@ -17,22 +17,6 @@ if TYPE_CHECKING:
 __all__ = ("SQLAlchemyBackendConfig",)
 
 
-def _default_model_class() -> "type[object]":
-    return QueueTaskModel
-
-
-def _default_event_history_model_class() -> "type[object]":
-    return QueueEventHistoryModel
-
-
-def _default_maintenance_model_class() -> "type[object]":
-    return QueueMaintenanceModel
-
-
-def _default_task_reservation_model_class() -> "type[object]":
-    return QueueTaskReservationModel
-
-
 @dataclass(slots=True)
 class SQLAlchemyBackendConfig:
     """Configuration values for the SQLAlchemy queue backend."""
@@ -41,22 +25,22 @@ class SQLAlchemyBackendConfig:
     """Registered queue storage backend identifier (``"advanced-alchemy"``)."""
 
     sqlalchemy_config: "SQLAlchemyAsyncConfig | None" = None
-    """Advanced Alchemy async configuration; ``None`` requires an explicit session maker."""
+    """Advanced Alchemy async configuration; required by ``SQLAlchemyBackend``."""
 
     heartbeat_session_maker: "async_sessionmaker[AsyncSession] | None" = None
     """Dedicated heartbeat session factory; ``None`` reuses the configured database path."""
 
-    model_class: "type[object] | None" = field(default_factory=_default_model_class)
-    """Queue-task ORM model; ``None`` disables package-managed task persistence."""
+    model_class: "type[object] | None" = QueueTaskModel
+    """Queue-task ORM model class; required (passing ``None`` raises ``QueueConfigurationError``)."""
 
-    event_history_model_class: "type[object] | None" = field(default_factory=_default_event_history_model_class)
-    """Task-event history ORM model; ``None`` disables history support."""
+    event_history_model_class: "type[object] | None" = QueueEventHistoryModel
+    """Task-event history ORM model class; required (passing ``None`` raises ``QueueConfigurationError``)."""
 
-    maintenance_model_class: "type[object] | None" = field(default_factory=_default_maintenance_model_class)
-    """Maintenance coordination ORM model; ``None`` disables maintenance support."""
+    maintenance_model_class: "type[object] | None" = QueueMaintenanceModel
+    """Maintenance coordination ORM model class; required (passing ``None`` raises ``QueueConfigurationError``)."""
 
-    task_reservation_model_class: "type[object] | None" = field(default_factory=_default_task_reservation_model_class)
-    """Permanent task-reservation ORM model; ``None`` disables durable reservations."""
+    task_reservation_model_class: "type[object] | None" = QueueTaskReservationModel
+    """Permanent task-reservation ORM model class; required (passing ``None`` raises ``QueueConfigurationError``)."""
 
     worker_wakeups: "bool" = False
     """Whether workers listen for database wakeup hints between polling passes."""

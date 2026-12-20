@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass, field
 from math import isfinite
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, cast
 
 from litestar_queues.events._log_records import event_entity_key, event_log_record_sort_key
 from litestar_queues.events._typing import OffsetPagination
@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     from datetime import datetime
 
     from litestar_queues.events.history import QueueEventLogRecord
+    from litestar_queues.events.models import QueueEventEntityRef
 
 __all__ = (
     "EVENT_LEVEL_RANKS",
@@ -89,8 +90,8 @@ class QueueEventQuery:
     scope_key: "str | None" = None
     """Optional adopter scope key equality filter."""
 
-    entity: "str | None" = None
-    """Optional canonical entity key equality filter."""
+    entity: "str | QueueEventEntityRef | None" = None
+    """Optional canonical entity key or entity reference equality filter."""
 
     level: "str | None" = None
     """Optional event severity level equality filter."""
@@ -114,7 +115,7 @@ class QueueEventQuery:
         """
         entity = self.entity
         if entity is not None and not isinstance(entity, str):
-            object.__setattr__(self, "entity", event_entity_key(entity))  # type: ignore[unreachable]
+            object.__setattr__(self, "entity", event_entity_key(entity))
         if self.order not in {"asc", "desc"}:
             msg = f"QueueEventQuery.order must be 'asc' or 'desc', got {self.order!r}."
             raise QueueConfigurationError(msg)
@@ -144,7 +145,7 @@ class QueueEventQuery:
             ("event_type", self.event_type),
             ("scope", self.scope),
             ("scope_key", self.scope_key),
-            ("entity", self.entity),
+            ("entity", cast("str | None", self.entity)),
             ("level", self.level),
         )
         return tuple((name, value) for name, value in pairs if value is not None)

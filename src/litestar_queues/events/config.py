@@ -1,7 +1,7 @@
 """Consolidated queue event configuration."""
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from litestar_queues.events.publisher import EventBufferConfig
 from litestar_queues.exceptions import QueueConfigurationError
@@ -55,8 +55,8 @@ class EventDeliveryConfig:
 class QueueEventsConfig:
     """Group queue event delivery, streaming, and history capabilities."""
 
-    channels: "ChannelsLike | None" = None
-    """Explicit shared Channels target; ``None`` permits app discovery only."""
+    channels: "ChannelsLike | Literal[False] | None" = None
+    """Explicit shared Channels target; ``None`` permits app discovery, and ``False`` disables auto-attaching."""
 
     delivery: "EventDeliveryConfig | None" = None
     """Live delivery configuration; ``None`` disables live publishing."""
@@ -68,9 +68,16 @@ class QueueEventsConfig:
     """Backend-owned event history; ``None`` disables persistence."""
 
     def __post_init__(self) -> "None":
-        """Reject empty and unused event groups."""
+        """Reject empty, conflicting, and unused event groups."""
+        channels: "object" = self.channels
+        if channels is True:
+            msg = "QueueEventsConfig.channels cannot be True; pass a Channels object, None, or False."
+            raise QueueConfigurationError(msg)
+        if self.channels is False and self.stream is not None:
+            msg = "QueueEventsConfig.channels cannot be False when stream is configured."
+            raise QueueConfigurationError(msg)
         if self.delivery is None and self.stream is None and self.history is None:
-            if self.channels is not None:
+            if self.channels is not None and self.channels is not False:
                 msg = "QueueEventsConfig.channels is unused without delivery or stream."
             else:
                 msg = "QueueEventsConfig requires at least one of delivery, stream, or history."

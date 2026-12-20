@@ -18,7 +18,7 @@ Every maintenance run evaluates bounded phases in the fixed `PHASE_ORDER`:
 | :--- | :--- | :--- | :--- | :--- |
 | 1 | `expire` | `expire_limit` (`1000`) | Always enabled | Transitions overdue `pending` and `scheduled` tasks whose `expires_at` has passed to `expired` |
 | 2 | `external` | `external_limit` (`100`) | Enabled when any configured execution backend has `is_external == True` | Repairs unfinished external dispatch reservations and reconciles running Cloud Tasks / Cloud Run Jobs / broker attempts |
-| 3 | `stale` | `stale_limit` (`100`) | `stale_after: float \| None = None` | Recovers `running` tasks whose `heartbeat_at` is older than `stale_after` seconds (requeuing or failing them according to retry policy) |
+| 3 | `stale` | `stale_limit` (`100`) | `stale_after: float \| None = None` | Recovers `running` tasks whose `heartbeat_at` is older than `stale_after` seconds (reports `"partial"` when `repair.limit_reached` is `True`) |
 | 4 | `schedules` | `schedules_limit` (`100`) | Enabled when `QueueConfig.initialize_schedules=True` and non-resident recurring `@task` schedules exist | Creates missing `scheduled:<task-name>` occurrences and repairs undispatched active occurrences; skips `ScheduleConfig(resident_only=True)` schedules |
 | 5 | `terminal` | `terminal_limit` (`1000`) | `terminal_retention: float \| None = None` | Deletes terminal task records (`completed`, `failed`, `cancelled`, `expired`) older than `terminal_retention` seconds without touching `TaskReservation` |
 | 6 | `events` | `event_limit` (`1000`) | `event_retention_rules: tuple[QueueEventRetentionRule, ...] = ()` | Deletes durable `QueueEventLogRecord` rows matching ordered `QueueEventRetentionRule` age policies |
@@ -29,7 +29,7 @@ Destructive cleanup and stale-recovery thresholds (`stale_after`, `terminal_rete
 
 ## Distributed Ownership & Coordination Storage
 
-Before running any phase, `QueueMaintenanceService` acquires a token-fenced distributed lease (`MAINTENANCE_NAME = "queue-maintenance"`) from the storage backend for `coordination_timeout` seconds (default `360.0s`).
+Before running any phase, `QueueMaintenanceService` acquires a token-fenced lease (`MAINTENANCE_NAME = "queue-maintenance"`) from the storage backend for `coordination_timeout` seconds (default `360.0s`). Re-acquiring with the same active `token` renews its TTL.
 
 - **Budget Invariant**: `coordination_timeout` must strictly exceed `time_budget` (default `300.0s`) so distributed ownership outlives the entire maintenance run; violating this raises `QueueConfigurationError`.
 - **Concurrent Invocations**: If another process already holds active maintenance ownership, `QueueMaintenanceService.run()` returns immediately with `outcome="already_running"` and `acquired=False`.
@@ -71,6 +71,22 @@ For serverless deployments where triggering an authenticated HTTP request from a
 The route mounts with `opt={"exclude_from_csrf": True, "exclude_from_auth": True}`. Pass `QueueMaintenanceConfig(opt={...})` to merge extra Litestar route metadata over those defaults.
 
 The HTTP endpoint returns `200 OK` for `"completed"`, `"partial"`, and `"already_running"`, and `503 Service Unavailable` for `"failed"`.
+
+### Reusing Cloud Tasks Route Settings
+
+Use `QueueMaintenanceConfig.from_cloud_tasks(cloud_tasks, ...)` to reuse route and OIDC settings from a `CloudTasksExecutionConfig`:
+
+```python
+from litestar_queues import QueueMaintenanceConfig
+
+maintenance = QueueMaintenanceConfig.from_cloud_tasks(
+    cloud_tasks_config,
+    stale_after=600.0,
+    terminal_retention=604_800.0,
+)
+```
+
+It copies `mount_route`, `verify_oidc`, `trust_platform_auth`, `oidc_audience`, `oidc_service_account_email`, and `opt` (when `opt` is not passed explicitly). Because `guards` defaults to `()`, pass `guards=` explicitly when your Cloud Tasks route relies only on custom guards.
 
 ## Recommended Scheduling Cadence & Launch Surfaces
 

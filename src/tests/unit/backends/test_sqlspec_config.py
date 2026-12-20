@@ -1,6 +1,8 @@
+import dataclasses
 import inspect
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast, get_args
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -14,6 +16,7 @@ from litestar_queues import QueueConfig, QueuePlugin
 from litestar_queues.backends.sqlspec import SQLSpecBackendConfig, SQLSpecQueueBackend, SQLSpecWorkerWakeupConfig
 from litestar_queues.backends.sqlspec import extension as sqlspec_extension
 from litestar_queues.backends.sqlspec import typing as sqlspec_typing
+from litestar_queues.backends.sqlspec.event_sink import SQLSpecQueueEventSink
 from litestar_queues.backends.sqlspec.extension import (
     DEFAULT_MAINTENANCE_COORDINATION_MODE,
     DEFAULT_MIGRATION_MODE,
@@ -26,6 +29,9 @@ from litestar_queues.backends.sqlspec.extension import (
     validate_maintenance_coordination,
     validate_migration_mode,
 )
+from litestar_queues.backends.sqlspec.schema import event_history_table_name_for, validate_positive_finite_float
+from litestar_queues.backends.sqlspec.stores.base import SQLSpecQueueStore, _adapter_name
+from litestar_queues.events import EventHistoryConfig, EventHistoryExtraColumn, QueueEventsConfig
 from litestar_queues.exceptions import QueueConfigurationError
 from litestar_queues.models import QueuedTaskRecord
 
@@ -1007,3 +1013,195 @@ def test_advisory_lock_accepts_asyncpg_config_subclass() -> None:
     settings = cast("dict[str, Any]", custom_config.extension_config[QUEUE_EXTENSION_NAME])
     assert settings["maintenance_coordination"] == "advisory_lock"
     assert "maintenance_table_name" not in settings
+
+
+@pytest.mark.parametrize("bad_value", [True, False, "10", float("nan"), float("inf"), float("-inf"), 0, -1.5])
+def test_sqlspec_positive_finite_float_validation(bad_value: Any) -> None:
+    """terminal_ttl, poll_interval, and extension terminal_ttl reject bool, non-number, non-finite, and <= 0."""
+    with pytest.raises(QueueConfigurationError):
+        SQLSpecBackendConfig(terminal_ttl=bad_value)
+    with pytest.raises(QueueConfigurationError):
+        SQLSpecWorkerWakeupConfig(poll_interval=bad_value)
+    spy = _SpySQLSpecConfig()
+    with pytest.raises(QueueConfigurationError):
+        configure_queue_migration_extension(cast("Any", spy), terminal_ttl=bad_value)
+
+
+@pytest.mark.parametrize("bad_flag", [1, 0, "true", None])
+def test_sqlspec_backend_config_rejects_non_bool_native_uuid_id(bad_flag: Any) -> None:
+    """native_uuid_id requires an explicit bool."""
+    with pytest.raises(QueueConfigurationError, match="native_uuid_id must be a bool"):
+        SQLSpecBackendConfig(native_uuid_id=bad_flag)
+
+
+@pytest.mark.parametrize("bad_store", [object, dict, "CustomStore", 123])
+def test_sqlspec_backend_config_rejects_invalid_queue_store_class(bad_store: Any) -> None:
+    """queue_store_class rejects non-types and types not subclassing SQLSpecQueueStore."""
+    with pytest.raises(QueueConfigurationError, match="SQLSpecQueueStore subclass"):
+        SQLSpecBackendConfig(queue_store_class=bad_store)
+
+
+def test_configure_migrations_inherits_event_log_extra_columns() -> None:
+    """configure_migrations inherits config.events.history.extra_columns when backend leaves them empty."""
+    extra = (EventHistoryExtraColumn(name="tenant_id", source="tenant_id", indexed=True),)
+    sqlspec_config = AiosqliteConfig(connection_config={"database": ":memory:"})
+    backend_config = SQLSpecBackendConfig(sqlspec_config=sqlspec_config)
+    queue_config = QueueConfig(
+        queue_backend=backend_config, events=QueueEventsConfig(history=EventHistoryConfig(extra_columns=extra))
+    )
+
+    backend_config.configure_migrations(queue_config)
+
+    settings = cast("dict[str, Any]", sqlspec_config.extension_config[QUEUE_EXTENSION_NAME])
+    assert settings["event_history_enabled"] is True
+    assert settings["event_history_extra_columns"] == ({"name": "tenant_id", "source": "tenant_id", "indexed": True},)
+
+
+def test_configure_migrations_rejects_multiple_registered_configs() -> None:
+    """configure_migrations raises mentioning sqlspec_config when multiple configs are registered."""
+    manager = SQLSpec()
+    manager.add_config(AiosqliteConfig(connection_config={"database": ":memory:"}))
+    manager.add_config(AiosqliteConfig(connection_config={"database": ":memory:"}))
+    backend_config = SQLSpecBackendConfig(sqlspec=manager)
+
+    with pytest.raises(QueueConfigurationError, match="sqlspec_config"):
+        backend_config.configure_migrations(QueueConfig(queue_backend=backend_config))
+
+
+def test_configure_migrations_preserves_prior_column_map_unless_explicit() -> None:
+    """Omitting column_map preserves prior extension column_map while explicit {} resets it."""
+    sqlspec_config = AiosqliteConfig(connection_config={"database": ":memory:"})
+    configure_queue_migration_extension(sqlspec_config, column_map={"dispatch_checked_at": "prior_scan"})
+
+    implicit = SQLSpecBackendConfig(sqlspec_config=sqlspec_config)
+    implicit.configure_migrations(QueueConfig(queue_backend=implicit))
+    implicit_settings = cast("dict[str, Any]", sqlspec_config.extension_config[QUEUE_EXTENSION_NAME])
+    assert implicit_settings["column_map"]["dispatch_checked_at"] == "prior_scan"
+
+    explicit_reset = SQLSpecBackendConfig(sqlspec_config=sqlspec_config, column_map={})
+    explicit_reset.configure_migrations(QueueConfig(queue_backend=explicit_reset))
+    reset_settings = cast("dict[str, Any]", sqlspec_config.extension_config[QUEUE_EXTENSION_NAME])
+    assert "dispatch_checked_at" not in reset_settings["column_map"]
+
+
+def test_configure_queue_migration_extension_clears_disabled_event_history() -> None:
+    """Disabling event_history_enabled clears previously stored event history settings."""
+    spy = _SpySQLSpecConfig()
+    configure_queue_migration_extension(cast("Any", spy), event_history_enabled=True, event_history_table_name="evts")
+    assert spy.extension_config[QUEUE_EXTENSION_NAME]["event_history_enabled"] is True
+
+    configure_queue_migration_extension(cast("Any", spy), event_history_enabled=False)
+    queue_settings = spy.extension_config[QUEUE_EXTENSION_NAME]
+    assert not queue_settings.get("event_history_enabled")
+    assert "event_history_table_name" not in queue_settings
+    assert "event_history_extra_columns" not in queue_settings
+
+
+@pytest.mark.parametrize("schema", [None, "app"])
+def test_event_history_table_name_for_bounds_long_names(schema: "str | None") -> None:
+    """event_history_table_name_for bounds derived names to 63 characters while keeping schema."""
+    base = "queue_task_" + "x" * 60
+    qualified = f"{schema}.{base}" if schema is not None else base
+    derived = event_history_table_name_for(qualified)
+    part = derived.rsplit(".", maxsplit=1)[-1]
+    assert len(part) <= 63
+    assert part.endswith("_event_history")
+    if schema is not None:
+        assert derived.startswith(f"{schema}.")
+
+
+@pytest.mark.anyio
+async def test_event_sink_close_isolates_channel_error_and_reports_sqlspec_config() -> None:
+    """SQLSpecQueueEventSink closes owned pools on channel failure and names sqlspec_config."""
+    error = RuntimeError("shutdown boom")
+    channel = SimpleNamespace(shutdown=AsyncMock(side_effect=error))
+    pool = SimpleNamespace(close_all_pools=AsyncMock())
+    sink = SQLSpecQueueEventSink(sqlspec=pool)
+    sink._channel = cast("Any", channel)
+    sink._owns_channel = True
+    sink._owns_sqlspec = True
+
+    with pytest.raises(RuntimeError, match="shutdown boom"):
+        await sink.close()
+
+    assert sink._channel is None
+    assert sink._sqlspec is None
+    pool.close_all_pools.assert_awaited_once()
+
+    multi_manager = SQLSpec()
+    multi_manager.add_config(AiosqliteConfig(connection_config={"database": ":memory:"}))
+    multi_manager.add_config(AiosqliteConfig(connection_config={"database": ":memory:"}))
+    multi_sink = SQLSpecQueueEventSink(sqlspec=multi_manager)
+    with pytest.raises(QueueConfigurationError, match="sqlspec_config"):
+        multi_sink._get_sqlspec_config()
+
+
+def test_column_map_replace_equality_and_runtime_inheritance() -> None:
+    """dataclasses.replace preserves unset column_map and backend inherits extension column_map."""
+    implicit = SQLSpecBackendConfig()
+    replaced = dataclasses.replace(implicit, manage_schema=False)
+    explicit_default = SQLSpecBackendConfig(column_map={})
+    assert implicit._column_map_explicit is False
+    assert replaced._column_map_explicit is False
+    assert explicit_default._column_map_explicit is True
+    assert implicit == explicit_default
+
+    sqlspec_config = AiosqliteConfig(
+        connection_config={"database": ":memory:"},
+        extension_config={QUEUE_EXTENSION_NAME: {"column_map": {"dispatch_checked_at": "ext_checked"}}},
+    )
+    backend = SQLSpecQueueBackend(backend_config=SQLSpecBackendConfig(sqlspec_config=sqlspec_config))
+    assert backend._get_store()._col("dispatch_checked_at") == "ext_checked"
+
+
+def test_configure_migrations_rejects_conflicting_extra_columns_and_preserves_flags() -> None:
+    """configure_migrations rejects conflicting extra_columns and preserves native_uuid_id and store class."""
+
+    class CustomStore(SQLSpecQueueStore):
+        __slots__ = ()
+
+    sqlspec_config = AiosqliteConfig(connection_config={"database": ":memory:"})
+    configure_queue_migration_extension(sqlspec_config, native_uuid_id=True, queue_store_class=CustomStore)
+    implicit = SQLSpecBackendConfig(sqlspec_config=sqlspec_config)
+    implicit.configure_migrations(QueueConfig(queue_backend=implicit))
+    settings = cast("dict[str, Any]", sqlspec_config.extension_config[QUEUE_EXTENSION_NAME])
+    assert settings["native_uuid_id"] is True
+    assert settings["queue_store_class"] is CustomStore
+
+    conflict_config = SQLSpecBackendConfig(
+        sqlspec_config=sqlspec_config,
+        event_history_extra_columns=(EventHistoryExtraColumn(name="tenant_id", source="tenant_id"),),
+    )
+    queue_config = QueueConfig(
+        queue_backend=conflict_config,
+        events=QueueEventsConfig(
+            history=EventHistoryConfig(extra_columns=(EventHistoryExtraColumn(name="org_id", source="org_id"),))
+        ),
+    )
+    with pytest.raises(QueueConfigurationError, match="extra_columns"):
+        conflict_config.configure_migrations(queue_config)
+
+
+def test_validate_positive_finite_float_rejects_overflow_int() -> None:
+    """Large integers that overflow float conversion raise QueueConfigurationError."""
+    with pytest.raises(QueueConfigurationError, match="finite number"):
+        validate_positive_finite_float(10**400, name="terminal_ttl")
+
+
+def test_config_cycle_handles_property_config() -> None:
+    """Adapter name resolution traverses @property _config and stops on cycles."""
+
+    class PropertyWrapper:
+        def __init__(self, inner: "Any") -> None:
+            self._inner = inner
+
+        @property
+        def _config(self) -> "Any":
+            return self._inner
+
+    cyclic = PropertyWrapper(None)
+    cyclic._inner = cyclic
+    assert _adapter_name(cyclic) == ""
+
+    wrapped = PropertyWrapper(AiosqliteConfig(connection_config={"database": ":memory:"}))
+    assert _adapter_name(wrapped) == "aiosqlite"

@@ -141,3 +141,74 @@ def test_queue_config_validates_the_stale_requeue_priority_policy() -> "None":
         QueueConfig(stale_requeue_priority="keep")  # type: ignore[arg-type]
     with pytest.raises(QueueConfigurationError, match=r"QueueConfig\.stale_requeue_priority"):
         QueueConfig(stale_requeue_priority=True)
+
+
+def test_cgroup_v2_max_skips_v1_quota_fallback(tmp_path: Path) -> None:
+    cpu_max = tmp_path / "cpu.max"
+    cpu_quota = tmp_path / "cpu.cfs_quota_us"
+    cpu_period = tmp_path / "cpu.cfs_period_us"
+    cpu_max.write_text("max 100000\n")
+    cpu_quota.write_text("200000\n")
+    cpu_period.write_text("100000\n")
+
+    assert config_module._cgroup_cpu_limit(cpu_max=cpu_max, cpu_quota=cpu_quota, cpu_period=cpu_period) is None  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize(
+    ("field_name", "value"),
+    [
+        ("batch_size", True),
+        ("poll_interval", float("nan")),
+        ("poll_interval", float("inf")),
+        ("poll_interval", True),
+        ("poll_backoff_max", float("inf")),
+        ("poll_backoff_max", False),
+        ("poll_backoff_multiplier", float("nan")),
+        ("poll_jitter", float("nan")),
+        ("heartbeat_jitter_fraction", float("inf")),
+        ("hard_exit_timeout", float("-inf")),
+        ("stale_after", True),
+        ("terminal_retention", float("nan")),
+        ("expiry_check_interval", float("nan")),
+        ("expiry_check_interval", False),
+        ("queue_concurrency", {"email": True}),
+    ],
+)
+def test_worker_config_rejects_booleans_and_non_finite_numbers(field_name: str, value: object) -> None:
+    with pytest.raises(QueueConfigurationError, match=rf"WorkerConfig\.{field_name}"):
+        WorkerConfig(**{field_name: value})  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("invalid", ["cloudrun", b"cloudrun"])
+def test_queue_config_rejects_bare_string_or_bytes_execution_backends(invalid: object) -> None:
+    with pytest.raises(QueueConfigurationError, match="execution_backends"):
+        QueueConfig(execution_backends=invalid)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("invalid", ["my_app.tasks", b"my_app.tasks", ("ok", 123)])
+def test_queue_config_rejects_invalid_task_modules(invalid: object) -> None:
+    with pytest.raises(QueueConfigurationError, match="task_modules"):
+        QueueConfig(task_modules=invalid)  # type: ignore[arg-type]
+
+
+def test_queue_config_normalizes_task_modules_and_validates_scalar_fields() -> None:
+    config = QueueConfig(task_modules=["pkg.a", "pkg.b"])
+    assert config.task_modules == ("pkg.a", "pkg.b")
+
+    with pytest.raises(QueueConfigurationError, match="must differ"):
+        QueueConfig(service_dependency_key="shared", events_dependency_key="shared")
+
+    with pytest.raises(QueueConfigurationError, match="decode_arguments"):
+        QueueConfig(decode_arguments="yes")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("invalid", [True, False, 1.5, 0, -10])
+def test_queue_config_rejects_invalid_max_argument_identity_bytes(invalid: object) -> None:
+    with pytest.raises(QueueConfigurationError, match="max_argument_identity_bytes"):
+        QueueConfig(max_argument_identity_bytes=invalid)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("invalid", [True, False, 1.5])
+def test_queue_config_rejects_non_int_sync_thread_pool_size(invalid: object) -> None:
+    with pytest.raises(QueueConfigurationError, match="sync_thread_pool_size"):
+        QueueConfig(sync_thread_pool_size=invalid)  # type: ignore[arg-type]

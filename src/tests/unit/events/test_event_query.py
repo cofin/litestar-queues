@@ -18,7 +18,7 @@ def test_default_query_is_unconstrained() -> "None":
 
 
 def test_entity_reference_is_canonicalized() -> "None":
-    query = QueueEventQuery(entity=QueueEventEntityRef(type="invoice", id="42"))  # type: ignore[arg-type]
+    query = QueueEventQuery(entity=QueueEventEntityRef(type="invoice", id="42"))
 
     assert query.entity == "invoice:42"
     assert query.filters() == (("entity", "invoice:42"),)

@@ -11,6 +11,7 @@ from sqlalchemy.exc import IntegrityError as SQLAlchemyIntegrityError
 
 from litestar_queues.events._history_buffer import _HistoryBuffer
 from litestar_queues.events._log_records import event_log_record_from_event
+from litestar_queues.events.history import validate_event_extra_filter
 from litestar_queues.events.query import QueueEventQuery
 from litestar_queues.events.typing import OffsetPagination
 
@@ -104,17 +105,14 @@ class AdvancedAlchemyQueueEventLog:
         self, query: "QueueEventQuery | None" = None, *, extra: "Mapping[str, str] | None" = None
     ) -> "OffsetPagination[QueueEventLogRecord]":
         """Query durable event history records."""
+        resolved_extra = validate_event_extra_filter(extra, self._config.extra_columns)
         query = query or QueueEventQuery()
 
         await self.flush_events()
         async with self._service_factory() as service:
-            total, items = await service.query_events(query)
-
-            page_items = items[: query.limit] if query.limit else items
-
-            return OffsetPagination(
-                items=page_items, total=total, offset=query.offset, limit=query.limit or len(page_items) or 1
-            )
+            total, items = await service.query_events(query, extra=resolved_extra or None)
+            limit = total if query.limit is None else query.limit
+            return OffsetPagination(items=items, total=total, offset=query.offset, limit=limit)
 
     async def summarize_stages(self, query: "QueueEventQuery | None" = None) -> "list[QueueEventStageSummary]":
         """Return per-stage event history aggregates."""

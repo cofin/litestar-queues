@@ -5,6 +5,9 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from litestar_queues import get_task_registry, load_task_modules
+from litestar_queues.task import clear_task_registry
+
 if TYPE_CHECKING:
     from pathlib import Path
 
@@ -140,6 +143,33 @@ def test_load_task_modules_raises_when_child_package_import_fails(
 
     with pytest.raises(ModuleNotFoundError, match=f"{package_name}.domain"):
         load_task_modules((package_name,))
+
+
+def test_load_task_modules_force_reload_reloads_subpackage_init(
+    tmp_path: "Path", monkeypatch: "pytest.MonkeyPatch"
+) -> "None":
+    """``force_reload=True`` reloads subpackage ``__init__.py`` modules."""
+    package_root = tmp_path / "reload_subpkg"
+    subpkg = package_root / "sub"
+    subpkg.mkdir(parents=True)
+    (package_root / "__init__.py").write_text("")
+    (subpkg / "__init__.py").write_text(
+        "from litestar_queues import task\n\n@task('reload.sub.init')\nasync def init_task(): return 'ok'\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    try:
+        load_task_modules(("reload_subpkg",))
+        assert "reload.sub.init" in get_task_registry()
+
+        clear_task_registry()
+        assert "reload.sub.init" not in get_task_registry()
+
+        load_task_modules(("reload_subpkg",), force_reload=True)
+        assert "reload.sub.init" in get_task_registry()
+    finally:
+        for module_name in ("reload_subpkg.sub", "reload_subpkg"):
+            sys.modules.pop(module_name, None)
 
 
 def _drop_fixture_modules() -> "None":

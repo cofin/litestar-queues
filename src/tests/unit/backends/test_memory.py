@@ -1050,3 +1050,90 @@ async def test_memory_backend_threaded_heartbeater_empty_and_unused_close() -> "
 
     assert result.touched_task_ids == set()
     assert result.missed_task_ids == set()
+
+
+class _CountingThreadLock:
+    def __init__(self) -> "None":
+        self.entries = 0
+        self._lock = threading.Lock()
+
+    def __enter__(self) -> "bool":
+        self.entries += 1
+        return self._lock.__enter__()
+
+    def __exit__(self, exc_type: object, exc: object, traceback: object) -> "None":
+        self._lock.release()
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        "interrupt_task",
+        "cancel_tasks",
+        "claim_task_with_expired",
+        "claim_many_with_expired",
+        "cleanup_terminal",
+        "clear",
+    ],
+)
+async def test_memory_backend_mutations_acquire_heartbeat_thread_lock(operation: "str") -> "None":
+    backend = InMemoryQueueBackend()
+    record = await backend.enqueue("tasks.locked")
+    thread_lock = _CountingThreadLock()
+    backend._heartbeat_thread_lock = cast("Any", thread_lock)
+
+    if operation == "interrupt_task":
+        await backend.interrupt_task(record.id, expected_retry_count=0, worker_id="w1", queued_at=datetime.now(UTC))
+    elif operation == "cancel_tasks":
+        await backend.cancel_tasks(task_name="tasks.locked")
+    elif operation == "claim_task_with_expired":
+        await backend.claim_task_with_expired(record.id)
+    elif operation == "claim_many_with_expired":
+        await backend.claim_many_with_expired(limit=1)
+    elif operation == "cleanup_terminal":
+        await backend.cleanup_terminal(datetime.now(UTC))
+    else:
+        await backend.clear()
+
+    assert thread_lock.entries == 1
+
+
+async def test_memory_backend_event_log_enforces_duplicate_event_immutability() -> "None":
+    event_log_config = EventHistoryConfig(memory_capacity=2)
+    backend = InMemoryQueueBackend()
+    event_log = backend.get_event_log(event_log_config)
+    assert event_log is not None
+    occurred = datetime(2026, 1, 1, tzinfo=UTC)
+    first = QueueEvent(id="evt-1", type="task.log", scope="task", message="same", occurred_at=occurred)
+    second = QueueEvent(id="evt-2", type="task.log", scope="task", message="other", occurred_at=occurred)
+
+    await event_log.publish_event(first)
+    await event_log.publish_event(second)
+    await event_log.publish_event(
+        QueueEvent(id="evt-1", type="task.log", scope="task", message="same", occurred_at=occurred)
+    )
+
+    items = (await event_log.query_events()).items
+    assert [item.event_id for item in items] == ["evt-1", "evt-2"]
+
+    with pytest.raises(QueueConfigurationError, match="Conflicting immutable queue event history record"):
+        await event_log.publish_event(
+            QueueEvent(id="evt-1", type="task.log", scope="task", message="changed", occurred_at=occurred)
+        )
+
+
+async def test_memory_backend_null_heartbeats_skips_missing_and_mismatched_ids() -> "None":
+    backend = InMemoryQueueBackend()
+    record = await backend.enqueue("tasks.beat")
+    claimed = await backend.claim_task(record.id)
+    assert claimed is not None
+
+    await backend.null_heartbeats([uuid4(), record.id], expected_retry_count=claimed.retry_count + 1)
+    stored = await backend.get_task(record.id)
+    assert stored is not None
+    assert stored.heartbeat_at is not None
+
+    await backend.null_heartbeats([uuid4(), record.id], expected_retry_count=claimed.retry_count)
+    stored = await backend.get_task(record.id)
+    assert stored is not None
+    assert stored.heartbeat_at is None

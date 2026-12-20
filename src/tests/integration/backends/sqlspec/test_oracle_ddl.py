@@ -16,7 +16,11 @@ from sqlspec.migrations import SchemaTarget
 
 from litestar_queues.backends.sqlspec.extension import QUEUE_EXTENSION_NAME
 from litestar_queues.backends.sqlspec.stores import create_queue_store
-from litestar_queues.backends.sqlspec.stores.oracledb import OracledbAsyncQueueStore, OracledbSyncQueueStore
+from litestar_queues.backends.sqlspec.stores.oracledb import (
+    OracledbAsyncQueueStore,
+    OracledbSyncQueueStore,
+    _deserialize_oracle_json,
+)
 from litestar_queues.exceptions import QueueConfigurationError
 
 
@@ -195,7 +199,8 @@ def test_sqlspec_backend_oracledb_native_json_preserves_scalar_string_results() 
     )
 
     assert store.deserialize_json("result_json", "123") == "123"
-    assert store.deserialize_json("result_json", '"123"') == "123"
+    assert store.deserialize_json("result_json", '"123"') == '"123"'
+    assert store.deserialize_json("result_json", '{"ok":true}') == '{"ok":true}'
     assert store.deserialize_json("kwargs_json", '{"ok":true}') == {"ok": True}
 
 
@@ -381,6 +386,51 @@ async def test_explicit_json_storage_override_skips_driver_probe(
 
     assert driver.calls == 0
     assert f"task_args {expected_column_type} NOT NULL" in store.create_table_statement()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_prepare_schema_prefers_existing_blob_column_over_native_json_version(is_async: "bool") -> "None":
+    """Existing BLOB columns stay BLOB_JSON even when the Oracle server reports 21c+ native JSON."""
+
+    class ColumnProbeDriver:
+        def __init__(self) -> "None":
+            self.version_calls = 0
+            self.data_dictionary = SimpleNamespace(
+                get_columns=self._get_columns_async if is_async else self._get_columns_sync,
+                get_version=self._get_version_async if is_async else self._get_version_sync,
+            )
+
+        def _get_columns_sync(self, _driver: "object", *, table: "str", schema: "str | None") -> "list[dict[str, str]]":
+            assert table == "queue_tasks"
+            assert schema == "app"
+            return [{"column_name": "TASK_ARGS", "data_type": "BLOB"}]
+
+        async def _get_columns_async(
+            self, _driver: "object", *, table: "str", schema: "str | None"
+        ) -> "list[dict[str, str]]":
+            return self._get_columns_sync(_driver, table=table, schema=schema)
+
+        def _get_version_sync(self, _driver: "object") -> "FakeOracleVersionInfo":
+            self.version_calls += 1
+            return FakeOracleVersionInfo(native_json=True)
+
+        async def _get_version_async(self, _driver: "object") -> "FakeOracleVersionInfo":
+            return self._get_version_sync(_driver)
+
+    config = _fake_oracle_config(config_type_name="OracleAsyncConfig" if is_async else "OracleSyncConfig")
+    store = create_queue_store(config, table_name="app.queue_tasks")
+    driver = ColumnProbeDriver()
+    if is_async:
+        await store.prepare_schema_async(driver)
+    else:
+        store.prepare_schema_sync(driver)
+
+    assert driver.version_calls == 0
+    assert isinstance(store.serialize_json("args_json", [1]), bytes)
+    assert _deserialize_oracle_json(42) == 42
+    assert _deserialize_oracle_json(3.5) == 3.5
+    assert _deserialize_oracle_json(True) is True
 
 
 def test_oracle_create_table_and_companion_indexes_split() -> "None":

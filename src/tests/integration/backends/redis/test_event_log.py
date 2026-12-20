@@ -192,30 +192,30 @@ async def test_redis_duplicate_preserves_first_record(redis_backend: RedisQueueB
 
 
 async def _assert_partial_history_replay(
-    backend: Any, monkeypatch: pytest.MonkeyPatch, pipeline: bool, returned_errors: bool = False
+    backend: Any, monkeypatch: pytest.MonkeyPatch, *, returned_errors: bool = False
 ) -> None:
-    import litestar_queues.backends.redis.event_log as history_module
-
     log = backend.get_event_log(EventHistoryConfig(batch_size=1, flush_interval=60, strict=True))
     client = await backend._get_client()
     event = _event("partial-history", detail={"nested": {"stable": True}})
     broken_key = backend._event_log_task_key(event.task_id)
     await client.set(broken_key, "controlled wrong index type")
-    if not pipeline:
-        monkeypatch.setattr(history_module, "_create_pipeline", lambda _client: None)
-    elif returned_errors:
+    if returned_errors:
+        original_pipeline = client.pipeline
 
         class ReturnedErrorsPipeline:
             def __init__(self) -> None:
-                self.pipeline = client.pipeline(transaction=False)
+                self.pipeline = original_pipeline(transaction=False)
 
             def __getattr__(self, name: str) -> Any:
                 return getattr(self.pipeline, name)
 
-            async def execute(self) -> Any:
+            async def execute(self, raise_on_error: bool = True) -> Any:
                 return await self.pipeline.execute(raise_on_error=False)
 
-        monkeypatch.setattr(history_module, "_create_pipeline", lambda _client: ReturnedErrorsPipeline())
+        def _make_pipeline(transaction: bool = False) -> ReturnedErrorsPipeline:
+            return ReturnedErrorsPipeline()
+
+        monkeypatch.setattr(client, "pipeline", _make_pipeline)
     released = []
 
     async def release() -> None:
@@ -238,11 +238,8 @@ async def _assert_partial_history_replay(
         await client.delete(broken_key)
 
 
-@pytest.mark.parametrize("pipeline", [False, True])
-async def test_redis_partial_history_replay(
-    redis_backend: RedisQueueBackend, monkeypatch: pytest.MonkeyPatch, pipeline: bool
-) -> None:
-    await _assert_partial_history_replay(redis_backend, monkeypatch, pipeline)
+async def test_redis_partial_history_replay(redis_backend: RedisQueueBackend, monkeypatch: pytest.MonkeyPatch) -> None:
+    await _assert_partial_history_replay(redis_backend, monkeypatch)
 
 
 async def _assert_concurrent_history_initializers(backend: Any, conflict: bool) -> None:
@@ -324,7 +321,7 @@ async def test_redis_history_failed_close_reopens(
 async def test_redis_returned_pipeline_error_retains_history(
     redis_backend: RedisQueueBackend, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    await _assert_partial_history_replay(redis_backend, monkeypatch, True, returned_errors=True)
+    await _assert_partial_history_replay(redis_backend, monkeypatch, returned_errors=True)
 
 
 async def _assert_conflicting_replay_repairs_stored_indices(backend: Any) -> None:

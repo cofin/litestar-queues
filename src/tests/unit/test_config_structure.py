@@ -24,13 +24,9 @@ _DIRECTIVE_COMMENT_RE = re.compile(
 _APPROVED_NESTED_IMPORTS = {
     "_cli.py": {"litestar.cli._utils", "litestar_queues.worker.runtime"},
     "worker/supervisor.py": {"litestar.cli._utils", "litestar_queues.plugin", "multiprocessing.connection"},
-    "backends/advanced_alchemy/event_log.py": {"litestar.pagination", "litestar_queues.events"},
-    "backends/advanced_alchemy/service.py": {"litestar_queues.events", "litestar_queues.exceptions"},
     "backends/redis/backend.py": {"redis"},
-    "backends/redis/event_log.py": {"litestar_queues.events.history", "litestar_queues.events.query"},
-    "backends/sqlspec/backend.py": {"duckdb", "sqlspec.adapters.aiosqlite"},
+    "backends/sqlspec/backend.py": {"sqlspec.adapters.aiosqlite"},
     "backends/sqlspec/config.py": {"litestar_queues.backends.sqlspec.backend"},
-    "backends/sqlspec/event_log.py": {"litestar_queues.events.query", "litestar_queues.events.typing"},
     "backends/sqlspec/event_sink.py": {"sqlspec", "sqlspec.adapters.aiosqlite"},
     "backends/sqlspec/maintenance.py": {"litestar_queues.backends.sqlspec.stores.spanner"},
     "backends/sqlspec/reservation.py": {"litestar_queues.backends.sqlspec.stores.spanner"},
@@ -44,7 +40,6 @@ _APPROVED_NESTED_IMPORTS = {
         "litestar_queues.service",
     },
     "events/__init__.py": {"litestar_queues.events.channels_sink"},
-    "execution/__init__.py": {"litestar_queues.execution"},
     "execution/cloudtasks/oidc.py": {"google.auth.transport.requests", "google.oauth2.id_token"},
     "plugin.py": {
         "litestar_queues._cli",
@@ -56,11 +51,7 @@ _APPROVED_NESTED_IMPORTS = {
         "litestar_queues.worker",
         "litestar_queues.worker.invocation",
     },
-    "service.py": {
-        "litestar_queues.backends.base",
-        "litestar_queues.execution.cloudtasks",
-        "litestar_queues.observability",
-    },
+    "service.py": {"litestar_queues.execution.cloudtasks", "litestar_queues.observability"},
     "task.py": {"litestar_queues.config", "litestar_queues.service"},
 }
 
@@ -278,18 +269,19 @@ def test_queue_config_rejects_resolver_and_provider_together() -> "None":
     assert QueueConfig(task_dependency_provider=provider).task_dependency_resolver is None
 
 
-_MIN_FLOOR_RE = re.compile(r"^([a-z0-9-]+)(?:\[[^\]]+\])?\s*>=\s*(\d+)\.(\d+)(?:\.(\d+))?(?:b(\d+))?\b")
+_MIN_FLOOR_RE = re.compile(r"^([a-z0-9-]+)(?:\[[^\]]+\])?\s*>=\s*(\d+)\.(\d+)(?:\.(\d+))?(?:(a|b|rc)(\d+))?\b")
+_PRERELEASE_RANK: dict[str | None, int] = {"a": 0, "b": 1, "rc": 2, None: 3}
 
 
 @pytest.mark.parametrize(
     ("package", "min_floor", "section_kind", "section_key"),
     [
-        ("sqlspec", (0, 72, 2, 1, 0), "optional", "sqlspec"),
-        ("sqlspec", (0, 72, 2, 1, 0), "group", "benchmark-backends"),
-        ("sqlspec", (0, 72, 2, 1, 0), "group", "test-adapters"),
-        ("advanced-alchemy", (1, 13, 0, 0, 2), "optional", "advanced-alchemy"),
-        ("advanced-alchemy", (1, 13, 0, 0, 2), "group", "benchmark-backends"),
-        ("advanced-alchemy", (1, 13, 0, 0, 2), "group", "test-adapters"),
+        ("sqlspec", (0, 72, 2, 3, 0), "optional", "sqlspec"),
+        ("sqlspec", (0, 72, 2, 3, 0), "group", "benchmark-backends"),
+        ("sqlspec", (0, 72, 2, 3, 0), "group", "test-adapters"),
+        ("advanced-alchemy", (1, 13, 0, 2, 1), "optional", "advanced-alchemy"),
+        ("advanced-alchemy", (1, 13, 0, 2, 1), "group", "benchmark-backends"),
+        ("advanced-alchemy", (1, 13, 0, 2, 1), "group", "test-adapters"),
     ],
 )
 def test_pyproject_declares_minimum_dependency_floor(
@@ -310,8 +302,8 @@ def test_pyproject_declares_minimum_dependency_floor(
             int(match.group(2)),
             int(match.group(3)),
             int(match.group(4) or 0),
-            0 if match.group(5) is not None else 1,
-            int(match.group(5) or 0),
+            _PRERELEASE_RANK[match.group(5)],
+            int(match.group(6) or 0),
         )
         for spec in specs
         if (match := _MIN_FLOOR_RE.match(spec)) is not None and match.group(1) == package

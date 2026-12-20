@@ -3,9 +3,8 @@
 from datetime import datetime  # noqa: TC003
 from typing import Any, Protocol, TypeAlias, cast
 
-from advanced_alchemy.types import JsonB
+from advanced_alchemy.types import DateTimeUTC, JsonB
 from sqlalchemy import DateTime, Float, Index, Integer, String, Text
-from sqlalchemy.dialects import mysql, oracle
 from sqlalchemy.orm import Mapped, declared_attr, mapped_column
 from sqlalchemy.schema import conv
 
@@ -156,13 +155,7 @@ class QueueTaskModelMixin:
     @declared_attr
     def dispatch_checked_at(cls) -> "Mapped[datetime | None]":
         """UTC timestamp when external dispatch repair last inspected the task."""
-        return mapped_column(
-            DateTime(timezone=True)
-            .with_variant(mysql.DATETIME(fsp=6), "mysql", "mariadb")
-            .with_variant(oracle.TIMESTAMP(timezone=True), "oracle"),
-            default=None,
-            nullable=True,
-        )
+        return mapped_column(DateTimeUTC(fsp=6), default=None, nullable=True)
 
     @declared_attr
     def result_json(cls) -> "Mapped[JSONValue]":
@@ -348,7 +341,7 @@ class QueueMaintenanceModelMixin:
     @declared_attr
     def expires_at(cls) -> "Mapped[datetime]":
         """UTC timestamp when the maintenance lease expires."""
-        return mapped_column(DateTime(timezone=True), nullable=False)
+        return mapped_column(DateTimeUTC(fsp=6), nullable=False)
 
 
 class QueueTaskReservationModelMixin:

@@ -6,7 +6,7 @@ part of the namespace so a future canonical change never silently collides with
 an older key, and changing a task's ``unique_until`` never rehashes its identity.
 
 Only ``unique_by="arguments"`` inspects call arguments. It binds the callable's
-cached :class:`inspect.Signature`, applies defaults, strips the injected
+cached ``inspect.Signature``, applies defaults, strips the injected
 ``_task_context``, encodes ``{task, arguments, version}`` once as sorted, compact,
 strict JSON, reuses those bytes for the optional payload-size guard and the
 SHA-256 digest, then releases them. Pickle and ``repr()`` are never used, and no
@@ -58,13 +58,13 @@ def _encode(payload: "Any") -> "bytes":
     """
     try:
         text = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+        return text.encode("utf-8")
     except (TypeError, ValueError) as exc:
         msg = (
             "Task arguments are not representable as canonical JSON identity material; "
             "supply an explicit key or pass JSON-compatible, finite arguments."
         )
         raise TaskIdentityError(msg) from exc
-    return text.encode("utf-8")
 
 
 def task_identity(task_name: "str") -> "str":
@@ -112,11 +112,31 @@ def arguments_identity(
 
 
 def _bound_arguments(signature: "Signature", args: "tuple[Any, ...]", kwargs: "Mapping[str, Any]") -> "dict[str, Any]":
-    bound = signature.bind(*args, **dict(kwargs))
+    bind_signature = signature
+    context_param = signature.parameters.get(_TASK_CONTEXT_KEY)
+    if (
+        context_param is not None
+        and _TASK_CONTEXT_KEY not in kwargs
+        and context_param.default is Parameter.empty
+        and context_param.kind in (Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY)
+    ):
+        reaches_context = False
+        if context_param.kind is Parameter.POSITIONAL_OR_KEYWORD:
+            positional_index = 0
+            for name, param in signature.parameters.items():
+                if name == _TASK_CONTEXT_KEY:
+                    break
+                if param.kind in (Parameter.POSITIONAL_ONLY, Parameter.POSITIONAL_OR_KEYWORD):
+                    positional_index += 1
+            reaches_context = len(args) > positional_index
+        if not reaches_context:
+            remaining_params = [param for name, param in signature.parameters.items() if name != _TASK_CONTEXT_KEY]
+            bind_signature = signature.replace(parameters=remaining_params)
+    bound = bind_signature.bind(*args, **kwargs)
     bound.apply_defaults()
     arguments = dict(bound.arguments)
     arguments.pop(_TASK_CONTEXT_KEY, None)
-    for name, parameter in signature.parameters.items():
+    for name, parameter in bind_signature.parameters.items():
         if parameter.kind is Parameter.VAR_KEYWORD and name in arguments:
             var_keyword = dict(arguments[name])
             var_keyword.pop(_TASK_CONTEXT_KEY, None)

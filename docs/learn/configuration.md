@@ -4,7 +4,7 @@
 
 ## Configuration Hierarchy
 
-`QueueConfig` composes five specialized sub-configurations:
+`QueueConfig` composes sub-configurations for storage, execution, workers, maintenance, events, and observability:
 
 | Section | Field on `QueueConfig` | Configuration Type | Responsibility |
 | :--- | :--- | :--- | :--- |
@@ -12,8 +12,12 @@
 | **Execution Transport** | `execution_backend` / `execution_backends` | `str \| ExecutionBackendConfigProtocol` | How tasks are triggered (`"local"`, `"immediate"`, Cloud Tasks, Cloud Run Jobs, Pub/Sub, SQS, RabbitMQ, Kafka) |
 | **Worker Runtime** | `worker` | [`WorkerConfig`](workers.md) | Placement (`"server"`, `"asgi"`, `"external"`), concurrency, adaptive polling, heartbeats, stale recovery, and terminal cleanup |
 | **Maintenance** | `maintenance` | [`QueueMaintenanceConfig`](../execution/maintenance.md) | Distributed lease coordination, operation selection, and signed HTTP maintenance endpoint mounting |
-| **Events & Streams** | `events` | [`QueueEventsConfig`](../events/index.md) | Live SSE/WebSocket stream routes, durable event history retention, and ring buffer tuning |
+| **Events & Streams** | `events` | [`QueueEventsConfig`](../events/index.md) | Live SSE and WebSocket stream routes, durable event history retention, and ring buffer tuning |
 | **Observability** | `observability` | [`ObservabilityConfig`](../events/observability.md) | OpenTelemetry tracing, Prometheus metrics, and SQLCommenter attribution (`enable_otel`, `enable_prometheus`, `enable_sqlcommenter`) |
+
+When `worker` is omitted, `QueueConfig` chooses `"external"` for `"immediate"` and self-scheduling execution backends (`cloudtasks` and `cloudrun` when `schedules_on_enqueue` is enabled), `"asgi"` for `queue_backend="memory"`, and `"server"` otherwise. Passing `worker=WorkerConfig(...)` explicitly keeps all placement validation checks active.
+
+`task_modules` accepts any `Sequence[str]` (normalized to a `tuple`) and rejects bare `str` or `bytes` values. Set `decode_arguments=True` to opt in to converting stored JSON arguments into annotated task parameter types via `msgspec.convert(..., strict=False, str_keys=True)`.
 
 ## Complete Production Configuration Example
 
@@ -76,6 +80,8 @@ An application can combine local workers with one or more external execution tra
 - `execution_backend` defines the default transport used when a `@task` or `enqueue()` call does not specify `execution_backend=...`.
 - `execution_backends` registers additional named or typed execution backend configurations (such as `CloudTasksExecutionConfig` and `CloudRunExecutionConfig`) so individual tasks can route to serverless transports via `@task(..., execution_backend="cloudrun", execution_profile="heavy-gpu")`.
 
+When constructing a `QueueService` directly in scripts or tests, pass `QueueService(config, execution_backends={"cloudrun": backend})` to inject pre-built execution backend instances. Use `async with config.provide_service(bind_default=True) as service:` to open and close a service while temporarily binding it as the default service and restoring the previous default on exit.
+
 See [Execution Transports Overview](../execution/index.md) for multi-transport routing examples.
 
 ## At-Rest Payload Sealing
@@ -85,6 +91,8 @@ Configure `QueueConfig.payload_protector` with a [`TaskPayloadProtector`](../ref
 --8<-- "tools/docs/includes/diagram-payload-protection.html"
 
 ```python
+import base64
+import json
 from typing import Any
 
 from litestar_queues import QueueConfig
@@ -92,10 +100,14 @@ from litestar_queues import QueueConfig
 
 class FernetPayloadProtector:
     def seal(self, task_name: str, kwargs: dict[str, Any]) -> dict[str, Any]:
-        return {"sealed": f"{task_name}:{kwargs!r}"}
+        token = base64.b64encode(json.dumps(kwargs).encode()).decode()
+        return {"sealed": token}
 
     def unseal(self, task_name: str, kwargs: dict[str, Any]) -> dict[str, Any]:
-        return kwargs
+        token = kwargs.get("sealed")
+        if not isinstance(token, str):
+            return kwargs
+        return json.loads(base64.b64decode(token.encode()).decode())
 
 
 config = QueueConfig(queue_backend="memory", payload_protector=FernetPayloadProtector())
@@ -103,6 +115,8 @@ config = QueueConfig(queue_backend="memory", payload_protector=FernetPayloadProt
 
 `TaskPayloadProtector.seal(task_name, kwargs)` and `TaskPayloadProtector.unseal(task_name, kwargs)` accept either synchronous functions or coroutines and follow these boundaries:
 
+- **Keyword Arguments Only**: `payload_protector` seals and unseals keyword arguments (`kwargs`), not positional `args`. Pass sensitive values as keyword arguments so they are protected at rest.
+- **Stored-Value Matching**: `BaseQueueBackend.cancel_tasks(kwargs=...)` matches against stored (sealed) `kwargs` values in storage, not unsealed plaintext.
 - **Deduplication Before Sealing**: `seal()` runs after `unique_by="arguments"` identity hashing, so argument-based deduplication hashes plaintext values without storing plaintext in the queue record.
 - **No Caller Mutation**: Caller `kwargs` dictionaries are copied before sealing and never mutated in place.
 - **Sealed Inspection**: `QueueService.get_task()` and `QueueService.list_tasks()` return records with their sealed at-rest `kwargs`.

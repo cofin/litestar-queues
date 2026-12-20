@@ -138,10 +138,10 @@ build:                                              ## Build the project
 release: setup-env                                 ## Bump version and create release artifacts
 	@echo "${INFO} Preparing for release... 📦"
 	@make docs
-	@make clean
-	@make build
 	@uv run bump-my-version bump $(bump)
 	@uv lock --upgrade-package litestar-queues >/dev/null 2>&1
+	@make clean
+	@make build
 	@echo "${OK} Release complete 📦"
 
 # =============================================================================

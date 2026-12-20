@@ -16,7 +16,6 @@ alternative Litestar run-command plugins all insert legitimate intermediate
 processes.
 """
 
-import json
 import logging
 import os
 import secrets
@@ -28,6 +27,9 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
+
+from litestar.exceptions import SerializationException
+from litestar.serialization import decode_json, encode_json
 
 from litestar_queues.exceptions import QueueConfigurationError
 from litestar_queues.namespace import QueueNamespace
@@ -160,10 +162,10 @@ def server_context(namespace: "QueueNamespace | None" = None) -> "Generator[str]
     except OSError:
         runtime_logger.debug("Could not restrict the private queue server marker directory permissions.")
     marker = directory / _MARKER_NAME
-    document = json.dumps({"version": MARKER_VERSION, "owner_pid": os.getpid(), "nonce": nonce})
+    document = encode_json({"version": MARKER_VERSION, "owner_pid": os.getpid(), "nonce": nonce})
     try:
         descriptor = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, _FILE_MODE)
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        with os.fdopen(descriptor, "wb") as handle:
             handle.write(document)
     except BaseException:
         _remove(directory, marker, runtime_logger=runtime_logger)
@@ -190,8 +192,8 @@ def _read_marker(marker: "Path") -> "dict[str, object] | None":
     if os.name == "posix" and (info.st_uid != os.getuid() or info.st_mode & (stat.S_IRWXG | stat.S_IRWXO)):
         return None
     try:
-        document = json.loads(marker.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        document = decode_json(marker.read_bytes())
+    except (OSError, SerializationException, ValueError):
         return None
     if not isinstance(document, dict) or set(document) != _MARKER_FIELDS:
         return None

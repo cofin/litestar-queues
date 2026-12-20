@@ -1,8 +1,9 @@
 """SQLSpec distributed maintenance coordination and bounded-operation contract."""
 
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
@@ -197,3 +198,82 @@ async def test_sqlspec_postgres_advisory_lock_coordination(
         await first.close()
         await _drop_advisory_test_tables(second, queue_table)
         await second.close()
+
+
+async def test_sqlspec_advisory_lock_renews_returns_released_and_unlocks_on_commit_error() -> "None":
+    """Advisory locks renew matching tokens, return pg_advisory_unlock status, and unlock if commit fails."""
+    pytest.importorskip("asyncpg")
+    from sqlspec.adapters.asyncpg import AsyncpgConfig
+
+    pg_config = AsyncpgConfig(connection_config={"dsn": "postgresql://localhost/db"})
+    events: list[str] = []
+    fail_acquire_commit = False
+    unlock_returns = True
+
+    class FakeDataDictionary:
+        async def get_feature_flag(self, _driver: "Any", _flag: "str") -> "bool":
+            return True
+
+    class FakeDriver:
+        data_dictionary = FakeDataDictionary()
+
+        async def select(self, statement: "Any", _parameters: "dict[str, Any]") -> "list[dict[str, Any]]":
+            if "pg_try_advisory_lock" in str(statement):
+                events.append("try_lock")
+                return [{"acquired": True}]
+            if "pg_advisory_unlock" in str(statement):
+                events.append("unlock")
+                return [{"released": unlock_returns}]
+            raise AssertionError(statement)
+
+        async def commit(self) -> "None":
+            events.append("commit")
+            if fail_acquire_commit:
+                msg = "commit failed"
+                raise ConnectionError(msg)
+
+        async def rollback(self) -> "None":
+            events.append("rollback")
+
+        def _connection_in_transaction(self) -> "bool":
+            return True
+
+    class FakeSQLSpec:
+        def __init__(self) -> "None":
+            self.configs = {0: pg_config}
+
+        @asynccontextmanager
+        async def provide_session(self, _config: "Any") -> "Any":
+            yield FakeDriver()
+
+        async def close_all_pools(self) -> "None":
+            return None
+
+    backend = SQLSpecQueueBackend(
+        backend_config=SQLSpecBackendConfig(
+            sqlspec=cast("Any", FakeSQLSpec()),
+            sqlspec_config=pg_config,
+            maintenance_coordination="advisory_lock",
+            worker_wakeups=None,
+        )
+    )
+    await backend.open()
+    try:
+        fail_acquire_commit = True
+        with pytest.raises(ConnectionError, match="commit failed"):
+            await backend.acquire_maintenance("sweep", "tok-fail", ttl=timedelta(seconds=30))
+        assert events == ["try_lock", "commit", "rollback", "unlock", "commit"]
+
+        events.clear()
+        fail_acquire_commit = False
+        assert await backend.acquire_maintenance("sweep", "tok-1", ttl=timedelta(seconds=5)) is True
+        first_expires = backend._advisory_locks["sweep"].expires_at
+        assert await backend.acquire_maintenance("sweep", "tok-1", ttl=timedelta(seconds=60)) is True
+        assert backend._advisory_locks["sweep"].expires_at > first_expires
+        assert await backend.acquire_maintenance("sweep", "tok-2", ttl=timedelta(seconds=60)) is False
+        assert events.count("try_lock") == 1
+
+        unlock_returns = False
+        assert await backend.release_maintenance("sweep", "tok-1") is False
+    finally:
+        await backend.close()

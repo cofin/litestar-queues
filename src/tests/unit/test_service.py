@@ -1,11 +1,16 @@
 import asyncio
 import contextlib
+import logging
 import threading
 import time
 import uuid
+from copy import deepcopy
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any, cast
+from functools import partial
+from typing import TYPE_CHECKING, Annotated, Any, cast
+from unittest.mock import patch
 
+import msgspec
 import pytest
 
 from litestar_queues import (
@@ -13,8 +18,10 @@ from litestar_queues import (
     InMemoryQueueEventSink,
     QueueConfig,
     QueueService,
+    TaskExecutionContext,
     TaskListPage,
     WorkerConfig,
+    job_cancelled,
     task,
 )
 from litestar_queues.backends import InMemoryQueueBackend
@@ -24,18 +31,21 @@ from litestar_queues.exceptions import JobCancelledError, NonRetryableError, Que
 from litestar_queues.execution import BaseExecutionBackend
 from litestar_queues.execution.base import ExecutionCancelResult
 from litestar_queues.execution.cloudrun import CloudRunExecutionConfig
+from litestar_queues.execution.cloudtasks import CloudTasksExecutionConfig
+from litestar_queues.models import QueuedTaskRecord, TaskRequest
 from litestar_queues.task import clear_task_registry
 from tests.helpers._timing import MutableClock
+from tests.unit.test_observability import FakeObservabilityRuntime
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
     from uuid import UUID
 
-    from litestar_queues import Task, TaskDependencyProvider, TaskExecutionContext
+    from litestar_queues import Task, TaskDependencyProvider
     from litestar_queues.events import QueueEvent, QueueEventLog, QueueEventLogRecord, QueueEventStageSummary
     from litestar_queues.events.query import QueueEventQuery
     from litestar_queues.events.typing import OffsetPagination
-    from litestar_queues.models import QueuedTaskRecord, TaskStatus
+    from litestar_queues.models import TaskStatus
 
 pytestmark = pytest.mark.anyio
 
@@ -1951,11 +1961,11 @@ class _RecordingEventLog:
 class _EventLogBackend(InMemoryQueueBackend):
     def __init__(self, event_log: "_RecordingEventLog") -> "None":
         super().__init__()
-        self._event_log = event_log
+        self._recording_event_log = event_log
 
     def get_event_log(self, config: "EventHistoryConfig") -> "QueueEventLog | None":
         del config
-        return self._event_log
+        return self._recording_event_log
 
 
 async def _interrupt_cycles(
@@ -2309,7 +2319,9 @@ async def _setup_external_record(service: "QueueService", status: "str" = "runni
             record.id, reservation_ref, "recording", ext_ref, execution_profile=None
         )
 
-    return await backend.get_task(record.id)  # type: ignore
+    stored = await backend.get_task(record.id)
+    assert stored is not None
+    return stored
 
 
 async def test_cancel_calls_provider_before_the_durable_write() -> "None":
@@ -3092,7 +3104,7 @@ async def test_service_isolates_on_final_failure_exception_and_reschedules(
         msg = "alert failed"
         raise RuntimeError(msg)
 
-    @task("tasks.final_failure_reschedule", retries=0, interval=0.01, on_final_failure=broken_hook)
+    @task("tasks.final_failure_reschedule", retries=0, interval=60, on_final_failure=broken_hook)
     async def scheduled_fail() -> "None":
         msg = "job boom"
         raise RuntimeError(msg)
@@ -3103,7 +3115,7 @@ async def test_service_isolates_on_final_failure_exception_and_reschedules(
     async with service:
         initial = await service.initialize_schedules()
         assert len(initial) == 1
-        await asyncio.sleep(0.02)
+        initial[0].scheduled_at = datetime.now(UTC) - timedelta(seconds=1)
         claimed, _ = await service.claim_task(initial[0].id)
         assert claimed is not None
         with caplog.at_level("WARNING"):
@@ -3285,3 +3297,1134 @@ async def test_service_payload_protector_works_in_immediate_execution_mode(prote
     assert result.result == "immediate-secret"
     assert stored is not None
     assert stored.kwargs == {"secret": "sealed:1:immediate-secret"}
+
+
+async def test_service_execution_backends_init_validation_and_deduplication() -> "None":
+    order: "list[str]" = []
+    shared_exec = _LifecycleExecutionBackend(order)
+    other_exec = _LifecycleExecutionBackend(order)
+    config = QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory", execution_backend="local")
+
+    async with QueueService(config, execution_backends={"local": shared_exec, "alias": shared_exec}) as service:
+        assert service.get_execution_backend("local") is shared_exec
+        assert service.get_execution_backend("alias") is shared_exec
+
+    assert order == ["execution.open", "execution.close"]
+
+    with pytest.raises(QueueConfigurationError, match="conflicting"):
+        QueueService(config, execution_backend=shared_exec, execution_backends={"local": other_exec})
+
+    with pytest.raises(QueueConfigurationError, match="non-empty strings"):
+        QueueService(config, execution_backends={"": shared_exec})
+
+    with pytest.raises(QueueConfigurationError, match="mapping"):
+        QueueService(config, execution_backends=cast("Any", [shared_exec]))
+
+
+async def test_service_partial_open_closes_attempted_and_skips_unattempted_execution_backends(
+    caplog: "pytest.LogCaptureFixture",
+) -> "None":
+    order: "list[str]" = []
+
+    class _NamedExec(BaseExecutionBackend):
+        def __init__(
+            self, label: "str", *, fail_open: "bool" = False, close_error: "Exception | None" = None
+        ) -> "None":
+            super().__init__()
+            self._label = label
+            self._fail_open = fail_open
+            self._close_error = close_error
+
+        async def open(self) -> "bool":
+            order.append(f"{self._label}.open")
+            if self._fail_open:
+                msg = f"{self._label} open failed"
+                raise RuntimeError(msg)
+            return True
+
+        async def close(self) -> "None":
+            order.append(f"{self._label}.close")
+            if self._close_error is not None:
+                raise self._close_error
+
+    first = _NamedExec("first", close_error=RuntimeError("first close failed"))
+    second = _NamedExec("second", fail_open=True)
+    third = _NamedExec("third")
+    config = QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory", execution_backend="local")
+    service = QueueService(config, execution_backends={"local": first, "second": second, "third": third})
+
+    with (
+        caplog.at_level(logging.WARNING, logger=config.names.logger("service")),
+        pytest.raises(RuntimeError, match="second open failed"),
+    ):
+        await service.open()
+
+    assert order == ["first.open", "second.open", "first.close", "second.close"]
+    assert "Queue service rollback error suppressed" in caplog.text
+
+
+async def test_service_closes_close_only_dependency_provider_on_close_and_rollback() -> "None":
+    events: "list[str]" = []
+
+    class _CloseOnlyProvider:
+        async def close(self) -> "None":
+            events.append("provider.close")
+
+        @contextlib.asynccontextmanager
+        async def __call__(
+            self, task: "object", record: "object", context: "object"
+        ) -> "AsyncIterator[Mapping[str, object]]":
+            yield {}
+
+    async with QueueService(
+        QueueConfig(
+            worker=WorkerConfig(placement="external"),
+            queue_backend="memory",
+            task_dependency_provider=_CloseOnlyProvider(),
+        )
+    ):
+        pass
+
+    assert events == ["provider.close"]
+    events.clear()
+
+    service = QueueService(
+        QueueConfig(
+            worker=WorkerConfig(placement="external"),
+            queue_backend="memory",
+            task_dependency_provider=_CloseOnlyProvider(),
+        ),
+        execution_backend=_LifecycleExecutionBackend([], fail_open=True),
+    )
+    with pytest.raises(RuntimeError, match="execution open failed"):
+        await service.open()
+
+    assert events == ["provider.close"]
+
+
+async def test_service_get_task_by_key_and_enqueue_many_behaviors() -> "None":
+    clear_task_registry()
+    protector = _SyncNonceProtector()
+
+    @task("bulk.echo")
+    async def echo(secret: "str") -> "str":
+        return f"got:{secret}"
+
+    async with QueueService(
+        QueueConfig(
+            worker=WorkerConfig(placement="external"),
+            queue_backend="memory",
+            execution_backend="immediate",
+            log_success=True,
+            payload_protector=protector,
+        )
+    ) as service:
+        assert await service.enqueue_many([]) == []
+        assert await service.get_task_by_key("missing") is None
+
+        original_meta: "dict[str, Any]" = {"custom": 1}
+        request = TaskRequest(
+            task_name="bulk.echo",
+            kwargs={"secret": "alpha"},
+            key="bulk:1",
+            execution_backend="immediate",
+            metadata=original_meta,
+        )
+        records = await service.enqueue_many([request])
+        by_key = await service.get_task_by_key("bulk:1")
+
+    assert original_meta == {"custom": 1}
+    assert len(records) == 1
+    assert records[0].status == "completed"
+    assert records[0].result == "got:alpha"
+    assert records[0].metadata["log_success"] is True
+    assert by_key is not None
+    assert by_key.kwargs == {"secret": "sealed:1:alpha"}
+
+
+async def test_service_enqueue_many_validates_cloud_tasks_routing() -> "None":
+    ct_cfg = CloudTasksExecutionConfig(
+        project_id="test-project",
+        location="us-central1",
+        queue_id="default",
+        service_url="https://app.example.com",
+        service_account_email="tasks@test-project.iam.gserviceaccount.com",
+        trust_platform_auth=True,
+    )
+    cfg = QueueConfig(queue_backend="redis", execution_backend=ct_cfg, worker=WorkerConfig(placement="external"))
+    obs = FakeObservabilityRuntime()
+    async with QueueService(cfg, queue_backend=InMemoryQueueBackend(), observability_runtime=obs) as service:
+        with pytest.raises(QueueConfigurationError):
+            await service.enqueue_many([TaskRequest(task_name="bulk.bad", execution_backend="local")])
+        with pytest.raises(QueueConfigurationError, match="finite positive"):
+            await service.enqueue_many([
+                TaskRequest(task_name="bulk.bad_timeout", execution_backend="cloudtasks", metadata={"timeout": "fast"})
+            ])
+
+    @task("bulk.log_success_task", log_success=True)
+    async def log_success_task() -> "str":
+        return "ok"
+
+    async with QueueService(
+        QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory", log_success=False),
+        observability_runtime=obs,
+    ) as service:
+        records = await service.enqueue_many([TaskRequest(task_name=log_success_task.name)])
+    assert records[0].metadata["log_success"] is True
+    assert any(name == "litestar_queues.enqueue" for name, _, _ in obs.counters)
+
+
+async def test_service_enqueue_wires_task_defaults_timeout_override_and_rejections() -> "None":
+    clear_task_registry()
+    scheduled_default = datetime.now(UTC) + timedelta(minutes=10)
+    expires_default = scheduled_default + timedelta(minutes=5)
+
+    @task("defaults.full", scheduled_at=scheduled_default, expires_at=expires_default, timeout=30.0)
+    async def full_defaults() -> "str":
+        return "ok"
+
+    async with QueueService(
+        QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory", execution_backend="local")
+    ) as service:
+        with pytest.raises(ValueError, match="both scheduled_at and run_after"):
+            await service.enqueue(full_defaults, scheduled_at=scheduled_default, run_after=10)
+        with pytest.raises(QueueConfigurationError, match="bool"):
+            await service.enqueue(full_defaults, timeout=True)
+        with pytest.raises(QueueConfigurationError, match="bool"):
+            await service.enqueue(full_defaults, metadata={"timeout": False})
+
+        base_result = await service.enqueue(full_defaults)
+        override_result = await service.enqueue(full_defaults.using(timeout=3.5))
+
+    assert base_result.record is not None
+    assert base_result.record.scheduled_at == scheduled_default
+    assert base_result.record.expires_at == expires_default
+    assert "timeout" not in base_result.record.metadata
+    assert override_result.record is not None
+    assert override_result.record.metadata["timeout"] == 3.5
+
+
+async def test_service_immediate_returns_fresh_record_on_non_mutating_backend() -> "None":
+    clear_task_registry()
+
+    class _SnapshotMemoryBackend(InMemoryQueueBackend):
+        async def enqueue(self, task_name: "str", **kwargs: "Any") -> "QueuedTaskRecord":
+            return deepcopy(await super().enqueue(task_name, **kwargs))
+
+        async def get_task(self, task_id: "UUID") -> "QueuedTaskRecord | None":
+            record = await super().get_task(task_id)
+            return deepcopy(record) if record is not None else None
+
+        async def complete_task(
+            self, task_id: "UUID", *, result: "Any" = None, expected_retry_count: "int | None" = None
+        ) -> "QueuedTaskRecord | None":
+            record = await super().complete_task(task_id, result=result, expected_retry_count=expected_retry_count)
+            return deepcopy(record) if record is not None else None
+
+    @task("immediate.snapshot")
+    async def snapshot_task() -> "str":
+        return "fresh"
+
+    async with QueueService(
+        QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory", execution_backend="immediate"),
+        queue_backend=_SnapshotMemoryBackend(),
+    ) as service:
+        result = await service.enqueue(snapshot_task)
+
+    assert result.status == "completed"
+    assert result.result == "fresh"
+
+
+async def test_forever_seal_failure_never_reserves_identity_and_collision_resets_once() -> "None":
+    clear_task_registry()
+    reset_calls: "list[tuple[str, UUID | None]]" = []
+
+    class _SpyBackend(InMemoryQueueBackend):
+        async def reset_identity(self, key: "str", *, expected_task_id: "UUID | None" = None) -> "bool":
+            reset_calls.append((key, expected_task_id))
+            return await super().reset_identity(key, expected_task_id=expected_task_id)
+
+    class _FailingSealProtector:
+        def seal(self, task_name: "str", kwargs: "dict[str, Any]") -> "dict[str, Any]":
+            del task_name, kwargs
+            msg = "seal failed"
+            raise RuntimeError(msg)
+
+        def unseal(self, task_name: "str", kwargs: "dict[str, Any]") -> "dict[str, Any]":
+            return kwargs
+
+    @task("forever.seal_fail", key="forever:seal-fail", unique_until="forever")
+    async def seal_fail_task(secret: "str") -> "str":
+        return secret
+
+    backend = _SpyBackend()
+    async with QueueService(
+        QueueConfig(
+            worker=WorkerConfig(placement="external"), queue_backend="memory", payload_protector=_FailingSealProtector()
+        ),
+        queue_backend=backend,
+    ) as service:
+        with pytest.raises(RuntimeError, match="seal failed"):
+            await service.enqueue(seal_fail_task, secret="x")
+
+    assert await backend.has_identity("forever:seal-fail") is None
+    assert reset_calls == []
+
+    @task("forever.collision_once", key="forever:collision-once", unique_until="forever")
+    async def collision_task() -> "None":
+        return None
+
+    await backend.enqueue("other.task", key="forever:collision-once")
+    async with QueueService(
+        QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory"), queue_backend=backend
+    ) as service:
+        with pytest.raises(QueueConfigurationError, match="unique_until='forever'"):
+            await service.enqueue(collision_task)
+
+    assert len(reset_calls) == 1
+
+    @task("forever.pre_enqueue", key="forever:pre-enqueue", unique_until="forever")
+    async def pre_enqueue_task() -> "None":
+        return None
+
+    get_calls = 0
+    original_get_task = backend.get_task
+
+    async def spy_get_task(task_id: "UUID") -> "QueuedTaskRecord | None":
+        nonlocal get_calls
+        get_calls += 1
+        return await original_get_task(task_id)
+
+    async with QueueService(
+        QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory"), queue_backend=backend
+    ) as service:
+        with (
+            patch("litestar_queues.service.capture_correlation_id", side_effect=RuntimeError("capture failed")),
+            patch.object(backend, "get_task", spy_get_task),
+            pytest.raises(RuntimeError, match="capture failed"),
+        ):
+            await service.enqueue(pre_enqueue_task)
+
+    assert get_calls == 0
+    assert await backend.has_identity("forever:pre-enqueue") is None
+
+
+async def test_service_non_retryable_decorator_and_recurring_reschedule() -> "None":
+    clear_task_registry()
+    final_calls: "list[str]" = []
+
+    def on_final(record: "QueuedTaskRecord", exc: "BaseException") -> "None":
+        final_calls.append(f"{record.status}:{type(exc).__name__}")
+
+    @task("tasks.custom_non_retryable", retries=3, interval=60, non_retryable=(KeyError,), on_final_failure=on_final)
+    async def permanent_failure() -> "None":
+        missing = "missing"
+        raise KeyError(missing)
+
+    async with QueueService(
+        QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory", execution_backend="local")
+    ) as service:
+        initial = await service.initialize_schedules()
+        initial[0].status = "pending"
+        initial[0].scheduled_at = None
+        claimed, _ = await service.claim_task(initial[0].id)
+        assert claimed is not None
+        updated = await service.execute_record(claimed)
+        page = await service.list_tasks(task_name="tasks.custom_non_retryable")
+
+    assert updated.status == "failed"
+    assert updated.retry_count == 0
+    assert final_calls == ["failed:KeyError"]
+    assert any(item.id != initial[0].id and item.status == "scheduled" for item in page.items)
+
+
+async def test_service_reschedule_strips_per_attempt_metadata_and_seals_kwargs() -> "None":
+    clear_task_registry()
+    seal_calls: "list[tuple[str, dict[str, Any]]]" = []
+
+    class _TrackingProtector:
+        def seal(self, task_name: "str", kwargs: "dict[str, Any]") -> "dict[str, Any]":
+            seal_calls.append((task_name, dict(kwargs)))
+            return {"sealed": True}
+
+        def unseal(self, task_name: "str", kwargs: "dict[str, Any]") -> "dict[str, Any]":
+            return {}
+
+    @task("sched.clean_meta", queue="cron-q", interval=60)
+    async def clean_meta() -> "str":
+        return "ok"
+
+    backend = InMemoryQueueBackend()
+    async with QueueService(
+        QueueConfig(
+            worker=WorkerConfig(placement="external"), queue_backend="memory", payload_protector=_TrackingProtector()
+        ),
+        queue_backend=backend,
+    ) as service:
+        initial = await service.initialize_schedules()
+        assert initial[0].queue == "cron-q"
+        assert initial[0].kwargs == {"sealed": True}
+        initial[0].status = "pending"
+        initial[0].scheduled_at = None
+        initial[0].metadata.update({
+            "interruptions": 2,
+            "progress_detail": "step 3",
+            "_otel_context": {"traceparent": "00-abc"},
+            "_correlation_id": "corr-1",
+            "tenant": "acme",
+        })
+        claimed, _ = await service.claim_task(initial[0].id)
+        assert claimed is not None
+        await service.execute_record(claimed)
+        successor = await service.get_task_by_key("scheduled:sched.clean_meta")
+
+    assert successor is not None
+    assert successor.id != initial[0].id
+    assert successor.kwargs == {"sealed": True}
+    assert successor.metadata["tenant"] == "acme"
+    assert not ({"interruptions", "progress_detail", "_otel_context", "_correlation_id"} & successor.metadata.keys())
+    assert len(seal_calls) == 2
+
+
+class _SelfSchedulingSpy(BaseExecutionBackend):
+    __slots__ = ("dispatched",)
+
+    def __init__(self, dispatched: "list[UUID]") -> "None":
+        super().__init__()
+        self.dispatched = dispatched
+
+    @property
+    def is_external(self) -> "bool":
+        return True
+
+    @property
+    def schedules_on_enqueue(self) -> "bool":
+        return True
+
+    async def schedule(self, service: "QueueService", record: "QueuedTaskRecord") -> "str | None":
+        del service
+        self.dispatched.append(record.id)
+        return f"ref-{len(self.dispatched)}"
+
+
+async def test_service_reassert_schedules_rotates_offset_and_skips_running_dispatch() -> "None":
+    clear_task_registry()
+    dispatched: "list[UUID]" = []
+
+    @task("sched.a", interval=60)
+    async def sched_a() -> "None":
+        return None
+
+    @task("sched.b", interval=60)
+    async def sched_b() -> "None":
+        return None
+
+    @task("sched.c", interval=60)
+    async def sched_c() -> "None":
+        return None
+
+    async with QueueService(
+        QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory", execution_backend="local"),
+        execution_backend=_SelfSchedulingSpy(dispatched),
+    ) as service:
+        first = await service.reassert_schedules(limit=2)
+        second = await service.reassert_schedules(limit=2)
+        all_items = await service.list_tasks(limit=10)
+        assert first.created == 2
+        assert first.repair is not None and first.repair.limit_reached is True
+        assert second.created == 1
+        assert {item.task_name for item in all_items.items} == {"sched.a", "sched.b", "sched.c"}
+
+        dispatched.clear()
+        running_record = all_items.items[0]
+        running_record.status = "pending"
+        running_record.scheduled_at = None
+        claimed, _ = await service.claim_task(running_record.id)
+        assert claimed is not None
+        await service.reassert_schedules()
+
+    assert running_record.id not in dispatched
+
+
+async def test_service_initialize_schedules_keeps_running_occurrence_when_cancel_fails() -> "None":
+    clear_task_registry()
+    backend = InMemoryQueueBackend()
+
+    @task("sched.replace_blocked", interval=60)
+    async def job() -> "None":
+        return None
+
+    async with QueueService(
+        QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory"), queue_backend=backend
+    ) as service:
+        initial = await service.initialize_schedules()
+        initial[0].status = "pending"
+        initial[0].scheduled_at = None
+        claimed, _ = await service.claim_task(initial[0].id)
+        assert claimed is not None
+
+        @task("sched.replace_blocked", interval=120)
+        async def job_v2() -> "None":
+            return None
+
+        reinit = await service.initialize_schedules()
+        page = await service.list_tasks(task_name="sched.replace_blocked")
+
+    assert [record.id for record in reinit] == [initial[0].id]
+    assert page.total == 1
+
+
+async def test_service_decode_arguments_struct_varargs_partial_override_and_failures() -> "None":
+    clear_task_registry()
+
+    class Item(msgspec.Struct):
+        count: int
+
+    @task("decode.struct")
+    async def decode_struct(item: Item, *extras: int, **flags: int) -> "dict[str, Any]":
+        assert isinstance(item, Item)
+        flags.pop("_task_context", None)
+        return {"count": item.count, "extras": extras, "flags": flags}
+
+    @task("decode.opt_out", decode_arguments=False)
+    async def decode_opt_out(item: Item) -> "object":
+        return type(item).__name__
+
+    def base_fn(prefix: str, item: Item) -> "str":
+        return f"{prefix}:{item.count}"
+
+    partial_task = task("decode.partial", decode_arguments=True)(partial(base_fn, "p"))
+
+    class _CallableJob:
+        def __call__(self, item: Item, raw: Any) -> "tuple[int, object]":
+            return item.count, raw
+
+    callable_task = task("decode.callable")(_CallableJob())
+
+    async with QueueService(
+        QueueConfig(
+            worker=WorkerConfig(placement="external"),
+            queue_backend="memory",
+            execution_backend="immediate",
+            decode_arguments=True,
+        )
+    ) as service:
+        ok = await service.enqueue(decode_struct, {"count": "5"}, "7", flag="9")
+        opted_out = await service.enqueue(decode_opt_out, {"count": 1})
+        part_res = await service.enqueue(partial_task, {"count": "3"})
+        call_res = await service.enqueue(callable_task, {"count": "8"}, {"untouched": True})
+        bad = await service.enqueue(decode_struct, {"count": "not-an-int"}, retries=3)
+
+    assert ok.status == "completed"
+    assert ok.result == {"count": 5, "extras": (7,), "flags": {"flag": 9}}
+    assert opted_out.status == "completed"
+    assert opted_out.result == "dict"
+    assert part_res.status == "completed"
+    assert part_res.result == "p:3"
+    assert call_res.status == "completed"
+    assert call_res.result == (8, {"untouched": True})
+    assert bad.status == "failed"
+    assert bad.record is not None and bad.record.retry_count == 0
+
+
+async def test_service_cancel_skips_provider_when_missing_terminal_or_running_disallowed() -> "None":
+    backend = _RecordingExecutionBackend()
+    async with QueueService(
+        QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory", execution_backend="recording"),
+        queue_backend=InMemoryQueueBackend(),
+        execution_backend=backend,
+    ) as service:
+        assert await service.cancel_task(uuid.uuid4()) is False
+        record = await _setup_external_record(service)
+        claimed, _ = await service.claim_task(record.id)
+        assert claimed is not None
+        assert await service.cancel_task(record.id, include_running=False) is False
+        assert backend.calls == []
+        assert await service.cancel_task(record.id, include_running=True) is True
+        assert len(backend.calls) == 1
+        assert await service.cancel_task(record.id, include_running=True) is False
+        assert len(backend.calls) == 1
+
+
+async def test_service_job_cancelled_reuses_fetched_record_and_finishes_telemetry_once() -> "None":
+    clear_task_registry()
+    obs = FakeObservabilityRuntime()
+
+    class _CountingGetBackend(InMemoryQueueBackend):
+        __slots__ = ("get_calls",)
+
+        def __init__(self) -> "None":
+            super().__init__()
+            self.get_calls = 0
+
+        async def get_task(self, task_id: "UUID") -> "QueuedTaskRecord | None":
+            self.get_calls += 1
+            return await super().get_task(task_id)
+
+    backend = _CountingGetBackend()
+
+    @task("tasks.cancel_reuse")
+    async def self_cancel() -> "None":
+        job_cancelled("bye")
+
+    async with QueueService(
+        QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory"),
+        queue_backend=backend,
+        observability_runtime=obs,
+    ) as service:
+        res = await service.enqueue(self_cancel)
+        claimed, _ = await service.claim_task(res.id)
+        assert claimed is not None
+        backend.get_calls = 0
+        updated = await service.execute_record(claimed)
+
+    assert updated.status == "cancelled"
+    assert backend.get_calls == 1
+    assert sum(1 for name, _, _ in obs.counters if name == "litestar_queues.task.execution") == 1
+
+
+@pytest.mark.parametrize("bad_timeout", [True, False])
+async def test_service_execute_record_rejects_bool_timeout_and_closes_scope_control_error(
+    bad_timeout: "bool",
+) -> "None":
+    clear_task_registry()
+
+    @task("tasks.bool_meta_exec", retries=3)
+    async def bool_meta_exec() -> "str":
+        return "ran"
+
+    class _CancelOnCleanupProvider:
+        def __call__(self, task: "Any", record: "Any", context: "Any") -> "Any":
+            return self
+
+        async def __aenter__(self) -> "dict[str, object]":
+            return {}
+
+        async def __aexit__(
+            self, exc_type: "type[BaseException] | None", exc_val: "BaseException | None", exc_tb: "object"
+        ) -> "bool":
+            raise asyncio.CancelledError
+
+    @task("tasks.cleanup_cancel")
+    async def raises_value_error() -> "None":
+        msg = "boom"
+        raise ValueError(msg)
+
+    async with QueueService(QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory")) as service:
+        queued = await service.get_queue_backend().enqueue(bool_meta_exec.name, metadata={"timeout": bad_timeout})
+        claimed, _ = await service.claim_task(queued.id)
+        assert claimed is not None
+        failed = await service.execute_record(claimed)
+
+    assert failed.status == "failed"
+    assert failed.retry_count == 0
+    assert failed.error == "Task timeout must not be a bool."
+
+    async with QueueService(
+        QueueConfig(
+            worker=WorkerConfig(placement="external"),
+            queue_backend="memory",
+            task_dependency_provider=cast("Any", _CancelOnCleanupProvider()),
+        )
+    ) as service:
+        queued_err = await service.enqueue(raises_value_error)
+        claimed_err, _ = await service.claim_task(queued_err.id)
+        assert claimed_err is not None
+        with pytest.raises(asyncio.CancelledError):
+            await service.execute_record(claimed_err)
+
+
+async def test_service_claim_unseal_failures_do_not_strand_siblings() -> "None":
+    clear_task_registry()
+
+    class _SelectiveProtector:
+        def seal(self, task_name: "str", kwargs: "dict[str, Any]") -> "dict[str, Any]":
+            del task_name
+            return dict(kwargs)
+
+        def unseal(self, task_name: "str", kwargs: "dict[str, Any]") -> "dict[str, Any]":
+            del task_name
+            mode = kwargs.get("mode")
+            if mode == "permanent":
+                msg = "corrupt"
+                raise NonRetryableError(msg)
+            if mode == "transient":
+                msg = "kms timeout"
+                raise RuntimeError(msg)
+            if mode == "cancel":
+                raise asyncio.CancelledError
+            return dict(kwargs)
+
+    @task("unseal.item", retries=2)
+    async def item(mode: "str") -> "str":
+        return mode
+
+    backend = InMemoryQueueBackend()
+    async with QueueService(
+        QueueConfig(
+            worker=WorkerConfig(placement="external"), queue_backend="memory", payload_protector=_SelectiveProtector()
+        ),
+        queue_backend=backend,
+    ) as service:
+        perm = await service.enqueue(item, mode="permanent")
+        trans = await service.enqueue(item, mode="transient")
+        good = await service.enqueue(item, mode="ok")
+        claimed = await service.claim_tasks(limit=3)
+        perm_after = await service.get_task(perm.id)
+        trans_after = await service.get_task(trans.id)
+
+        assert [record.id for record in claimed] == [good.id]
+        assert perm_after is not None and perm_after.status == "failed"
+        assert trans_after is not None and trans_after.status == "pending"
+
+    cancel_backend = InMemoryQueueBackend()
+    async with QueueService(
+        QueueConfig(
+            worker=WorkerConfig(placement="external"), queue_backend="memory", payload_protector=_SelectiveProtector()
+        ),
+        queue_backend=cancel_backend,
+    ) as service:
+        cancel_item = await service.enqueue(item, mode="cancel")
+        sibling = await service.enqueue(item, mode="ok")
+        with pytest.raises(asyncio.CancelledError):
+            await service.claim_tasks(limit=2)
+        cancel_after = await service.get_task(cancel_item.id)
+        sibling_after = await service.get_task(sibling.id)
+        assert cancel_after is not None and cancel_after.status == "pending"
+        assert sibling_after is not None and sibling_after.status == "pending"
+
+    interrupt_calls: "list[UUID]" = []
+
+    class _TrackingInterruptBackend(InMemoryQueueBackend):
+        async def interrupt_task(
+            self, task_id: "UUID", *, expected_retry_count: "int", worker_id: "str", queued_at: "datetime"
+        ) -> "QueuedTaskRecord | None":
+            interrupt_calls.append(task_id)
+            return await super().interrupt_task(
+                task_id, expected_retry_count=expected_retry_count, worker_id=worker_id, queued_at=queued_at
+            )
+
+    settled_then_cancel_backend = _TrackingInterruptBackend()
+    async with QueueService(
+        QueueConfig(
+            worker=WorkerConfig(placement="external"), queue_backend="memory", payload_protector=_SelectiveProtector()
+        ),
+        queue_backend=settled_then_cancel_backend,
+    ) as service:
+        settled_item = await service.enqueue(item, mode="permanent")
+        cancel_item_2 = await service.enqueue(item, mode="cancel")
+        with pytest.raises(asyncio.CancelledError):
+            await service.claim_tasks(limit=2)
+        assert settled_item.id not in interrupt_calls
+        assert cancel_item_2.id in interrupt_calls
+        settled_after = await service.get_task(settled_item.id)
+        assert settled_after is not None and settled_after.status == "failed"
+
+
+async def test_service_claim_isolates_expired_event_publish_errors() -> "None":
+    clear_task_registry()
+
+    @task("claim.expiry_iso")
+    async def job() -> "str":
+        return "ok"
+
+    backend = InMemoryQueueBackend()
+    async with QueueService(
+        QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory"), queue_backend=backend
+    ) as service:
+        overdue = await backend.enqueue(job.name, expires_at=datetime.now(UTC) - timedelta(seconds=1))
+        valid = await backend.enqueue(job.name)
+        with patch.object(QueueService, "_publish_expired_event", side_effect=RuntimeError("sink down")):
+            claimed = await service.claim_tasks(limit=2)
+        overdue_after = await service.get_task(overdue.id)
+
+    assert [record.id for record in claimed] == [valid.id]
+    assert overdue_after is not None and overdue_after.status == "expired"
+
+
+async def test_service_expire_overdue_passes_trigger_and_isolates_cancel_errors() -> "None":
+    class _ExpiringRefBackend(InMemoryQueueBackend):
+        __slots__ = ("_to_expire",)
+
+        def __init__(self, to_expire: "list[QueuedTaskRecord]") -> "None":
+            super().__init__()
+            self._to_expire = to_expire
+
+        async def expire_overdue(self, *, limit: "int | None" = None) -> "list[QueuedTaskRecord]":
+            del limit
+            return list(self._to_expire)
+
+    class _FlakyCancelBackend(BaseExecutionBackend):
+        @property
+        def is_external(self) -> "bool":
+            return True
+
+        async def cancel_execution(
+            self, service: "QueueService", record: "QueuedTaskRecord"
+        ) -> "ExecutionCancelResult":
+            del service
+            if record.metadata.get("explode"):
+                msg = "provider down"
+                raise RuntimeError(msg)
+            return ExecutionCancelResult.accepted()
+
+    obs = FakeObservabilityRuntime()
+    sink = InMemoryQueueEventSink()
+    first = QueuedTaskRecord(
+        task_name="exp.one",
+        status="expired",
+        execution_backend="flaky",
+        execution_ref="ext-1",
+        expires_at=datetime.now(UTC) - timedelta(seconds=1),
+        metadata={"explode": True},
+    )
+    second = QueuedTaskRecord(
+        task_name="exp.two",
+        status="expired",
+        execution_backend="flaky",
+        execution_ref="ext-2",
+        expires_at=datetime.now(UTC) - timedelta(seconds=1),
+    )
+    backend = _ExpiringRefBackend([first, second])
+    async with QueueService(
+        QueueConfig(
+            worker=WorkerConfig(placement="external"),
+            queue_backend="memory",
+            execution_backend="flaky",
+            events=QueueEventsConfig(delivery=EventDeliveryConfig(sinks=(sink,))),
+        ),
+        queue_backend=backend,
+        execution_backend=_FlakyCancelBackend(),
+        observability_runtime=obs,
+    ) as service:
+        expired = await service.expire_overdue_tasks()
+
+    assert len(expired) == 2
+    assert [event.type for event in sink.events] == ["task.expired", "task.expired"]
+    counters = [attrs for name, _, attrs in obs.counters if name == "litestar_queues.execution.cancel"]
+    assert len(counters) == 1
+    assert counters[0]["queue.cancel.trigger"] == "expire"
+
+
+async def test_service_redispatch_requeued_tasks_skips_when_no_self_scheduler() -> "None":
+    class _SpyGetTasksBackend(InMemoryQueueBackend):
+        __slots__ = ("get_tasks_calls",)
+
+        def __init__(self) -> "None":
+            super().__init__()
+            self.get_tasks_calls = 0
+
+        async def get_tasks(self, task_ids: "Sequence[UUID]") -> "list[QueuedTaskRecord]":
+            self.get_tasks_calls += 1
+            return await super().get_tasks(task_ids)
+
+    backend = _SpyGetTasksBackend()
+    record = await backend.enqueue("tasks.local_only")
+    async with QueueService(
+        QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory", execution_backend="local"),
+        queue_backend=backend,
+    ) as service:
+        assert await service._redispatch_requeued_tasks([record.id]) is None
+    assert backend.get_tasks_calls == 0
+
+
+async def test_service_stale_failure_isolates_hook_error_and_reschedules() -> "None":
+    clear_task_registry()
+    final_calls: "list[UUID]" = []
+
+    def broken_stale_hook(record: "QueuedTaskRecord") -> "None":
+        del record
+        msg = "stale hook boom"
+        raise RuntimeError(msg)
+
+    def final_hook(record: "QueuedTaskRecord", exc: "BaseException") -> "None":
+        del exc
+        final_calls.append(record.id)
+
+    @task(
+        "stale.isolated_hook",
+        interval=60,
+        requeue_on_stale=False,
+        on_stale_failure=broken_stale_hook,
+        on_final_failure=final_hook,
+    )
+    async def stale_job() -> "None":
+        return None
+
+    backend = InMemoryQueueBackend()
+    async with QueueService(
+        QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory"), queue_backend=backend
+    ) as service:
+        initial = await service.initialize_schedules()
+        initial[0].status = "pending"
+        initial[0].scheduled_at = None
+        claimed, _ = await service.claim_task(initial[0].id)
+        assert claimed is not None
+        claimed.heartbeat_at = datetime.now(UTC) - timedelta(minutes=10)
+        result = await service.recover_stale_tasks(stale_after=timedelta(seconds=1))
+        page = await service.list_tasks(task_name="stale.isolated_hook")
+
+    assert result.failed == 1
+    assert final_calls == [initial[0].id]
+    assert any(item.id != initial[0].id and item.status == "scheduled" for item in page.items)
+
+
+async def test_service_decode_arguments_skips_injected_deps_and_task_context() -> "None":
+    clear_task_registry()
+
+    class Item(msgspec.Struct):
+        count: int
+
+    class _DeclaringProvider:
+        def dependency_parameter_names(self, task_obj: "Task[Any, Any]") -> "frozenset[str]":
+            del task_obj
+            return frozenset({"dep"})
+
+        @contextlib.asynccontextmanager
+        async def __call__(
+            self, task: "Task[..., object]", record: "QueuedTaskRecord", context: "TaskExecutionContext"
+        ) -> "AsyncIterator[dict[str, object]]":
+            del task, record, context
+            yield {"dep": "injected"}
+
+    @task("decode.with_di")
+    async def with_di(
+        item: Item, *, dep: str, _task_context: TaskExecutionContext, raw: Any
+    ) -> "tuple[int, str, bool, object]":
+        return item.count, dep, isinstance(_task_context, TaskExecutionContext), raw
+
+    async with QueueService(
+        QueueConfig(
+            worker=WorkerConfig(placement="external"),
+            queue_backend="memory",
+            execution_backend="immediate",
+            decode_arguments=True,
+            task_dependency_provider=_DeclaringProvider(),
+        )
+    ) as service:
+        result = await service.enqueue(with_di, {"count": "12"}, raw={"keep": True})
+
+    assert result.status == "completed"
+    assert result.result == (12, "injected", True, {"keep": True})
+
+
+async def test_service_decode_arguments_resolves_around_type_checking_forward_ref() -> "None":
+    clear_task_registry()
+    item_id = uuid.uuid4()
+
+    @task("decode.partial_hints", decode_arguments=True)
+    async def with_forward_ref(
+        target_id: uuid.UUID,
+        _task_context: "UnimportedTaskContext",  # type: ignore[name-defined]  # noqa: F821
+    ) -> "tuple[bool, str, bool]":
+        return isinstance(target_id, uuid.UUID), str(target_id), isinstance(_task_context, TaskExecutionContext)
+
+    async with QueueService(
+        QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory", execution_backend="immediate")
+    ) as service:
+        result = await service.enqueue(with_forward_ref, str(item_id))
+
+    assert result.status == "completed"
+    assert result.result == (True, str(item_id), True)
+
+
+async def test_service_interrupt_and_log_success_default_alignment(caplog: "pytest.LogCaptureFixture") -> "None":
+    clear_task_registry()
+    final_calls: "list[UUID]" = []
+    scheduled_ids: "list[UUID]" = []
+
+    def on_final(record: "QueuedTaskRecord", exc: "BaseException") -> "None":
+        del exc
+        final_calls.append(record.id)
+
+    @task("interrupt.recurring", interval=60, retries=0, on_final_failure=on_final)
+    async def recurring_job() -> "None":
+        return None
+
+    backend = InMemoryQueueBackend()
+    config = QueueConfig(
+        worker=WorkerConfig(placement="external"), queue_backend="memory", execution_backend="local", log_success=True
+    )
+    async with QueueService(
+        config, queue_backend=backend, execution_backend=_SelfSchedulingSpy(scheduled_ids)
+    ) as service:
+        initial = await service.initialize_schedules()
+        initial[0].status = "pending"
+        initial[0].scheduled_at = None
+        claimed, _ = await backend.claim_task_with_expired(initial[0].id)
+        assert claimed is not None
+        assert await backend.assign_worker(initial[0].id, worker_id="w1", expected_retry_count=claimed.retry_count)
+        scheduled_ids.clear()
+        requeued = await service.interrupt_task(claimed, worker_id="w1", max_interruptions=2)
+        assert requeued is not None and requeued.status == "pending"
+        assert scheduled_ids == [initial[0].id]
+
+        claimed_cap, _ = await backend.claim_task_with_expired(initial[0].id)
+        assert claimed_cap is not None
+        assert await backend.assign_worker(initial[0].id, worker_id="w1", expected_retry_count=claimed_cap.retry_count)
+        failed = await service.interrupt_task(claimed_cap, worker_id="w1", max_interruptions=0)
+        assert failed is not None and failed.status == "failed"
+        assert final_calls == [initial[0].id]
+        page = await service.list_tasks(task_name="interrupt.recurring")
+        assert any(item.id != initial[0].id and item.status == "scheduled" for item in page.items)
+
+        completed = await backend.enqueue("log.default")
+        completed.status = "completed"
+        with caplog.at_level(logging.INFO, logger=config.names.logger("service")):
+            service._log_task_completed(completed)
+        assert "Queue task completed" in caplog.text
+
+
+async def test_service_stale_recovery_isolates_reschedule_error_and_respects_resident_only() -> "None":
+    clear_task_registry()
+
+    @task("stale.resident", interval=60, resident_only=True, requeue_on_stale=False)
+    async def resident_job() -> "None":
+        return None
+
+    @task("stale.normal", interval=60, requeue_on_stale=False)
+    async def normal_job() -> "None":
+        return None
+
+    backend = InMemoryQueueBackend()
+    async with QueueService(
+        QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory"), queue_backend=backend
+    ) as service:
+        records = await service.initialize_schedules()
+        for record in records:
+            record.status = "pending"
+            record.scheduled_at = None
+            claimed, _ = await service.claim_task(record.id)
+            assert claimed is not None
+            claimed.heartbeat_at = datetime.now(UTC) - timedelta(minutes=10)
+
+        with patch.object(QueueService, "_reschedule_if_needed", side_effect=RuntimeError("boom")):
+            result = await service.recover_stale_tasks(stale_after=timedelta(seconds=1), include_resident_only=False)
+        assert result.failed == 2
+
+    clear_task_registry()
+    backend_resident = InMemoryQueueBackend()
+
+    @task("stale.resident_only_skip", interval=60, resident_only=True, requeue_on_stale=False)
+    async def resident_only_skip() -> "None":
+        return None
+
+    async with QueueService(
+        QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory"), queue_backend=backend_resident
+    ) as service:
+        initial = await service.initialize_schedules()
+        initial[0].status = "pending"
+        initial[0].scheduled_at = None
+        claimed, _ = await service.claim_task(initial[0].id)
+        assert claimed is not None
+        claimed.heartbeat_at = datetime.now(UTC) - timedelta(minutes=10)
+        await service.recover_stale_tasks(stale_after=timedelta(seconds=1), include_resident_only=False)
+        page = await service.list_tasks(task_name="stale.resident_only_skip")
+        assert len(page.items) == 1
+
+
+async def test_service_decode_arguments_annotated_meta_unwrap_and_not_implemented() -> "None":
+    clear_task_registry()
+
+    def _wrap(fn: "Callable[..., Any]") -> "Callable[..., Any]":
+        def _inner(*args: "Any", **kwargs: "Any") -> "Any":
+            return fn(*args, **kwargs)
+
+        _inner.__wrapped__ = fn  # type: ignore[attr-defined]
+        return _inner
+
+    @_wrap
+    async def positive(value: "Annotated[int, msgspec.Meta(gt=0)]") -> "int":
+        return value
+
+    positive_task = task("decode.positive", decode_arguments=True)(positive)
+
+    @task("decode.unsupported", decode_arguments=True)
+    async def unsupported(value: "object") -> "object":
+        return value
+
+    async with QueueService(
+        QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory", execution_backend="immediate")
+    ) as service:
+        ok = await service.enqueue(positive_task, "5")
+        bad = await service.enqueue(positive_task, 0, retries=2)
+        with patch("litestar_queues.service.msgspec.convert", side_effect=NotImplementedError("unsupported type")):
+            not_impl = await service.enqueue(unsupported, {"a": 1}, retries=2)
+
+    assert ok.status == "completed"
+    assert ok.result == 5
+    assert bad.status == "failed"
+    assert bad.record is not None and bad.record.retry_count == 0
+    assert not_impl.status == "failed"
+    assert not_impl.record is not None and not_impl.record.retry_count == 0
+
+
+async def test_service_execute_record_finishes_telemetry_when_actor_resolver_raises() -> "None":
+    clear_task_registry()
+    obs = FakeObservabilityRuntime()
+
+    def bad_actor() -> "Any":
+        msg = "actor boom"
+        raise RuntimeError(msg)
+
+    @task("telemetry.bad_actor", actor=bad_actor)
+    async def actor_job() -> "str":
+        return "ok"
+
+    async with QueueService(
+        QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory"), observability_runtime=obs
+    ) as service:
+        enqueued = await service.enqueue(actor_job)
+        claimed, _ = await service.claim_task(enqueued.id)
+        assert claimed is not None
+        with pytest.raises(RuntimeError, match="actor boom"):
+            await service.execute_record(claimed)
+
+    assert sum(1 for name, _, _ in obs.counters if name == "litestar_queues.task.execution") == 1
+
+
+async def test_service_cloudtasks_accepts_injected_backend_and_cancel_checks_retry_fence() -> "None":
+    ct_cfg = CloudTasksExecutionConfig(
+        project_id="test-project",
+        location="us-central1",
+        queue_id="default",
+        service_url="https://app.example.com",
+        service_account_email="tasks@test-project.iam.gserviceaccount.com",
+        trust_platform_auth=True,
+    )
+    injected = _RecordingExecutionBackend()
+    cfg = QueueConfig(queue_backend="redis", execution_backend=ct_cfg, worker=WorkerConfig(placement="external"))
+    async with QueueService(
+        cfg, queue_backend=InMemoryQueueBackend(), execution_backends={"injected": injected}
+    ) as service:
+        assert (
+            service._validate_cloud_tasks_record(
+                configured_execution="cloudtasks",
+                record_execution="injected",
+                task_timeout=None,
+                timeout=None,
+                scheduled_at=None,
+            )
+            is None
+        )
+        record = await service.get_queue_backend().enqueue("tasks.cancel_fence", execution_backend="injected")
+        record.execution_ref = "ext-1"
+        cancelled, _ = await service._cancel_task(record.id, include_running=True, expected_retry_count=99)
+        assert cancelled is False
+        assert injected.calls == []
+
+
+async def test_service_close_closes_lazily_registered_execution_backend() -> "None":
+    closed: "list[str]" = []
+
+    class _LazyCloseBackend(BaseExecutionBackend):
+        async def close(self) -> "None":
+            closed.append("lazy")
+
+    service = QueueService(
+        QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory", execution_backend="local")
+    )
+    await service.open()
+    service._execution_backends["lazy"] = _LazyCloseBackend()
+    await service.close()
+    assert closed == ["lazy"]
