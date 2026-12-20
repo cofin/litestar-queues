@@ -32,6 +32,7 @@ class ArrowOdbcQueueStore(SQLSpecQueueStore):
     bind_datetime_as_text: "ClassVar[bool]" = True
     data_dictionary_dialect: "ClassVar[str | None]" = "mssql"
     skip_explicit_begin: "ClassVar[bool]" = True
+    supports_native_uuid_id: "ClassVar[bool]" = False
 
     def __init__(
         self,
@@ -42,6 +43,7 @@ class ArrowOdbcQueueStore(SQLSpecQueueStore):
         native_json_columns: "frozenset[str] | None" = None,
         manage_schema: "bool" = True,
         terminal_ttl: "float | None" = None,
+        native_uuid_id: "bool" = False,
     ) -> "None":
         _resolve_target_dialect(config)
         super().__init__(
@@ -51,6 +53,7 @@ class ArrowOdbcQueueStore(SQLSpecQueueStore):
             native_json_columns=native_json_columns,
             manage_schema=manage_schema,
             terminal_ttl=terminal_ttl,
+            native_uuid_id=native_uuid_id,
         )
 
     def _timestamp_type(self) -> "str":
@@ -64,12 +67,6 @@ class ArrowOdbcQueueStore(SQLSpecQueueStore):
             A SQL Server ``DATETIME`` compatible text value.
         """
         return value.replace(tzinfo=None).isoformat(sep=" ", timespec="milliseconds")
-
-    def create_statements(self) -> "list[str]":
-        """Return SQL Server queue artifacts for Arrow ODBC."""
-        if not self._manage_schema:
-            return []
-        return [self.create_table_statement(), *(stmt for _, stmt in self.companion_indexes())]
 
     def companion_indexes(self) -> "tuple[tuple[str, str], ...]":
         """Return companion index ``(index_name, create_sql)`` pairs for Arrow ODBC."""
@@ -132,7 +129,11 @@ def _resolve_target_dialect(config: "Any") -> "str":
             return candidate
         raise _unsupported_target_error(candidate)
 
-    raise _unknown_target_error()
+    msg = (
+        "Arrow ODBC queue support requires SQLSpec target-dialect metadata. "
+        "Supported target dialect: SQL Server (mssql)."
+    )
+    raise QueueConfigurationError(msg)
 
 
 def _iter_metadata_targets(config: "Any") -> "Iterator[str]":
@@ -172,14 +173,6 @@ def _unsupported_target_error(target_dialect: "str") -> "QueueConfigurationError
     msg = (
         "Arrow ODBC queue support is only available for the SQL Server target dialect. "
         f"Resolved SQLSpec target dialect: {target_dialect!r}."
-    )
-    return QueueConfigurationError(msg)
-
-
-def _unknown_target_error() -> "QueueConfigurationError":
-    msg = (
-        "Arrow ODBC queue support requires SQLSpec target-dialect metadata. "
-        "Supported target dialect: SQL Server (mssql)."
     )
     return QueueConfigurationError(msg)
 

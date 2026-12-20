@@ -76,7 +76,7 @@ class MssqlQueueStore(SQLSpecQueueStore):
         """Return the SQL Server table-only ``CREATE TABLE`` statement."""
         if not self._manage_schema:
             return ""
-        return self._create_mssql_table_statement(include_expiration=True)
+        return self._create_mssql_table_statement()
 
     def companion_indexes(self) -> "tuple[tuple[str, str], ...]":
         """Return SQL Server companion index ``(index_name, create_sql)`` pairs."""
@@ -86,7 +86,9 @@ class MssqlQueueStore(SQLSpecQueueStore):
 
     def create_statements(self) -> "list[str]":
         """Return statements that create SQL Server queue artifacts."""
-        return self._create_statements(include_expiration=True)
+        if not self._manage_schema:
+            return []
+        return [self._create_mssql_table_statement(), *(stmt for _, stmt in self._mssql_index_specs())]
 
     def drop_statements(self) -> "list[str]":
         """Return statements that drop SQL Server queue artifacts."""
@@ -98,15 +100,7 @@ class MssqlQueueStore(SQLSpecQueueStore):
             self._drop_mssql_index_statement("created"),
             self._drop_mssql_index_statement("heartbeat"),
             self._drop_mssql_index_statement("pending"),
-            self._drop_mssql_table_statement(),
-        ]
-
-    def _create_statements(self, *, include_expiration: "bool") -> "list[str]":
-        if not self._manage_schema:
-            return []
-        return [
-            self._create_mssql_table_statement(include_expiration=include_expiration),
-            *(stmt for _, stmt in self._mssql_index_specs()),
+            f"IF OBJECT_ID(N'{self.table_name}', N'U') IS NOT NULL DROP TABLE {self._quoted_table_name()};",
         ]
 
     def _mssql_index_specs(self) -> "tuple[tuple[str, str], ...]":
@@ -125,6 +119,11 @@ class MssqlQueueStore(SQLSpecQueueStore):
             (self._index_name("list"), self._create_mssql_index_statement("list")),
         )
 
+    def _id_type(self) -> "str":
+        if self._native_uuid_id:
+            return "UNIQUEIDENTIFIER"
+        return self._string_type(64)
+
     def _string_type(self, length: "int | None" = None) -> "str":
         if length is None:
             return self._text_type()
@@ -135,8 +134,7 @@ class MssqlQueueStore(SQLSpecQueueStore):
     def _integer_type(self) -> "str":
         return "INT"
 
-    def _create_mssql_table_statement(self, *, include_expiration: "bool" = True) -> "str":
-        expiration_column = f"{self._quoted_col('expires_at')} {self._timestamp_type()}," if include_expiration else ""
+    def _create_mssql_table_statement(self) -> "str":
         return f"""
         IF OBJECT_ID(N'{self.table_name}', N'U') IS NULL
         BEGIN
@@ -155,7 +153,7 @@ class MssqlQueueStore(SQLSpecQueueStore):
                 {self._quoted_col("max_retries")} {self._integer_type()} NOT NULL,
                 {self._quoted_col("retry_count")} {self._integer_type()} NOT NULL,
                 {self._quoted_col("scheduled_at")} {self._timestamp_type()},
-                {expiration_column}
+                {self._quoted_col("expires_at")} {self._timestamp_type()},
                 {self._quoted_col("created_at")} {self._timestamp_type()} NOT NULL,
                 {self._quoted_col("queued_at")} {self._timestamp_type()} NOT NULL,
                 {self._quoted_col("started_at")} {self._timestamp_type()},
@@ -196,9 +194,6 @@ class MssqlQueueStore(SQLSpecQueueStore):
             f"CREATE INDEX {self._quoted_index_name(suffix)} ON {self._quoted_table_name()} ({columns});"
         )
 
-    def _drop_mssql_table_statement(self) -> str:
-        return f"IF OBJECT_ID(N'{self.table_name}', N'U') IS NOT NULL DROP TABLE {self._quoted_table_name()};"
-
     def _drop_mssql_index_statement(self, suffix: str) -> str:
         index_name = self._index_name(suffix)
         return (
@@ -231,6 +226,11 @@ class PostgresQueueStore(SQLSpecQueueStore):
     supports_dml_returning: "ClassVar[bool]" = True
     supports_returning_claim: "ClassVar[bool]" = True
     supports_combined_expiry_claim: "ClassVar[bool]" = True
+    bind_native_uuid_id: "ClassVar[bool]" = True
+
+    def __init__(self, *args: "Any", **kwargs: "Any") -> "None":
+        super().__init__(*args, **kwargs)
+        self._table_name = self._table_name.lower()
 
     def claim_batch_with_expired_returning_sql(
         self, *, queue_count: "int", filter_execution_backend: "bool", cap_count: "int" = 0
@@ -254,8 +254,7 @@ class PostgresQueueStore(SQLSpecQueueStore):
                 f"{status_col} IN ('pending', 'scheduled')",
                 f"({scheduled_col} IS NULL OR {scheduled_col} <= :now)",
                 f"({expires_col} IS NULL OR {expires_col} > :expires_now)",
-                f"({execution_ref_col} IS NULL OR {execution_ref_col} NOT LIKE :reservation_prefix)",
-                f"{id_col} NOT IN (SELECT {id_col} FROM expired_candidates)",  # noqa: S608
+                self._not_reserved_sql(execution_ref_col),
             ]
             if queue_count:
                 placeholders = ", ".join(f":queue_{index}" for index in range(queue_count))
@@ -323,7 +322,13 @@ class PostgresQueueStore(SQLSpecQueueStore):
 
     def create_statements(self) -> "list[str]":
         """Return statements that create Postgres-family queue artifacts."""
-        return self._create_statements(include_expiration=True)
+        if not self._manage_schema:
+            return []
+        return [
+            self.create_table_statement(),
+            *(stmt for _, stmt in self._postgres_index_specs()),
+            *self._storage_option_statements(),
+        ]
 
     def drop_statements(self) -> "list[str]":
         """Return statements that drop Postgres-family queue artifacts."""
@@ -343,14 +348,13 @@ class PostgresQueueStore(SQLSpecQueueStore):
         metadata = self._quoted_col("metadata_json")
         if "metadata_json" not in self._native_json_columns:
             metadata = f"({metadata})::JSONB"
-        return f"COALESCE(({metadata} ->> 'interruptions')::INT, 0)"
-
-    def _create_statements(self, *, include_expiration: "bool") -> "list[str]":
-        if not self._manage_schema:
-            return []
-        base_table = self._create_table_sql() if include_expiration else self._create_initial_table_sql()
-        create_table = f"{base_table}{self._table_storage_clause()}"
-        return [create_table, *(stmt for _, stmt in self._postgres_index_specs()), *self._storage_option_statements()]
+        raw_value = f"({metadata} ->> 'interruptions')"
+        return (
+            f"CASE WHEN jsonb_typeof({metadata} -> 'interruptions') = 'number' "
+            f"AND {raw_value} ~ '^[0-9]{{1,9}}(\\.[0-9]+)?$' "
+            f"THEN GREATEST(TRUNC(({raw_value})::NUMERIC)::INT, 0) "
+            "ELSE 0 END"
+        )
 
     def _storage_option_statements(self) -> "list[str]":
         if not type(self).table_storage_parameters:
@@ -687,12 +691,13 @@ class MySQLQueueStore(SQLSpecQueueStore):
         "metadata_json",
         "result_json",
     })
+    supports_native_uuid_id: "ClassVar[bool]" = False
 
     def create_table_statement(self) -> "str":
         """Return the MySQL table-only ``CREATE TABLE`` statement without inline indexes."""
         if not self._manage_schema:
             return ""
-        return self._create_mysql_table_statement(include_expiration=True, include_indexes=False)
+        return self._create_mysql_table_statement(include_indexes=False)
 
     def companion_indexes(self) -> "tuple[tuple[str, str], ...]":
         """Return MySQL companion ``ALTER TABLE ... ADD INDEX`` pairs."""
@@ -709,18 +714,15 @@ class MySQLQueueStore(SQLSpecQueueStore):
 
     def create_statements(self) -> "list[str]":
         """Return statements that create MySQL-family queue artifacts."""
-        return self._create_statements(include_expiration=True)
+        if not self._manage_schema:
+            return []
+        return [self._create_mysql_table_statement(include_indexes=True)]
 
     def drop_statements(self) -> "list[str]":
         """Return statements that drop MySQL-family queue artifacts."""
         if not self._manage_schema:
             return []
         return [self._to_sql(sql.drop_table(self.table_name).if_exists())]
-
-    def _create_statements(self, *, include_expiration: "bool") -> "list[str]":
-        if not self._manage_schema:
-            return []
-        return [self._create_mysql_table_statement(include_expiration=include_expiration, include_indexes=True)]
 
     def _mysql_index_definitions(self) -> "tuple[tuple[str, str], ...]":
         return (
@@ -752,10 +754,7 @@ class MySQLQueueStore(SQLSpecQueueStore):
             ),
         )
 
-    def _create_mysql_table_statement(
-        self, *, include_expiration: "bool" = True, include_indexes: "bool" = True
-    ) -> "str":
-        expiration_column = f"{self._quoted_col('expires_at')} {self._timestamp_type()}," if include_expiration else ""
+    def _create_mysql_table_statement(self, *, include_indexes: "bool" = True) -> "str":
         inline_indexes = ""
         if include_indexes:
             index_clauses = ",\n            ".join(
@@ -779,7 +778,7 @@ class MySQLQueueStore(SQLSpecQueueStore):
             {self._quoted_col("max_retries")} {self._integer_type()} NOT NULL,
             {self._quoted_col("retry_count")} {self._integer_type()} NOT NULL,
             {self._quoted_col("scheduled_at")} {self._timestamp_type()},
-            {expiration_column}
+            {self._quoted_col("expires_at")} {self._timestamp_type()},
             {self._quoted_col("created_at")} {self._timestamp_type()} NOT NULL,
             {self._quoted_col("queued_at")} {self._timestamp_type()} NOT NULL,
             {self._quoted_col("started_at")} {self._timestamp_type()},

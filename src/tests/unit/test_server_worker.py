@@ -19,8 +19,9 @@ from pytest import MonkeyPatch
 
 from litestar_queues import QueueConfig, WorkerConfig
 from litestar_queues.exceptions import QueueConfigurationError
+from litestar_queues.namespace import QueueNamespace
 from litestar_queues.worker import invocation
-from litestar_queues.worker.runtime import _WorkerStage, _WorkerStageError
+from litestar_queues.worker.runtime import WorkerRunResult, _WorkerStage, _WorkerStageError
 from litestar_queues.worker.supervisor import (
     _POSIX_SIGKILL,
     _WINDOWS_CONTROL_C_EXIT,
@@ -36,13 +37,14 @@ from litestar_queues.worker.supervisor import (
     _resolve_queue_plugin,
     _run_child,
     _select_process_context,
+    _stop_event_bridge,
     _verified_kill_process_group,
     _worker_process_main,
     _WorkerLaunchSpec,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import AsyncIterator, Iterator
 
 
 @contextlib.contextmanager
@@ -981,10 +983,11 @@ async def test_run_child_bridges_parent_loss_independently_and_releases_ipc_wait
     stop_event = BlockingEvent()
     connection = _FakeConnection()
 
-    def create_service() -> object:
-        return object()
+    @contextlib.asynccontextmanager
+    async def open_worker_service(_app: "object | None" = None) -> "AsyncIterator[object]":
+        yield object()
 
-    plugin = SimpleNamespace(config=object(), create_worker_service=create_service)
+    plugin = SimpleNamespace(config=SimpleNamespace(names=QueueNamespace()), open_worker_service=open_worker_service)
     parent = SimpleNamespace(sentinel=object(), close=lambda: parent_closed.append("closed"))
 
     def wait_for_parent(objects: Sequence[object]) -> list[object]:
@@ -1062,14 +1065,15 @@ async def test_run_child_finishes_when_stop_event_set_fails() -> None:
         del service, config, graceful_stop, force_stop, ready
         return WorkerRunResult.CLEAN
 
-    def create_service() -> object:
-        return object()
+    @contextlib.asynccontextmanager
+    async def open_worker_service(_app: "object | None" = None) -> "AsyncIterator[object]":
+        yield object()
 
     parent_closed: list[str] = []
     stop_event = FailingReleaseEvent()
     child = asyncio.create_task(
         _run_child(
-            SimpleNamespace(config=object(), create_worker_service=create_service),  # type: ignore[arg-type]
+            SimpleNamespace(config=SimpleNamespace(names=QueueNamespace()), open_worker_service=open_worker_service),  # type: ignore[arg-type]
             cast("Any", stop_event),
             cast("Any", _FakeConnection()),
             100,
@@ -1229,3 +1233,76 @@ def test_console_break_handling_is_left_alone_off_windows(monkeypatch: MonkeyPat
         assert signal.getsignal(_SPARE_SIGNAL) is original
 
     assert signal.getsignal(_SPARE_SIGNAL) is original
+
+
+@pytest.mark.parametrize("loop_closed", [False, True])
+def test_stop_event_bridge_signals_graceful_stop_and_tolerates_closed_loop(loop_closed: bool) -> None:
+    calls: list[Callable[[], None]] = []
+    graceful = _FakeEvent()
+    completed = threading.Event()
+    stop_event = threading.Event()
+    stop_event.set()
+
+    class _LoopStub:
+        def is_closed(self) -> bool:
+            return loop_closed
+
+        def call_soon_threadsafe(self, callback: Callable[[], None]) -> None:
+            calls.append(callback)
+
+    _stop_event_bridge(stop_event, cast("Any", _LoopStub()), cast("Any", graceful), completed)
+    for callback in calls:
+        callback()
+
+    assert graceful.set_calls == (0 if loop_closed else 1)
+
+
+@pytest.mark.anyio
+async def test_run_child_closes_parent_when_stop_bridge_join_raises(monkeypatch: MonkeyPatch) -> None:
+    async def finished_runner(
+        service: object,
+        config: object,
+        *,
+        graceful_stop: asyncio.Event,
+        force_stop: asyncio.Event,
+        ready: Callable[[], None],
+    ) -> WorkerRunResult:
+        del service, config, graceful_stop, force_stop, ready
+        return WorkerRunResult.CLEAN
+
+    @contextlib.asynccontextmanager
+    async def open_worker_service(_app: "object | None" = None) -> "AsyncIterator[object]":
+        yield object()
+
+    class _AliveStopThread:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        def start(self) -> None:
+            return None
+
+        def is_alive(self) -> bool:
+            return True
+
+        def join(self, _timeout: float | None = None) -> None:
+            return None
+
+    async def failing_to_thread(*_args: object, **_kwargs: object) -> None:
+        message = "join failed"
+        raise RuntimeError(message)
+
+    parent_closed: list[str] = []
+    monkeypatch.setattr(asyncio, "to_thread", failing_to_thread)
+
+    with pytest.raises(RuntimeError, match="join failed"):
+        await _run_child(
+            SimpleNamespace(config=SimpleNamespace(names=QueueNamespace()), open_worker_service=open_worker_service),  # type: ignore[arg-type]
+            cast("Any", _FakeEvent()),
+            cast("Any", _FakeConnection()),
+            101,
+            SimpleNamespace(sentinel=object(), close=lambda: parent_closed.append("closed")),  # type: ignore[arg-type]
+            _runner=finished_runner,
+            _thread_factory=cast("Any", _AliveStopThread),
+        )
+
+    assert parent_closed == ["closed"]

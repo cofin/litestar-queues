@@ -22,6 +22,14 @@ logger = logging.getLogger(__name__)
 EventBufferKey: TypeAlias = str | tuple[str, str, str | None]
 SinkPublish = Callable[[Sequence[tuple["QueueEvent", Sequence[str]]]], Awaitable[None]]
 RecordDrop = Callable[[str], None]
+_active_drain: "ContextVar[_DrainToken | None]" = ContextVar("queue_live_event_drain", default=None)
+
+
+def event_buffer_key(event: "QueueEvent") -> "EventBufferKey":
+    """Return the buffer key used for scoped flushes."""
+    if event.task_id is not None:
+        return event.task_id
+    return ("scope", event.scope, event.scope_key)
 
 
 @dataclass(slots=True)
@@ -29,6 +37,7 @@ class _BufferedEvent:
     key: "EventBufferKey"
     event: "QueueEvent"
     channels: "tuple[str, ...]"
+    drained: "bool" = False
 
 
 @dataclass(slots=True)
@@ -47,9 +56,6 @@ class _DrainToken:
     active: "bool" = True
 
 
-_active_drain: "ContextVar[_DrainToken | None]" = ContextVar("queue_live_event_drain", default=None)
-
-
 def _in_live_event_callback() -> "bool":
     """Return whether this call descends from a still-active live drain."""
     token = _active_drain.get()
@@ -60,16 +66,19 @@ class LiveEventBuffer:
     """Bounded producer-side buffer for live queue event delivery."""
 
     __slots__ = (
+        "_close_task",
         "_condition",
         "_config",
         "_deferred",
         "_deferred_size",
         "_drain_lock",
+        "_live_count",
         "_logger",
         "_order",
         "_pending",
         "_record_drop",
         "_sink_publish",
+        "_state",
         "_stop_event",
         "_task",
         "_warned_drop",
@@ -93,16 +102,21 @@ class LiveEventBuffer:
         self._deferred_size = 0
         self._order: "deque[_BufferedEvent]" = deque()
         self._pending: "dict[EventBufferKey, list[_BufferedEvent]]" = {}
+        self._live_count = 0
         self._stop_event = asyncio.Event()
         self._task: "asyncio.Task[None] | None" = None
+        self._close_task: "asyncio.Task[None] | None" = None
+        self._state = "open"
         self._warned_drop = False
 
     async def add(self, event: "QueueEvent", channels: "Sequence[str]") -> "None":
         """Add an event to the buffer, applying configured overflow behavior."""
+        self._ensure_open()
         item = _BufferedEvent(key=event_buffer_key(event), event=event, channels=tuple(channels))
         should_flush = False
         async with self._condition:
-            while len(self._order) >= self._max_pending:
+            self._ensure_open()
+            while self._live_count >= self._max_pending:
                 overflow = self._config.overflow
                 if overflow == "drop_oldest":
                     self._drop_oldest()
@@ -117,15 +131,18 @@ class LiveEventBuffer:
                     msg = "A reentrant live event callback cannot block on its own full buffer."
                     raise QueueEventBufferFull(msg)
                 await self._condition.wait()
+                self._ensure_open()
             if (
                 self._drain_token() is not None
-                and len(self._order) + 1 >= self._batch_size
-                and self._deferred_size + len(self._order) + 1 > self._max_pending
+                and self._live_count + 1 >= self._batch_size
+                and self._deferred_size + self._live_count + 1 > self._max_pending
             ):
                 msg = "The reentrant live event delivery queue is full."
                 raise QueueEventBufferFull(msg)
-            self._append(item)
-            should_flush = len(self._order) >= self._batch_size
+            self._order.append(item)
+            self._pending.setdefault(item.key, []).append(item)
+            self._live_count += 1
+            should_flush = self._live_count >= self._batch_size
         if should_flush:
             await self.flush()
 
@@ -139,6 +156,8 @@ class LiveEventBuffer:
         A callback cannot block on its own full queue: explicit overflow raises
         ``QueueEventBufferFull`` while ordinary producer overflow is unchanged.
         """
+        if self._drain_token() is None:
+            self._ensure_open()
         await self._dispatch(key=key, release=release)
 
     def bind_release(self, release: "Callable[[], Awaitable[None]]") -> "Callable[[], Awaitable[None]]":
@@ -154,6 +173,50 @@ class LiveEventBuffer:
 
         return bound_release
 
+    def start(self) -> "None":
+        """Start the interval flush loop, reopening the buffer after a completed stop."""
+        if self._state == "closing":
+            msg = "Cannot start live event buffer while it is closing."
+            raise QueueConfigurationError(msg)
+        if self._state == "closed":
+            self._state = "open"
+            self._close_task = None
+        if self._task is not None and not self._task.done():
+            return
+        if self._stop_event.is_set():
+            self._stop_event = asyncio.Event()
+        self._task = asyncio.create_task(self._run())
+
+    async def stop(self) -> "None":
+        """Stop the interval loop and drain all remaining buffered events."""
+        if self._drain_token() is not None:
+            msg = "Cannot stop the live event buffer from its active delivery callback."
+            raise QueueConfigurationError(msg)
+        if self._state == "closed":
+            return
+        if self._close_task is None:
+            self._state = "closing"
+            self._stop_event.set()
+            self._close_task = asyncio.create_task(self._close())
+        cancelled: asyncio.CancelledError | None = None
+        while True:
+            try:
+                await asyncio.shield(self._close_task)
+            except asyncio.CancelledError as exc:
+                if self._close_task.cancelled():
+                    raise
+                cancelled = exc
+            except Exception:
+                if cancelled is not None:
+                    with contextlib.suppress(Exception):
+                        self._logger.warning("Final live event drain failed during cancellation.", exc_info=True)
+                    raise cancelled from None
+                raise
+            else:
+                break
+        if cancelled is not None:
+            raise cancelled
+
     def _drain_token(self) -> "_DrainToken | None":
         token = _active_drain.get()
         return token if token is not None and token.owner is self and token.active else None
@@ -163,7 +226,7 @@ class LiveEventBuffer:
     ) -> "None":
         if self._drain_token() is not None:
             async with self._condition:
-                count = len(self._order) if key is None else len(self._pending.get(key, ()))
+                count = self._live_count if key is None else len(self._pending.get(key, ()))
                 if not count and release is None:
                     return
                 if self._deferred_size + max(1, count) > self._max_pending:
@@ -230,43 +293,42 @@ class LiveEventBuffer:
                 )
         return primary
 
-    def start(self) -> "None":
-        """Start the interval flush loop if it is not already running."""
-        if self._task is not None and not self._task.done():
-            return
-        if self._stop_event.is_set():
-            self._stop_event = asyncio.Event()
-        self._task = asyncio.create_task(self._run())
-
-    async def stop(self) -> "None":
-        """Stop the interval loop and drain all remaining buffered events."""
-        if self._drain_token() is not None:
-            msg = "Cannot stop the live event buffer from its active delivery callback."
+    def _ensure_open(self) -> "None":
+        if self._state != "open":
+            msg = "Live event buffer is closing or closed."
             raise QueueConfigurationError(msg)
+
+    async def _close(self) -> "None":
         task, self._task = self._task, None
-        self._stop_event.set()
+        async with self._condition:
+            self._condition.notify_all()
         error: BaseException | None = None
-        if task is not None:
-            try:
-                outcomes = await asyncio.gather(task, return_exceptions=True)
-                if isinstance(outcomes[0], BaseException) and not isinstance(outcomes[0], asyncio.CancelledError):
-                    error = outcomes[0]
-            except asyncio.CancelledError as exc:
-                error = exc
         try:
-            await self.flush()
-        except (Exception, asyncio.CancelledError) as exc:
-            if error is None:
-                error = exc
-            else:
-                secondary = exc
-                if isinstance(error, Exception) and isinstance(exc, asyncio.CancelledError):
-                    secondary, error = error, exc
-                with contextlib.suppress(Exception):
-                    self._logger.warning(
-                        "Final live event drain also failed.",
-                        exc_info=(type(secondary), secondary, secondary.__traceback__),
-                    )
+            if task is not None:
+                try:
+                    outcomes = await asyncio.gather(task, return_exceptions=True)
+                    if isinstance(outcomes[0], BaseException) and not isinstance(outcomes[0], asyncio.CancelledError):
+                        error = outcomes[0]
+                except asyncio.CancelledError as exc:
+                    error = exc
+            try:
+                await self.flush()
+            except (Exception, asyncio.CancelledError) as exc:
+                if error is None:
+                    error = exc
+                else:
+                    secondary = exc
+                    if isinstance(error, Exception) and isinstance(exc, asyncio.CancelledError):
+                        secondary, error = error, exc
+                    with contextlib.suppress(Exception):
+                        self._logger.warning(
+                            "Final live event drain also failed.",
+                            exc_info=(type(secondary), secondary, secondary.__traceback__),
+                        )
+        finally:
+            async with self._condition:
+                self._state = "closed"
+                self._condition.notify_all()
         if error is not None:
             raise error
 
@@ -290,28 +352,40 @@ class LiveEventBuffer:
     def _max_pending(self) -> "int":
         return max(1, self._config.max_pending)
 
-    def _append(self, item: "_BufferedEvent") -> "None":
-        self._order.append(item)
-        self._pending.setdefault(item.key, []).append(item)
-
     def _drop_oldest(self) -> "None":
+        self._discard_leading_drained()
+        if not self._order:
+            return
         item = self._order.popleft()
+        item.drained = True
+        self._live_count -= 1
         self._remove_from_pending(item)
         self._record_drop_for_event(item.event)
         self._condition.notify_all()
 
     def _drain(self, *, key: "EventBufferKey | None") -> "list[_BufferedEvent]":
         if key is None:
-            items = list(self._order)
+            items = [item for item in self._order if not item.drained]
+            for item in items:
+                item.drained = True
             self._order.clear()
             self._pending.clear()
+            self._live_count = 0
             return items
         items = self._pending.pop(key, [])
         if not items:
             return []
-        item_ids = {id(item) for item in items}
-        self._order = deque(item for item in self._order if id(item) not in item_ids)
+        for item in items:
+            item.drained = True
+        self._live_count -= len(items)
+        self._discard_leading_drained()
+        if len(self._order) > max(self._live_count * 2, self._max_pending):
+            self._order = deque(item for item in self._order if not item.drained)
         return items
+
+    def _discard_leading_drained(self) -> "None":
+        while self._order and self._order[0].drained:
+            self._order.popleft()
 
     def _remove_from_pending(self, item: "_BufferedEvent") -> "None":
         items = self._pending.get(item.key)
@@ -331,10 +405,3 @@ class LiveEventBuffer:
             "Queue event buffer full; dropping event",
             extra={"queue_event_scope": event.scope, "queue_event_type": event.type},
         )
-
-
-def event_buffer_key(event: "QueueEvent") -> "EventBufferKey":
-    """Return the buffer key used for scoped flushes."""
-    if event.task_id is not None:
-        return event.task_id
-    return ("scope", event.scope, event.scope_key)

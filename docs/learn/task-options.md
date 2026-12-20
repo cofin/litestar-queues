@@ -14,7 +14,11 @@ Every `@task` declaration sets default scheduling, timeout, thread-offloading, a
 
 - **Priority (`priority: int = 0`)**: Higher integers are claimed before lower integers within the same due window (`priority=10` runs before `priority=0`).
 - **Relative Delay (`run_after: float | timedelta | None`)**: Defers initial eligibility by adding the duration to the enqueue timestamp and storing the record with `status="scheduled"`.
-- **Absolute Schedule (`scheduled_at: datetime | None`)**: Passed at `enqueue(..., scheduled_at=...)` to schedule a task for a specific UTC timestamp. Naive `datetime` objects are interpreted as UTC.
+- **Absolute Schedule (`scheduled_at: datetime | None`)**: Schedules a task for a specific UTC timestamp. Naive `datetime` objects are interpreted as UTC. Passing both `scheduled_at` and `run_after` to `QueueService.enqueue()` raises `ValueError`.
+
+## Decoding Stored Argument Types
+
+Set `decode_arguments=True` on `QueueConfig` (default `False`) or on `@task(..., decode_arguments=True)` (default `None`, inherits `QueueConfig.decode_arguments`) to convert persisted JSON arguments back into annotated parameter types such as `UUID`, `Enum`, or `msgspec.Struct`. Decoding runs through `msgspec.convert(..., strict=False, str_keys=True)` and raises `NonRetryableError` if conversion fails. Injected dependencies and `_task_context` are skipped.
 
 ## Lifecycle Clocks
 
@@ -29,35 +33,34 @@ Every `@task` declaration sets default scheduling, timeout, thread-offloading, a
 !!! note "Expiration Evaluates Relative to Scheduled Time"
     When both `run_after` (or `scheduled_at`) and `expires_in` are set, `expires_at` is computed as `scheduled_at + expires_in`, giving a delayed task its full expiration window once it becomes due.
 
-## Synchronous Callables & Thread Offloading
+## Synchronous Callables and Thread Offloading
 
-`litestar-queues` runs on an asyncio event loop. Synchronous `def` task functions are offloaded to a managed `ThreadPoolExecutor` (`QueueConfig.sync_thread_pool_size`, defaulting to `min(32, effective_cpu_count + 4)`).
+`litestar-queues` runs on an asyncio event loop. Synchronous `def` task functions default to running on a managed `ThreadPoolExecutor` (`QueueConfig.sync_thread_pool_size`, defaulting to `min(32, effective_cpu_count + 4)`).
 
 | Function Kind | `sync_to_thread` Setting | Runtime Behavior |
 | :--- | :--- | :--- |
-| `async def` | `None` or `False` | Awaited directly on the worker event loop |
-| `async def` | `True` | Rejected with `QueueConfigurationError` at registration |
-| `def` (sync) | `None` (default) | Offloaded to the `QueueService` thread pool and emits `QueueWarning` recommending explicit `sync_to_thread=True` |
-| `def` (sync) | `True` | Offloaded to the `QueueService` thread pool without warning |
-| `def` (sync) | `False` | Executed inline on the event loop thread (use only for fast, non-blocking CPU work) |
+| `async def` | `None` (default) | Awaited directly on the worker event loop |
+| `async def` | `True` or `False` | Emits `QueueWarning` (disable with `LITESTAR_WARN_SYNC_TO_THREAD_WITH_ASYNC=0`) and runs on the event loop |
+| `def` (sync) | `None` (default) or `True` | Offloaded to the `QueueService` thread pool without warning |
+| `def` (sync) | `False` | Executed inline on the event loop thread (use only for fast, non-blocking work) |
 
-## Task Identity & Deduplication
+## Task Identity and Deduplication
 
-Deduplication prevents duplicate queue records from piling up when producers submit redundant work.
+Deduplication stops duplicate queue records from piling up when producers submit redundant work.
 
 ### Identity Precedence Order
 
-When `QueueService.enqueue()` resolves the effective identity key stored on `QueuedTaskRecord.key`, it evaluates sources in strict precedence order:
+When `QueueService.enqueue()` resolves the effective identity key stored on `QueuedTaskRecord.key`, it evaluates sources in order:
 
 | Precedence | Source | Key Format | Description |
 | :--- | :--- | :--- | :--- |
 | Highest | `enqueue(..., key="...")` | Caller string | Explicit per-call deduplication key |
 | Second | `@task(..., key="...")` | Configured string | Static key declared on the task definition |
 | Third | `@task(..., unique_by="task")` | `lq:u:v1:task:<sha256>` | At most one active instance of the task name regardless of arguments |
-| Fourth | `@task(..., unique_by="arguments")` | `lq:u:v1:args:<sha256>` | Canonical JSON hash of `(task_name, bound_args, bound_kwargs)` |
+| Fourth | `@task(..., unique_by="arguments")` | `lq:u:v1:arguments:<sha256>` | Canonical JSON hash of `(task_name, bound_args, bound_kwargs)` |
 | Lowest | None configured | `None` | Every `enqueue()` creates a distinct `QueuedTaskRecord` |
 
-When `unique_by="arguments"` is active, `litestar-queues` binds positional and keyword arguments against the callable's `inspect.Signature`, applies default parameter values, normalizes collections, and hashes the serialized payload. Payloads exceeding `QueueConfig.max_argument_identity_bytes` (default `65536` bytes) raise `TaskIdentityTooLargeError`.
+When `unique_by="arguments"` is active, `litestar-queues` binds positional and keyword arguments against the callable's `inspect.Signature`, applies default parameter values, strips `_task_context`, and hashes compact sorted JSON. `QueueConfig.max_argument_identity_bytes` defaults to `None` (no size limit). When set to a positive integer, payloads exceeding that limit raise `TaskIdentityTooLargeError`.
 
 ### Identity Lifetime: Terminal vs Forever
 

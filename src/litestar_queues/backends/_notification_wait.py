@@ -54,7 +54,8 @@ class PendingNativeRead:
         done, _ = await asyncio.wait({task}, timeout=timeout)
         if task not in done:
             return None
-        self._task = None
+        if self._task is task:
+            self._task = None
         return task
 
     async def aclose(self) -> "None":

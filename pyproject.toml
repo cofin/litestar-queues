@@ -20,7 +20,7 @@ classifiers = [
   "Topic :: Software Development",
   "Typing :: Typed",
 ]
-dependencies = ["litestar>=2.25.0", "typing_extensions>=4.0.0"]
+dependencies = ["litestar>=2.25.0", "typing_extensions>=4.12.0"]
 description = "Task queues, workers, schedules, and backend integrations for Litestar"
 keywords = [
   "advanced-alchemy",
@@ -40,7 +40,7 @@ license = { text = "MIT" }
 name = "litestar-queues"
 readme = "README.md"
 requires-python = ">=3.11"
-version = "0.17.0"
+version = "0.18.0"
 
 [project.urls]
 Changelog = "https://cofin.github.io/litestar-queues/changelog"
@@ -54,7 +54,7 @@ Source = "https://github.com/cofin/litestar-queues"
 queues = "litestar_queues._cli:queues_group"
 
 [project.optional-dependencies]
-advanced-alchemy = ["advanced-alchemy>=1.13.0b2", "sqlalchemy>=2.0.41"]
+advanced-alchemy = ["advanced-alchemy>=1.13.0rc1", "sqlalchemy>=2.0.41"]
 cloud-tasks = ["google-cloud-tasks>=2.23.0"]
 cloudrun = ["google-cloud-run>=0.10.0"]
 dishka = ["dishka>=1.10.1,<2"]
@@ -105,7 +105,7 @@ allow-direct-references = true
 allow_dirty = true
 commit = false
 commit_args = "--no-verify"
-current_version = "0.17.0"
+current_version = "0.18.0"
 ignore_missing_files = false
 ignore_missing_version = false
 message = "chore(release): bump to v{new_version}"
@@ -151,7 +151,7 @@ version = "{current_version}"
 #####################
 [dependency-groups]
 benchmark-backends = [
-  "advanced-alchemy>=1.13.0b2",
+  "advanced-alchemy>=1.13.0rc1",
   "asyncpg>=0.30.0",
   "google-cloud-run>=0.10.0",
   "google-cloud-tasks>=2.23.0",
@@ -181,15 +181,15 @@ docs = [
   "zensical>=0.0.71",
 ]
 e2e = ["playwright>=1.50.0", "pytest-playwright>=0.7.0"]
-examples = ["aiosqlite>=0.20.0", "jinja2>=3.1.0", "litestar-vite>=0.26.1"]
+examples = ["aiosqlite>=0.20.0", "jinja2>=3.1.0", "litestar-vite>=0.36.2"]
 lint = ["mypy", "pyright", "ruff", "slotscheck"]
 test-adapters = [
   "adbc-driver-sqlite",
-  "advanced-alchemy>=1.13.0b2",
-  "google-cloud-spanner>=3.47.0",
+  "advanced-alchemy>=1.13.0rc1",
+  "google-cloud-spanner>=3.59.0",
   "hiredis",
   "libvalkey>=4.0.1",
-  "litestar-granian>=0.16.0b2",
+  "litestar-granian>=0.17.1",
   "numpy",
   "opentelemetry-api",
   "opentelemetry-sdk",
@@ -197,7 +197,7 @@ test-adapters = [
   "psutil",
   "pyarrow",
   "aio-pika>=10.0.1",
-  "pytest-databases>=0.20.0",
+  "pytest-databases>=0.22.0",
   "redis>=8.1.0",
   "sqlalchemy>=2.0.41",
   "sqlspec[adbc,aiosqlite,oracledb,aiomysql,psycopg,asyncpg,duckdb,psqlpy,asyncmy,arrow-odbc,cockroachdb,pymysql,spanner,litestar,mysql-connector,pymssql,mssql-python]>=0.72.2",
@@ -214,7 +214,7 @@ test-core = [
   "pytest-mock",
   "pytest-sugar",
   "pytest-timeout",
-  "pytest-xdist",
+  "pytest-xdist>=3.9.0",
 ]
 tests = [{ include-group = "test-core" }, { include-group = "test-adapters" }]
 

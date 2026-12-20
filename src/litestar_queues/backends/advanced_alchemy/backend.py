@@ -1,13 +1,14 @@
 """Advanced Alchemy queue backend."""
 
 import asyncio
+from collections.abc import Mapping
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 from uuid import UUID
 
 from advanced_alchemy.exceptions import IntegrityError as AdvancedAlchemyIntegrityError
-from sqlalchemy import delete, text, update
+from sqlalchemy import delete, or_, text, update
 from sqlalchemy import inspect as sqlalchemy_inspect
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError as SQLAlchemyIntegrityError
@@ -32,12 +33,13 @@ from litestar_queues.backends.advanced_alchemy.service import (
 from litestar_queues.backends.base import BaseQueueBackend, DispatchRepairCandidates, normalize_task_list_query
 from litestar_queues.exceptions import QueueConfigurationError
 from litestar_queues.models import HeartbeatTouchResult, QueueBackendCapabilities, TaskListPage, TaskReservation
-from litestar_queues.observability import create_observability_runtime
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Mapping, Sequence
+    from collections.abc import AsyncIterator, Sequence
+    from contextlib import AbstractAsyncContextManager
     from datetime import timedelta
 
+    from advanced_alchemy.config.asyncio import SQLAlchemyAsyncConfig
     from sqlalchemy.ext.asyncio import AsyncSession
 
     from litestar_queues.backends.advanced_alchemy._notifications import NotificationListener
@@ -51,12 +53,68 @@ if TYPE_CHECKING:
         TaskRequest,
         TaskStatus,
     )
-    from litestar_queues.observability import QueueObservabilityRuntimeProtocol
 
 __all__ = ("SQLAlchemyBackend",)
 
 _POSTGRES_NOTIFY_BACKEND = "postgres-listen-notify"
 _POSTGRES_NOTIFY_PAYLOAD = "tasks"
+_ServiceT = TypeVar("_ServiceT")
+_TASK_MODEL_COLUMNS = frozenset({
+    "id",
+    "created_at",
+    "queued_at",
+    "task_name",
+    "args_json",
+    "kwargs_json",
+    "queue",
+    "execution_backend",
+    "execution_profile",
+    "execution_ref",
+    "worker_id",
+    "status",
+    "priority",
+    "max_retries",
+    "retry_count",
+    "scheduled_at",
+    "expires_at",
+    "started_at",
+    "completed_at",
+    "heartbeat_at",
+    "dispatch_checked_at",
+    "result_json",
+    "error",
+    "task_key",
+    "metadata_json",
+})
+_EVENT_HISTORY_MODEL_COLUMNS = frozenset({
+    "created_at",
+    "event_id",
+    "event_type",
+    "task_id",
+    "task_name",
+    "queue",
+    "worker_id",
+    "execution_backend",
+    "execution_profile",
+    "actor_type",
+    "actor_id",
+    "stage",
+    "scope",
+    "scope_key",
+    "actor",
+    "entity",
+    "level",
+    "message",
+    "detail_json",
+    "progress_current",
+    "progress_total",
+    "progress_percent",
+    "duration_ms",
+    "sequence",
+    "occurred_at",
+})
+_MAINTENANCE_MODEL_COLUMNS = frozenset({"name", "token", "expires_at"})
+_TASK_RESERVATION_MODEL_COLUMNS = frozenset({"id", "created_at", "identity_key", "task_id", "task_name"})
 
 
 def _utc_now() -> "datetime":
@@ -75,6 +133,8 @@ class SQLAlchemyBackend(BaseQueueBackend):
     _task_reservation_service_class: 'type["QueueTaskReservationService"]'
 
     __slots__ = (
+        "_cached_driver_name",
+        "_driver_name_resolved",
         "_event_history_model_class",
         "_event_log",
         "_event_log_service_class",
@@ -84,7 +144,6 @@ class SQLAlchemyBackend(BaseQueueBackend):
         "_model_class",
         "_notification_listener",
         "_notifications",
-        "_observability_runtime",
         "_opened",
         "_service_class",
         "_sqlalchemy_config",
@@ -100,14 +159,37 @@ class SQLAlchemyBackend(BaseQueueBackend):
         backend_config = backend_config or SQLAlchemyBackendConfig()
         self._sqlalchemy_config = backend_config.sqlalchemy_config
         self._heartbeat_session_maker = backend_config.heartbeat_session_maker
-        self._model_class, self._service_class = self._resolve_model_classes(backend_config.model_class)
-        self._event_history_model_class, self._event_log_service_class = self._resolve_event_history_model_classes(
-            backend_config.event_history_model_class
+        self._model_class = self._validate_model_class(
+            backend_config.model_class,
+            config_attr="model_class",
+            mixin=QueueTaskModelMixin,
+            label="queue",
+            required_columns=_TASK_MODEL_COLUMNS,
         )
-        self._maintenance_model_class = self._resolve_maintenance_model_class(backend_config.maintenance_model_class)
-        self._task_reservation_model_class, self._task_reservation_service_class = (
-            self._resolve_task_reservation_model_classes(backend_config.task_reservation_model_class)
+        self._service_class = QueueTaskService.for_model(self._model_class)
+        self._event_history_model_class = self._validate_model_class(
+            backend_config.event_history_model_class,
+            config_attr="event_history_model_class",
+            mixin=QueueEventHistoryModelMixin,
+            label="event-log",
+            required_columns=_EVENT_HISTORY_MODEL_COLUMNS,
         )
+        self._event_log_service_class = QueueEventLogService.for_model(self._event_history_model_class)
+        self._maintenance_model_class = self._validate_model_class(
+            backend_config.maintenance_model_class,
+            config_attr="maintenance_model_class",
+            mixin=QueueMaintenanceModelMixin,
+            label="coordination",
+            required_columns=_MAINTENANCE_MODEL_COLUMNS,
+        )
+        self._task_reservation_model_class = self._validate_model_class(
+            backend_config.task_reservation_model_class,
+            config_attr="task_reservation_model_class",
+            mixin=QueueTaskReservationModelMixin,
+            label="reservation",
+            required_columns=_TASK_RESERVATION_MODEL_COLUMNS,
+        )
+        self._task_reservation_service_class = QueueTaskReservationService.for_model(self._task_reservation_model_class)
         self._notifications = backend_config.worker_wakeups
         self._wakeup_channel = (
             backend_config.wakeup_channel
@@ -118,8 +200,9 @@ class SQLAlchemyBackend(BaseQueueBackend):
         )
         self._event_poll_interval = backend_config.wakeup_poll_interval
         self._notification_listener: "NotificationListener | None" = None
-        self._observability_runtime: "QueueObservabilityRuntimeProtocol | None" = None
         self._event_log: "AdvancedAlchemyQueueEventLog | None" = None
+        self._cached_driver_name: "str | None" = None
+        self._driver_name_resolved = False
         self._opened = False
 
     @property
@@ -160,7 +243,14 @@ class SQLAlchemyBackend(BaseQueueBackend):
                 try:
                     await listener.close()
                 except (Exception, asyncio.CancelledError) as error:
-                    if primary is None or isinstance(error, asyncio.CancelledError):
+                    if primary is None:
+                        primary = error
+                    elif isinstance(error, asyncio.CancelledError) and not isinstance(primary, asyncio.CancelledError):
+                        with suppress(Exception):
+                            self._logger.warning(
+                                "Advanced Alchemy event-log cleanup failed before cancellation",
+                                exc_info=(type(primary), primary, primary.__traceback__),
+                            )
                         primary = error
                     else:
                         with suppress(Exception):
@@ -225,7 +315,7 @@ class SQLAlchemyBackend(BaseQueueBackend):
                 raise
             async with self._service() as service:
                 existing = await service.get_task_by_key(key)
-            if existing is None:
+            if existing is None or existing.is_terminal:
                 raise
             record = existing
         await self.notify_new_task(record)
@@ -255,6 +345,13 @@ class SQLAlchemyBackend(BaseQueueBackend):
         """Return a queued task record by deduplication key."""
         async with self._service() as service:
             return await service.get_task_by_key(key)
+
+    async def get_tasks(self, task_ids: "Sequence[UUID]") -> "list[QueuedTaskRecord]":
+        """Return existing queued task records matching ``task_ids``."""
+        if not task_ids:
+            return []
+        async with self._service() as service:
+            return await service.get_tasks(task_ids)
 
     async def list_tasks(
         self,
@@ -470,6 +567,8 @@ class SQLAlchemyBackend(BaseQueueBackend):
 
     async def null_heartbeats(self, task_ids: "list[UUID]", *, expected_retry_count: "int | None" = None) -> "None":
         """Clear ``heartbeat_at`` for the given task IDs."""
+        if not task_ids:
+            return
         async with self._heartbeat_operation() as service:
             await service.null_heartbeats(task_ids, expected_retry_count=expected_retry_count)
 
@@ -616,13 +715,6 @@ class SQLAlchemyBackend(BaseQueueBackend):
         self._increment_queue_metric("notify")
         self._record_wakeup_emitted()
 
-    async def notify_new_tasks(self, records: "Sequence[QueuedTaskRecord]") -> "None":
-        """Coalesce a batch of task records into at most one wakeup marker."""
-        due = tuple(record for record in records if record.status in {"pending", "scheduled"} and record.is_due)
-        if due:
-            await self.notify_new_task(due[0])
-            self._record_wakeup_coalesced(len(due) - 1)
-
     async def wait_for_wakeups(self, timeout: "float | None" = None) -> "bool":
         """Wait for a PostgreSQL worker wakeup marker when configured.
 
@@ -631,12 +723,19 @@ class SQLAlchemyBackend(BaseQueueBackend):
         """
         if not self._notifications_supported():
             return await super().wait_for_wakeups(timeout=timeout)
-        listener = self._get_notification_listener()
+        if self._notification_listener is None:
+            self._notification_listener = self._create_notification_listener()
+        listener = self._notification_listener
         await listener.start()
         if await self._has_due_tasks():
             self._increment_queue_metric("poll_fallback")
             return True
-        wait_timeout = self._event_poll_interval if self._event_poll_interval is not None else timeout
+        if self._event_poll_interval is None:
+            wait_timeout = timeout
+        elif timeout is None:
+            wait_timeout = self._event_poll_interval
+        else:
+            wait_timeout = min(self._event_poll_interval, timeout)
         notified = await listener.wait(wait_timeout)
         if notified:
             self._increment_queue_metric("listener_wakeup")
@@ -672,14 +771,15 @@ class SQLAlchemyBackend(BaseQueueBackend):
     async def acquire_maintenance(self, name: "str", token: "str", *, ttl: "timedelta") -> "bool":
         """Acquire maintenance ownership via a portable compare-and-set.
 
-        Updates an existing expired row for ``name`` to this token in one
-        transaction. If no row was expired, attempts a fresh insert in a
+        Updates an existing expired row or a row already owned by ``token`` in
+        one transaction. If no row matched, attempts a fresh insert in a
         separate transaction so a uniqueness race (live ownership held
         elsewhere) is treated as a denied acquisition.
 
         Returns:
             True when maintenance ownership is held under ``token``.
         """
+        self._ensure_opened()
         model = cast("Any", self._maintenance_model_class)
         now = _utc_now()
         new_expiry = now + ttl
@@ -688,7 +788,7 @@ class SQLAlchemyBackend(BaseQueueBackend):
                 "Any",
                 await session.execute(
                     update(model)
-                    .where(model.name == name, model.expires_at <= now)
+                    .where(model.name == name, or_(model.expires_at <= now, model.token == token))
                     .values(token=token, expires_at=new_expiry)
                     .execution_options(synchronize_session=False)
                 ),
@@ -710,6 +810,7 @@ class SQLAlchemyBackend(BaseQueueBackend):
         Returns:
             True when ownership held under ``token`` was deleted.
         """
+        self._ensure_opened()
         model = cast("Any", self._maintenance_model_class)
         async with self._session() as session, session.begin():
             result = cast(
@@ -722,10 +823,12 @@ class SQLAlchemyBackend(BaseQueueBackend):
             )
             return bool(result.rowcount == 1)
 
-    def _ensure_configured(self) -> "None":
-        if self._sqlalchemy_config is None:
+    def _ensure_configured(self) -> "SQLAlchemyAsyncConfig":
+        sqlalchemy_config = self._sqlalchemy_config
+        if sqlalchemy_config is None:
             msg = "SQLAlchemyBackend requires sqlalchemy_config."
             raise QueueConfigurationError(msg)
+        return sqlalchemy_config
 
     def _ensure_opened(self) -> "None":
         if not self._opened:
@@ -733,26 +836,39 @@ class SQLAlchemyBackend(BaseQueueBackend):
             raise RuntimeError(msg)
 
     def _driver_name(self) -> "str | None":
+        if self._driver_name_resolved:
+            return self._cached_driver_name
         sqlalchemy_config = self._sqlalchemy_config
-        if sqlalchemy_config is None or sqlalchemy_config.connection_string is None:
+        if sqlalchemy_config is None:
             return None
-        return make_url(sqlalchemy_config.connection_string).drivername
+        if sqlalchemy_config.connection_string is not None:
+            driver_name = make_url(sqlalchemy_config.connection_string).drivername
+        elif sqlalchemy_config.engine_instance is not None:
+            driver_name = sqlalchemy_config.engine_instance.url.drivername
+        else:
+            return None
+        self._cached_driver_name = driver_name
+        self._driver_name_resolved = True
+        return driver_name
 
     def _notifications_supported(self) -> "bool":
         return self._notifications and self._driver_name() in SUPPORTED_NOTIFY_DRIVERS
 
-    def _get_notification_listener(self) -> "NotificationListener":
-        if self._notification_listener is None:
-            self._notification_listener = self._create_notification_listener()
-        return self._notification_listener
-
     def _create_notification_listener(self) -> "NotificationListener":
         sqlalchemy_config = self._sqlalchemy_config
-        if sqlalchemy_config is None or sqlalchemy_config.connection_string is None:
+        if sqlalchemy_config is None:
             msg = "SQLAlchemyBackend requires sqlalchemy_config for PostgreSQL notifications."
             raise QueueConfigurationError(msg)
+        connection_string = sqlalchemy_config.connection_string
+        if connection_string is None and sqlalchemy_config.engine_instance is not None:
+            connection_string = sqlalchemy_config.engine_instance.url.render_as_string(hide_password=False)
+        if connection_string is None:
+            msg = "SQLAlchemyBackend requires sqlalchemy_config for PostgreSQL notifications."
+            raise QueueConfigurationError(msg)
+        raw_connect_args = sqlalchemy_config.engine_config_dict.get("connect_args")
+        connect_args = raw_connect_args if isinstance(raw_connect_args, Mapping) and raw_connect_args else None
         return create_notification_listener(
-            connection_string=sqlalchemy_config.connection_string, channel=self._wakeup_channel
+            connection_string=connection_string, channel=self._wakeup_channel, connect_args=connect_args
         )
 
     async def _send_notification_marker(self) -> "None":
@@ -772,162 +888,44 @@ class SQLAlchemyBackend(BaseQueueBackend):
             return bool(await service.list_pending(limit=1, queue=None, execution_backend=None))
 
     def _increment_queue_metric(self, name: "str", amount: "float" = 1.0) -> "None":
-        if amount == 0 or self.config is None or self.config.observability is None:
+        runtime = self._transport_observability_runtime
+        if amount == 0 or self.config is None or runtime is None:
             return
-        if self._observability_runtime is None:
-            self._observability_runtime = create_observability_runtime(
-                self.config.observability, namespace=self.config.names
-            )
-        self._observability_runtime.record_counter(
+        runtime.record_counter(
             f"litestar_queues.queue.{name}",
             int(amount),
             attributes={"messaging.system": self.config.names.root, "backend": "advanced-alchemy"},
         )
 
-    def _resolve_model_classes(
-        self, model_class: "type[object] | None"
-    ) -> 'tuple[type[QueueTaskModelMixin], type["QueueTaskService"]]':
+    @staticmethod
+    def _validate_model_class(
+        model_class: "type[object] | None",
+        *,
+        config_attr: "str",
+        mixin: "type[Any]",
+        label: "str",
+        required_columns: "frozenset[str]",
+    ) -> "type[Any]":
         if model_class is None:
-            msg = "SQLAlchemyBackendConfig.model_class must inherit QueueTaskModelMixin."
+            msg = f"SQLAlchemyBackendConfig.{config_attr} must inherit {mixin.__name__}."
             raise QueueConfigurationError(msg)
         try:
-            valid_model = issubclass(model_class, QueueTaskModelMixin)
+            valid_model = issubclass(model_class, mixin)
         except TypeError:
             valid_model = False
         if not valid_model:
-            msg = "SQLAlchemyBackendConfig.model_class must inherit QueueTaskModelMixin."
+            msg = f"SQLAlchemyBackendConfig.{config_attr} must inherit {mixin.__name__}."
             raise QueueConfigurationError(msg)
         if "__tablename__" not in model_class.__dict__:
-            msg = "SQLAlchemyBackendConfig.model_class must declare __tablename__."
+            msg = f"SQLAlchemyBackendConfig.{config_attr} must declare __tablename__."
             raise QueueConfigurationError(msg)
-        typed_model = cast("type[QueueTaskModelMixin]", model_class)
-        mapper = cast("Any", sqlalchemy_inspect(typed_model))
-        missing_columns = {
-            "id",
-            "created_at",
-            "queued_at",
-            "task_name",
-            "args_json",
-            "kwargs_json",
-            "queue",
-            "execution_backend",
-            "execution_profile",
-            "execution_ref",
-            "worker_id",
-            "status",
-            "priority",
-            "max_retries",
-            "retry_count",
-            "scheduled_at",
-            "started_at",
-            "completed_at",
-            "heartbeat_at",
-            "dispatch_checked_at",
-            "result_json",
-            "error",
-            "task_key",
-            "metadata_json",
-        } - {property_.key for property_ in mapper.column_attrs}
+        mapper = cast("Any", sqlalchemy_inspect(model_class))
+        missing_columns = required_columns - {property_.key for property_ in mapper.column_attrs}
         if missing_columns:
             columns = ", ".join(sorted(missing_columns))
-            msg = f"SQLAlchemyBackendConfig.model_class is missing queue columns: {columns}."
+            msg = f"SQLAlchemyBackendConfig.{config_attr} is missing {label} columns: {columns}."
             raise QueueConfigurationError(msg)
-        return typed_model, QueueTaskService.for_model(typed_model)
-
-    def _resolve_event_history_model_classes(
-        self, model_class: "type[object] | None"
-    ) -> 'tuple[type[QueueEventHistoryModelMixin], type["QueueEventLogService"]]':
-        if model_class is None:
-            msg = "SQLAlchemyBackendConfig.event_history_model_class must inherit QueueEventHistoryModelMixin."
-            raise QueueConfigurationError(msg)
-        try:
-            valid_model = issubclass(model_class, QueueEventHistoryModelMixin)
-        except TypeError:
-            valid_model = False
-        if not valid_model:
-            msg = "SQLAlchemyBackendConfig.event_history_model_class must inherit QueueEventHistoryModelMixin."
-            raise QueueConfigurationError(msg)
-        if "__tablename__" not in model_class.__dict__:
-            msg = "SQLAlchemyBackendConfig.event_history_model_class must declare __tablename__."
-            raise QueueConfigurationError(msg)
-        typed_model = cast("type[QueueEventHistoryModelMixin]", model_class)
-        mapper = cast("Any", sqlalchemy_inspect(typed_model))
-        missing_columns = {
-            "created_at",
-            "event_id",
-            "event_type",
-            "task_id",
-            "task_name",
-            "queue",
-            "worker_id",
-            "execution_backend",
-            "execution_profile",
-            "level",
-            "message",
-            "detail_json",
-            "progress_current",
-            "progress_total",
-            "progress_percent",
-            "sequence",
-            "occurred_at",
-        } - {property_.key for property_ in mapper.column_attrs}
-        if missing_columns:
-            columns = ", ".join(sorted(missing_columns))
-            msg = f"SQLAlchemyBackendConfig.event_history_model_class is missing event-log columns: {columns}."
-            raise QueueConfigurationError(msg)
-        return typed_model, QueueEventLogService.for_model(typed_model)
-
-    def _resolve_maintenance_model_class(
-        self, model_class: "type[object] | None"
-    ) -> "type[QueueMaintenanceModelMixin]":
-        if model_class is None:
-            msg = "SQLAlchemyBackendConfig.maintenance_model_class must inherit QueueMaintenanceModelMixin."
-            raise QueueConfigurationError(msg)
-        try:
-            valid_model = issubclass(model_class, QueueMaintenanceModelMixin)
-        except TypeError:
-            valid_model = False
-        if not valid_model:
-            msg = "SQLAlchemyBackendConfig.maintenance_model_class must inherit QueueMaintenanceModelMixin."
-            raise QueueConfigurationError(msg)
-        if "__tablename__" not in model_class.__dict__:
-            msg = "SQLAlchemyBackendConfig.maintenance_model_class must declare __tablename__."
-            raise QueueConfigurationError(msg)
-        typed_model = cast("type[QueueMaintenanceModelMixin]", model_class)
-        mapper = cast("Any", sqlalchemy_inspect(typed_model))
-        missing_columns = {"name", "token", "expires_at"} - {property_.key for property_ in mapper.column_attrs}
-        if missing_columns:
-            columns = ", ".join(sorted(missing_columns))
-            msg = f"SQLAlchemyBackendConfig.maintenance_model_class is missing coordination columns: {columns}."
-            raise QueueConfigurationError(msg)
-        return typed_model
-
-    def _resolve_task_reservation_model_classes(
-        self, model_class: "type[object] | None"
-    ) -> 'tuple[type[QueueTaskReservationModelMixin], type["QueueTaskReservationService"]]':
-        if model_class is None:
-            msg = "SQLAlchemyBackendConfig.task_reservation_model_class must inherit QueueTaskReservationModelMixin."
-            raise QueueConfigurationError(msg)
-        try:
-            valid_model = issubclass(model_class, QueueTaskReservationModelMixin)
-        except TypeError:
-            valid_model = False
-        if not valid_model:
-            msg = "SQLAlchemyBackendConfig.task_reservation_model_class must inherit QueueTaskReservationModelMixin."
-            raise QueueConfigurationError(msg)
-        if "__tablename__" not in model_class.__dict__:
-            msg = "SQLAlchemyBackendConfig.task_reservation_model_class must declare __tablename__."
-            raise QueueConfigurationError(msg)
-        typed_model = cast("type[QueueTaskReservationModelMixin]", model_class)
-        mapper = cast("Any", sqlalchemy_inspect(typed_model))
-        missing_columns = {"id", "created_at", "identity_key", "task_id", "task_name"} - {
-            property_.key for property_ in mapper.column_attrs
-        }
-        if missing_columns:
-            columns = ", ".join(sorted(missing_columns))
-            msg = f"SQLAlchemyBackendConfig.task_reservation_model_class is missing reservation columns: {columns}."
-            raise QueueConfigurationError(msg)
-        return typed_model, QueueTaskReservationService.for_model(typed_model)
+        return model_class
 
     async def reserve_identity(self, key: "str", *, task_id: "UUID", task_name: "str") -> "TaskReservation | None":
         """Reserve a forever identity via select-then-insert with an integrity fallback.
@@ -956,7 +954,7 @@ class SQLAlchemyBackend(BaseQueueBackend):
 
     async def has_identity(self, key: "str") -> "TaskReservation | None":
         """Return the reservation owning a reserved forever identity, if any."""
-        async with self._task_reservation_service() as service:
+        async with self._service_context(self._task_reservation_service_class, transactional=False) as service:
             model = await service.get_owner(key)
             return self._reservation_from_model(model) if model is not None else None
 
@@ -986,50 +984,37 @@ class SQLAlchemyBackend(BaseQueueBackend):
 
     @asynccontextmanager
     async def _session(self) -> "AsyncIterator[AsyncSession]":
-        self._ensure_configured()
-        sqlalchemy_config = self._sqlalchemy_config
-        if sqlalchemy_config is None:
-            msg = "SQLAlchemyBackend requires sqlalchemy_config."
-            raise QueueConfigurationError(msg)
+        sqlalchemy_config = self._ensure_configured()
         session_maker = sqlalchemy_config.create_session_maker()
         async with session_maker() as session:
             yield session
 
     @asynccontextmanager
-    async def _service(self) -> 'AsyncIterator["QueueTaskService"]':
+    async def _service_context(
+        self, service_class: "type[_ServiceT]", *, transactional: "bool"
+    ) -> "AsyncIterator[_ServiceT]":
         self._ensure_opened()
-        async with self._session() as session:
-            yield self._service_class(session=session)
+        if transactional:
+            async with self._session() as session, session.begin():
+                yield cast("Any", service_class)(session=session)
+        else:
+            async with self._session() as session:
+                yield cast("Any", service_class)(session=session)
 
-    @asynccontextmanager
-    async def _operation(self) -> 'AsyncIterator["QueueTaskService"]':
-        self._ensure_opened()
-        async with self._session() as session, session.begin():
-            yield self._service_class(session=session)
+    def _service(self) -> 'AbstractAsyncContextManager["QueueTaskService"]':
+        return self._service_context(self._service_class, transactional=False)
 
-    @asynccontextmanager
-    async def _event_log_service(self) -> 'AsyncIterator["QueueEventLogService"]':
-        self._ensure_opened()
-        async with self._session() as session:
-            yield self._event_log_service_class(session=session)
+    def _operation(self) -> 'AbstractAsyncContextManager["QueueTaskService"]':
+        return self._service_context(self._service_class, transactional=True)
 
-    @asynccontextmanager
-    async def _event_log_operation(self) -> 'AsyncIterator["QueueEventLogService"]':
-        self._ensure_opened()
-        async with self._session() as session, session.begin():
-            yield self._event_log_service_class(session=session)
+    def _event_log_service(self) -> 'AbstractAsyncContextManager["QueueEventLogService"]':
+        return self._service_context(self._event_log_service_class, transactional=False)
 
-    @asynccontextmanager
-    async def _task_reservation_service(self) -> 'AsyncIterator["QueueTaskReservationService"]':
-        self._ensure_opened()
-        async with self._session() as session:
-            yield self._task_reservation_service_class(session=session)
+    def _event_log_operation(self) -> 'AbstractAsyncContextManager["QueueEventLogService"]':
+        return self._service_context(self._event_log_service_class, transactional=True)
 
-    @asynccontextmanager
-    async def _task_reservation_operation(self) -> 'AsyncIterator["QueueTaskReservationService"]':
-        self._ensure_opened()
-        async with self._session() as session, session.begin():
-            yield self._task_reservation_service_class(session=session)
+    def _task_reservation_operation(self) -> 'AbstractAsyncContextManager["QueueTaskReservationService"]':
+        return self._service_context(self._task_reservation_service_class, transactional=True)
 
     @asynccontextmanager
     async def _heartbeat_operation(self) -> 'AsyncIterator["QueueTaskService"]':

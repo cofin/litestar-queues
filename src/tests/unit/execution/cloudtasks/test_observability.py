@@ -499,17 +499,28 @@ async def test_a_delivery_that_ran_the_task_is_counted_as_acknowledged(delivery:
     assert live.runtime.outcomes(DELIVERY_METRIC, DELIVERY_LABEL) == ["acknowledged"]
 
 
-async def test_a_delivery_for_a_record_someone_else_owns_is_counted_as_a_duplicate(
-    delivery: "Callable[..., Any]",
-) -> "None":
-    """At-least-once is the documented boundary, so its rate has to be visible."""
+async def test_a_delivery_for_a_record_someone_else_owns_requests_redelivery(delivery: "Callable[..., Any]") -> "None":
+    """A live running row requests redelivery instead of being counted as a duplicate."""
     live = await delivery()
     record = await live.service.enqueue(succeeds)
     claimed, _expired = await live.service.claim_task(record.id)
     assert claimed is not None
 
-    await live.post(record.id)
+    response = await live.post(record.id)
 
+    assert response.status_code == HTTP_UNAVAILABLE
+    assert live.runtime.outcomes(DELIVERY_METRIC, DELIVERY_LABEL) == ["retry_scheduled"]
+
+
+async def test_a_delivery_for_a_terminal_record_is_counted_as_a_duplicate(delivery: "Callable[..., Any]") -> "None":
+    """A cancelled row has already settled, so redelivery is acknowledged as a duplicate."""
+    live = await delivery()
+    record = await live.service.enqueue(succeeds)
+    await live.service.get_queue_backend().cancel_task(record.id)
+
+    response = await live.post(record.id)
+
+    assert response.status_code == HTTP_NO_CONTENT
     assert live.runtime.outcomes(DELIVERY_METRIC, DELIVERY_LABEL) == ["duplicate"]
 
 

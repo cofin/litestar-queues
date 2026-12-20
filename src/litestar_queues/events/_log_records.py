@@ -2,10 +2,13 @@
 
 from collections.abc import Mapping
 from copy import deepcopy
+from dataclasses import fields
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
 
 from litestar_queues.events.history import QueueEventLogRecord, extract_event_extras
+from litestar_queues.exceptions import QueueConfigurationError
+from litestar_queues.models import _ensure_utc_datetime
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -22,6 +25,7 @@ __all__ = (
     "optional_int",
     "optional_str",
     "parse_datetime",
+    "require_identical_event",
     "utc_now",
 )
 
@@ -63,6 +67,7 @@ def event_log_record_from_event(
         created_at=created_at or utc_now(),
         scope=event.scope,
         scope_key=event.scope_key,
+        actor=event_actor_key(event.actor),
         entity=event_entity_key(event.entity),
         extra=extra,
     )
@@ -81,9 +86,7 @@ def parse_datetime(value: "Any") -> "datetime":
         if isinstance(value, bytes | bytearray):
             value = bytes(value).decode()
         parsed = datetime.fromisoformat(str(value))
-    if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=UTC)
-    return parsed.astimezone(UTC)
+    return _ensure_utc_datetime(parsed)
 
 
 def utc_now() -> "datetime":
@@ -125,14 +128,40 @@ def event_entity_key(entity: "QueueEventEntityRef | Mapping[str, str] | None") -
     return f"{entity.type}:{entity.id}"
 
 
-def event_actor_key(actor: "QueueEventActor | Mapping[str, str] | None") -> "str | None":
+def event_actor_key(actor: "QueueEventActor | Mapping[str, str | None] | None") -> "str | None":
     """Return the canonical indexable key for an actor reference.
 
     Returns:
-        ``"{type}:{id}"``, or ``None`` when no actor is set.
+        ``"{type}:{id}"``, or ``None`` when no actor or missing components are set.
     """
     if actor is None:
         return None
     if isinstance(actor, Mapping):
-        return f"{actor['type']}:{actor['id']}"
-    return f"{actor.type}:{actor.id}"
+        actor_type = actor.get("type")
+        actor_id = actor.get("id")
+    else:
+        actor_type = actor.type
+        actor_id = actor.id
+    if not actor_type or not actor_id:
+        return None
+    return f"{actor_type}:{actor_id}"
+
+
+def require_identical_event(
+    stored: "QueueEventLogRecord", incoming: "QueueEventLogRecord", *, include_fields: "bool" = False
+) -> "None":
+    """Raise when a duplicate event-history record differs from the stored record.
+
+    Raises:
+        QueueConfigurationError: If any field other than ``created_at`` differs.
+    """
+    conflicts = [
+        field.name
+        for field in fields(stored)
+        if field.name != "created_at" and getattr(stored, field.name) != getattr(incoming, field.name)
+    ]
+    if not conflicts:
+        return
+    suffix = f": {', '.join(conflicts)}" if include_fields else ""
+    message = f"Conflicting immutable queue event history record for event ID {incoming.event_id!r}{suffix}."
+    raise QueueConfigurationError(message)

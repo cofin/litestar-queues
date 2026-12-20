@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 from sqlspec import sql
 from sqlspec.utils.text import split_qualified_identifier
 
+from litestar_queues.backends.sqlspec.maintenance import _oracle_ddl_block
 from litestar_queues.backends.sqlspec.schema import task_reservation_table_name_for, validate_table_name
 from litestar_queues.backends.sqlspec.stores._dialects import _NVARCHAR_MAX_THRESHOLD, _quote_tsql_identifier
 from litestar_queues.backends.sqlspec.stores.base import SQLSpecQueueStore, _adapter_name
@@ -42,12 +43,14 @@ class SQLSpecTaskReservationStore(SQLSpecQueueStore):
     def __init__(self, *args: "Any", **kwargs: "Any") -> "None":
         super().__init__(*args, **kwargs)
         self._column_map = {}
+        if self._data_dictionary_dialect_name() in {"postgres", "cockroachdb"}:
+            self._table_name = self._table_name.lower()
 
     def create_table_statement(self) -> "str":
         """Return the reservation ``CREATE TABLE`` statement."""
         if not self._manage_schema:
             return ""
-        return self._create_reservation_table_sql()
+        return self._qualify_created_table(self._to_sql(self._create_reservation_table_statement()))
 
     def companion_indexes(self) -> "tuple[tuple[str, str], ...]":
         """Return empty companion index tuple (reservation uses identity_key primary key only)."""
@@ -112,14 +115,6 @@ class SQLSpecTaskReservationStore(SQLSpecQueueStore):
             .column("created_at", self._timestamp_type(), not_null=True)
         )
 
-    def _create_reservation_table_sql(self) -> "str":
-        rendered = self._to_sql(self._create_reservation_table_statement())
-        unsplit_target = self._quote_unsplit_identifier(self.table_name)
-        split_target = self._quoted_table_name()
-        if unsplit_target != split_target:
-            rendered = rendered.replace(unsplit_target, split_target, 1)
-        return rendered
-
 
 class OracleQueueReservationStore(SQLSpecTaskReservationStore):
     """Oracle reservation store using version-compatible plain CREATE/DROP DDL."""
@@ -133,11 +128,9 @@ class OracleQueueReservationStore(SQLSpecTaskReservationStore):
         """Return a retry-safe CREATE TABLE block supported before Oracle 23c."""
         if not self._manage_schema:
             return ""
-        rendered = self._to_sql(self._create_reservation_table_statement(if_not_exists=False))
-        unsplit_target = self._quote_unsplit_identifier(self.table_name)
-        split_target = self._quoted_table_name()
-        if unsplit_target != split_target:
-            rendered = rendered.replace(unsplit_target, split_target, 1)
+        rendered = self._qualify_created_table(
+            self._to_sql(self._create_reservation_table_statement(if_not_exists=False))
+        )
         return _oracle_ddl_block(rendered, ignored_code=-955)
 
     def drop_statements(self) -> "list[str]":
@@ -294,17 +287,3 @@ def create_task_reservation_store(
     else:
         store_type = SQLSpecTaskReservationStore
     return store_type(config, table_name=table_name, manage_schema=manage_schema)
-
-
-def _oracle_ddl_block(statement: "str", *, ignored_code: "int") -> "str":
-    escaped = statement.replace("'", "''")
-    return f"""
-    BEGIN
-        EXECUTE IMMEDIATE '{escaped}';
-    EXCEPTION
-        WHEN OTHERS THEN
-            IF SQLCODE != {ignored_code} THEN
-                RAISE;
-            END IF;
-    END;
-    """

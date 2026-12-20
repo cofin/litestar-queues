@@ -1,9 +1,11 @@
 """OpenTelemetry, Prometheus, and SQLCommenter observability runtime for litestar-queues."""
 
+import threading
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol, cast
 from weakref import WeakKeyDictionary
 
+from litestar_queues import typing as _queue_typing
 from litestar_queues._correlation import (
     CORRELATION_ID_METADATA_KEY,
     bind_correlation_id,
@@ -12,21 +14,7 @@ from litestar_queues._correlation import (
 )
 from litestar_queues.exceptions import MissingDependencyError
 from litestar_queues.namespace import DEFAULT_NAMESPACE, QueueNamespace
-from litestar_queues.typing import (
-    OPENTELEMETRY_INSTALLED,
-    PROMETHEUS_INSTALLED,
-    OtelSpanKind,
-    OtelStatus,
-    OtelStatusCode,
-    PrometheusCounter,
-    PrometheusGauge,
-    PrometheusHistogram,
-    otel_context,
-    otel_metrics,
-    otel_propagate,
-    otel_trace,
-    prometheus_default_registry,
-)
+from litestar_queues.typing import OPENTELEMETRY_INSTALLED, PROMETHEUS_INSTALLED
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -79,6 +67,7 @@ _PROMETHEUS_COLLECTORS: "WeakKeyDictionary[Any, dict[str, Any]]" = WeakKeyDictio
 the same metric name is registered twice. Multiple queue services, workers, and
 backends in one process legitimately record the same metrics.
 """
+_PROMETHEUS_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,14 +119,14 @@ _TRANSPORT_METRIC_SPECS = {
 _VALUE_HISTOGRAM_BUCKETS = (1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0)
 
 
-def _validate_transport_metric(name: str, *, kind: str, unit: str, attributes: "Mapping[str, str]") -> None:
+def _validate_transport_metric(name: str, *, kind: str, unit: "str | None", attributes: "Mapping[str, str]") -> None:
     spec = _TRANSPORT_METRIC_SPECS.get(name)
     if spec is None:
         return
     if spec.kind != kind:
         msg = f"Transport metric {name!r} requires kind {spec.kind!r}, not {kind!r}."
         raise ValueError(msg)
-    if spec.unit != unit:
+    if unit is not None and spec.unit != unit:
         msg = f"Transport metric {name!r} requires unit {spec.unit!r}, not {unit!r}."
         raise ValueError(msg)
     actual = frozenset(attributes)
@@ -196,7 +185,10 @@ class ObservabilityConfig:
             return False
         if not OPENTELEMETRY_INSTALLED:
             return False
-        return app is not None and _has_otel_plugin(app)
+        return app is not None and any(
+            plugin.__class__.__name__ == "OpenTelemetryPlugin"
+            for plugin in getattr(getattr(app, "plugins", None), "plugins", ())
+        )
 
     def should_enable_prometheus(self, app: "Litestar | None" = None) -> "bool":
         """Return whether Prometheus metrics should be enabled.
@@ -235,7 +227,7 @@ class ObservabilityConfig:
         """
         if self.prometheus_registry is not None:
             return self.prometheus_registry
-        return prometheus_default_registry()
+        return _queue_typing.prometheus_default_registry()
 
 
 class QueueObservabilityRuntimeProtocol(Protocol):
@@ -317,6 +309,7 @@ class QueueObservabilityRuntime:
         "_durations",
         "_gauges",
         "_histograms",
+        "_lock",
         "_meter",
         "_namespace",
         "_otel_enabled",
@@ -351,6 +344,7 @@ class QueueObservabilityRuntime:
         self._durations: "dict[str, Any]" = {}
         self._gauges: "dict[str, Any]" = {}
         self._histograms: "dict[tuple[str, str], Any]" = {}
+        self._lock = threading.Lock()
 
     @property
     def sqlcommenter_enabled(self) -> "bool":
@@ -364,10 +358,12 @@ class QueueObservabilityRuntime:
             The configured OpenTelemetry tracer.
         """
         if self._tracer is None:
-            config = self._require_config()
-            self._tracer = otel_trace.get_tracer(
-                config.tracer_name or self._namespace.root, tracer_provider=config.tracer_provider
-            )
+            with self._lock:
+                if self._tracer is None:
+                    config = self._require_config()
+                    self._tracer = _queue_typing.otel_trace.get_tracer(
+                        config.tracer_name or self._namespace.root, tracer_provider=config.tracer_provider
+                    )
         return self._tracer
 
     def get_meter(self) -> "Any":
@@ -377,10 +373,12 @@ class QueueObservabilityRuntime:
             The configured OpenTelemetry meter.
         """
         if self._meter is None:
-            config = self._require_config()
-            self._meter = otel_metrics.get_meter(
-                config.meter_name or self._namespace.root, meter_provider=config.meter_provider
-            )
+            with self._lock:
+                if self._meter is None:
+                    config = self._require_config()
+                    self._meter = _queue_typing.otel_metrics.get_meter(
+                        config.meter_name or self._namespace.root, meter_provider=config.meter_provider
+                    )
         return self._meter
 
     def start_span(
@@ -399,11 +397,11 @@ class QueueObservabilityRuntime:
         if not self._otel_enabled:
             return None
         span_kind = (
-            OtelSpanKind.PRODUCER
+            _queue_typing.OtelSpanKind.PRODUCER
             if kind == "producer"
-            else OtelSpanKind.CONSUMER
+            else _queue_typing.OtelSpanKind.CONSUMER
             if kind == "consumer"
-            else OtelSpanKind.INTERNAL
+            else _queue_typing.OtelSpanKind.INTERNAL
         )
         runtime_attributes = dict(attributes)
         if runtime_attributes.get("messaging.system") == DEFAULT_NAMESPACE:
@@ -414,27 +412,29 @@ class QueueObservabilityRuntime:
             kind=span_kind,
             attributes=cast("Any", runtime_attributes),
         )
-        token = otel_context.attach(otel_trace.set_span_in_context(span))
+        token = _queue_typing.otel_context.attach(_queue_typing.otel_trace.set_span_in_context(span))
         return _SpanHandle(span, token)
 
     def end_span(self, span: "Any | None") -> "None":
         """End a span and restore the previous current span."""
         if span is None:
             return
-        otel_context.detach(span.token)
-        span.span.end()
+        try:
+            _queue_typing.otel_context.detach(span.token)
+        finally:
+            span.span.end()
 
     def record_exception(self, span: "Any | None", exc: "BaseException") -> "None":
         """Record an exception on a span and mark the span failed."""
         if span is None:
             return
         span.span.record_exception(exc)
-        span.span.set_status(OtelStatus(OtelStatusCode.ERROR, type(exc).__name__))
+        span.span.set_status(_queue_typing.OtelStatus(_queue_typing.OtelStatusCode.ERROR, type(exc).__name__))
 
     def set_status_error(self, span: "Any | None", description: "str") -> "None":
         """Mark a span as failed when no exception reached this frame."""
         if span is not None:
-            span.span.set_status(OtelStatus(OtelStatusCode.ERROR, description))
+            span.span.set_status(_queue_typing.OtelStatus(_queue_typing.OtelStatusCode.ERROR, description))
 
     def set_attribute(self, span: "Any | None", key: "str", value: "object") -> "None":
         """Set a span attribute if one was created."""
@@ -445,7 +445,7 @@ class QueueObservabilityRuntime:
         """Inject current W3C trace context into queue metadata."""
         if self._otel_enabled:
             carrier: "dict[str, str]" = {}
-            otel_propagate.inject(carrier)
+            _queue_typing.otel_propagate.inject(carrier)
             if carrier:
                 metadata[TRACE_CONTEXT_METADATA_KEY] = carrier
 
@@ -460,55 +460,58 @@ class QueueObservabilityRuntime:
         carrier = metadata.get(TRACE_CONTEXT_METADATA_KEY)
         if not isinstance(carrier, dict):
             return None
-        return cast("object | None", otel_propagate.extract(carrier))
+        return cast("object | None", _queue_typing.otel_propagate.extract(carrier))
 
     def record_counter(self, name: "str", value: "int" = 1, *, attributes: "Mapping[str, str]") -> "None":
         """Record a counter value for enabled metrics sinks."""
+        if not self.enabled:
+            return
+        canonical = self._canonical_name(name)
+        _validate_transport_metric(canonical, kind="counter", unit=None, attributes=attributes)
         name = self._runtime_name(name)
         if self._otel_enabled:
-            counter = self._counters.get(name)
-            if counter is None:
-                counter = self.get_meter().create_counter(name)
-                self._counters[name] = counter
+            counter = self._get_otel_instrument(self._counters, name, lambda meter: meter.create_counter(name))
             counter.add(value, attributes=dict(attributes))
         if self._prometheus_enabled:
             collector = self._prometheus_collector(
-                PrometheusCounter, name, _counter_name(name, self._metric_prefix()), attributes
+                _queue_typing.PrometheusCounter, name, _counter_name(canonical, self._metric_prefix()), attributes
             )
             collector.labels(**dict(attributes)).inc(value)
 
     def record_gauge_delta(self, name: "str", delta: "int" = 1, *, attributes: "Mapping[str, str]") -> "None":
         """Record a gauge delta for enabled metrics sinks."""
+        if not self.enabled:
+            return
+        canonical = self._canonical_name(name)
         name = self._runtime_name(name)
         if self._otel_enabled:
-            key = f"updown:{name}"
-            gauge = self._gauges.get(key)
-            if gauge is None:
-                gauge = self.get_meter().create_up_down_counter(name)
-                self._gauges[key] = gauge
+            gauge = self._get_otel_instrument(self._gauges, name, lambda meter: meter.create_up_down_counter(name))
             gauge.add(delta, attributes=dict(attributes))
         if self._prometheus_enabled:
             collector = self._prometheus_collector(
-                PrometheusGauge, name, _gauge_name(name, self._metric_prefix()), attributes
+                _queue_typing.PrometheusGauge, name, _counter_name(canonical, self._metric_prefix()), attributes
             )
             collector.labels(**dict(attributes)).inc(delta)
 
     def record_duration(self, name: "str", seconds: "float", *, attributes: "Mapping[str, str]") -> "None":
         """Record a duration for enabled metrics sinks."""
+        if not self.enabled:
+            return
+        canonical = self._canonical_name(name)
+        _validate_transport_metric(canonical, kind="duration", unit="s", attributes=attributes)
         name = self._runtime_name(name)
         if self._otel_enabled:
-            histogram = self._durations.get(name)
-            if histogram is None:
-                histogram = self.get_meter().create_histogram(name, unit="s")
-                self._durations[name] = histogram
+            histogram = self._get_otel_instrument(
+                self._durations, name, lambda meter: meter.create_histogram(name, unit="s")
+            )
             histogram.record(seconds, attributes=dict(attributes))
         if self._prometheus_enabled:
             collector = self._prometheus_collector(
-                PrometheusHistogram,
+                _queue_typing.PrometheusHistogram,
                 name,
-                _duration_name(name, self._metric_prefix()),
+                _duration_name(canonical, self._metric_prefix()),
                 attributes,
-                buckets=self._buckets(),
+                buckets=self._config.duration_buckets if self._config is not None else DEFAULT_DURATION_BUCKETS,
             )
             collector.labels(**dict(attributes)).observe(seconds)
 
@@ -516,24 +519,37 @@ class QueueObservabilityRuntime:
         """Record a non-duration histogram sample for enabled metric sinks."""
         if not self.enabled:
             return
-        _validate_transport_metric(self._canonical_name(name), kind="histogram", unit=unit, attributes=attributes)
+        canonical = self._canonical_name(name)
+        _validate_transport_metric(canonical, kind="histogram", unit=unit, attributes=attributes)
         name = self._runtime_name(name)
         if self._otel_enabled:
             key = (name, unit)
-            histogram = self._histograms.get(key)
-            if histogram is None:
-                histogram = self.get_meter().create_histogram(name, unit=unit)
-                self._histograms[key] = histogram
+            histogram = self._get_otel_instrument(
+                self._histograms, key, lambda meter: meter.create_histogram(name, unit=unit)
+            )
             histogram.record(value, attributes=dict(attributes))
         if self._prometheus_enabled:
             collector = self._prometheus_collector(
-                PrometheusHistogram,
+                _queue_typing.PrometheusHistogram,
                 name,
-                _histogram_name(name, unit, self._metric_prefix()),
+                _histogram_name(canonical, unit, self._metric_prefix()),
                 attributes,
                 buckets=_VALUE_HISTOGRAM_BUCKETS,
             )
             collector.labels(**dict(attributes)).observe(value)
+
+    def _get_otel_instrument(self, cache: "dict[Any, Any]", key: "Any", factory: "Any") -> "Any":
+        with self._lock:
+            instrument = cache.get(key)
+        if instrument is not None:
+            return instrument
+        meter = self.get_meter()
+        with self._lock:
+            instrument = cache.get(key)
+            if instrument is None:
+                instrument = factory(meter)
+                cache[key] = instrument
+            return instrument
 
     def _prometheus_collector(
         self,
@@ -548,23 +564,19 @@ class QueueObservabilityRuntime:
         Returns:
             The Prometheus collector for this metric name and registry.
         """
-        registry_collectors = _PROMETHEUS_COLLECTORS.setdefault(self._registry, {})
-        collector = registry_collectors.get(collector_name)
-        if collector is None:
-            collector = collector_type(
-                collector_name,
-                metric_name.replace(".", " "),
-                labelnames=tuple(attributes),
-                registry=self._registry,
-                **kwargs,
-            )
-            registry_collectors[collector_name] = collector
-        return collector
-
-    def _buckets(self) -> "tuple[float, ...]":
-        if self._config is None:
-            return DEFAULT_DURATION_BUCKETS
-        return self._config.duration_buckets
+        with _PROMETHEUS_LOCK:
+            registry_collectors = _PROMETHEUS_COLLECTORS.setdefault(self._registry, {})
+            collector = registry_collectors.get(collector_name)
+            if collector is None:
+                collector = collector_type(
+                    collector_name,
+                    metric_name.replace(".", " "),
+                    labelnames=tuple(attributes),
+                    registry=self._registry,
+                    **kwargs,
+                )
+                registry_collectors[collector_name] = collector
+            return collector
 
     def _require_config(self) -> "ObservabilityConfig":
         if self._config is None:
@@ -600,11 +612,6 @@ def create_observability_runtime(
     return QueueObservabilityRuntime(config, app=app, namespace=namespace)
 
 
-def _has_otel_plugin(app: "Litestar") -> "bool":
-    plugins = getattr(getattr(app, "plugins", None), "plugins", ())
-    return any(plugin.__class__.__name__ == "OpenTelemetryPlugin" for plugin in plugins)
-
-
 def _has_prometheus_middleware(app: "Litestar") -> "bool":
     """Detect Litestar's Prometheus wiring on the application.
 
@@ -626,28 +633,21 @@ def _has_prometheus_middleware(app: "Litestar") -> "bool":
 
 
 def _base_name(name: "str", prefix: "str | None") -> "tuple[str, str]":
-    prefix = prefix or DEFAULT_NAMESPACE
-    return prefix, name.removeprefix(f"{prefix}.").replace(".", "_")
+    resolved_prefix = prefix or DEFAULT_NAMESPACE
+    base = name.removeprefix(f"{resolved_prefix}.")
+    if base == name:
+        base = name.removeprefix(f"{DEFAULT_NAMESPACE}.")
+    return resolved_prefix, base.replace(".", "_")
 
 
 def _counter_name(name: "str", prefix: "str | None") -> "str":
-    """Build the Prometheus counter name.
+    """Build the Prometheus counter or gauge name.
 
     Counter instruments carry no ``.count`` suffix -- the instrument type already
     conveys it, and ``prometheus_client`` appends ``_total`` on export.
 
     Returns:
-        The Prometheus collector name for this counter.
-    """
-    prefix, base = _base_name(name, prefix)
-    return f"{prefix}_{base}"
-
-
-def _gauge_name(name: "str", prefix: "str") -> "str":
-    """Build the Prometheus gauge name.
-
-    Returns:
-        The Prometheus collector name for this gauge.
+        The Prometheus collector name for this counter or gauge.
     """
     prefix, base = _base_name(name, prefix)
     return f"{prefix}_{base}"

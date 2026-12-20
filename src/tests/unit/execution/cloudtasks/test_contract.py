@@ -128,7 +128,7 @@ async def test_schedule_persisted_is_a_no_op_for_a_polled_backend() -> "None":
     async with QueueService(
         QueueConfig(queue_backend="memory", execution_backend="local", worker=WorkerConfig(placement="external"))
     ) as service:
-        assert await service._schedule_persisted(record) is record
+        assert await service.schedule_persisted(record) is record
 
     assert scheduled == []
 
@@ -154,7 +154,7 @@ async def test_schedule_persisted_reloads_the_record_after_scheduling(
         assert record is not None
         scheduled.clear()
 
-        returned = await service._schedule_persisted(record)
+        returned = await service.schedule_persisted(record)
 
     assert scheduled == [record.id]
     assert returned.id == record.id

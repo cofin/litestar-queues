@@ -7,11 +7,12 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial
 from types import ModuleType
-from typing import TYPE_CHECKING, Any, ForwardRef, Literal, get_args, get_origin, get_type_hints
+from typing import TYPE_CHECKING, Annotated, Any, ForwardRef, Literal, get_args, get_origin, get_type_hints
 from weakref import WeakKeyDictionary
 
-from litestar_queues.events import QueueEventProducer
+from litestar_queues.events import QueueEventProducer, TaskExecutionContext
 from litestar_queues.exceptions import MissingDependencyError, QueueConfigurationError
+from litestar_queues.models import QueuedTaskRecord
 from litestar_queues.service import QueueService
 
 try:
@@ -26,8 +27,6 @@ if TYPE_CHECKING:
 
     from dishka import AsyncContainer, BaseScope
 
-    from litestar_queues.events import TaskExecutionContext
-    from litestar_queues.models import QueuedTaskRecord
     from litestar_queues.plugin import QueuePlugin
     from litestar_queues.task import Task
 
@@ -78,6 +77,7 @@ class DishkaTaskDependencyProvider:
         "_dependency_cache",
         "_open_services",
         "_owned_container",
+        "_pending_unbind",
         "_scope",
     )
 
@@ -91,6 +91,7 @@ class DishkaTaskDependencyProvider:
         self._bound_container: "AsyncContainer | None" = None
         self._owned_container: "AsyncContainer | None" = None
         self._open_services = 0
+        self._pending_unbind = False
         self._dependency_cache: "WeakKeyDictionary[object, dict[str, DependencyKey]]" = WeakKeyDictionary()
 
     def bind(self, container: "AsyncContainer") -> None:
@@ -102,6 +103,8 @@ class DishkaTaskDependencyProvider:
             msg = "Bind the Dishka container before starting QueueService."
             raise QueueConfigurationError(msg)
         self._bound_container = container
+        self._auto_bound_container = None
+        self._pending_unbind = False
 
     def bind_app_state(self, state: "Any") -> "bool":
         """Borrow ``dishka_container`` from application state when no container is bound.
@@ -109,13 +112,16 @@ class DishkaTaskDependencyProvider:
         Returns:
             ``True`` when an application-state container was auto-bound.
         """
-        if self._bound_container is not None or self._owned_container is not None:
-            return False
         if isinstance(state, Mapping) or callable(getattr(state, "get", None)):
             container = state.get("dishka_container")
         else:
             container = getattr(state, "dishka_container", None)
         if container is None:
+            return False
+        if self._bound_container is container and self._auto_bound_container is container and self._pending_unbind:
+            self._pending_unbind = False
+            return True
+        if self._bound_container is not None or self._owned_container is not None:
             return False
         self.bind(container)
         self._auto_bound_container = container
@@ -123,10 +129,15 @@ class DishkaTaskDependencyProvider:
 
     def unbind_app_state(self) -> "None":
         """Release an auto-bound application-state container after all services close."""
-        if self._auto_bound_container is not None and self._open_services == 0:
-            if self._bound_container is self._auto_bound_container:
-                self._bound_container = None
-            self._auto_bound_container = None
+        if self._auto_bound_container is None:
+            return
+        if self._open_services > 0:
+            self._pending_unbind = True
+            return
+        self._pending_unbind = False
+        if self._bound_container is self._auto_bound_container:
+            self._bound_container = None
+        self._auto_bound_container = None
 
     def dependency_parameter_names(self, task: "Task[..., object]") -> "frozenset[str]":
         """Return the positional-or-keyword and keyword-only parameters supplied by Dishka."""
@@ -141,9 +152,13 @@ class DishkaTaskDependencyProvider:
         if not self._open_services:
             return
         self._open_services -= 1
-        if self._open_services == 0 and self._owned_container is not None:
-            container, self._owned_container = self._owned_container, None
-            await container.close()
+        if self._open_services == 0:
+            if self._pending_unbind:
+                self._pending_unbind = False
+                self.unbind_app_state()
+            if self._owned_container is not None:
+                container, self._owned_container = self._owned_container, None
+                await container.close()
 
     @asynccontextmanager
     async def __call__(
@@ -154,10 +169,9 @@ class DishkaTaskDependencyProvider:
         Yields:
             The keyword arguments supplied by Dishka for this attempt.
         """
-        del record, context
         container = self._resolve_root_container()
         dependencies = self._task_dependencies(task)
-        child = container(scope=self._scope)
+        child = container(scope=self._scope, context={QueuedTaskRecord: record, TaskExecutionContext: context})
         containers = _AttemptContainers(root=container, child=child)
         async with child:
             token = _current_containers.set(containers)
@@ -244,8 +258,12 @@ class DishkaTaskDependencyProvider:
 
     @staticmethod
     def _contains_forward_ref(value: "Any") -> "bool":
-        if get_origin(value) is Literal:
+        origin = get_origin(value)
+        if origin is Literal:
             return False
+        if origin is Annotated:
+            args = get_args(value)
+            return bool(args) and DishkaTaskDependencyProvider._contains_forward_ref(args[0])
         if isinstance(value, (ForwardRef, str)):
             return True
         if isinstance(value, (list, tuple)):

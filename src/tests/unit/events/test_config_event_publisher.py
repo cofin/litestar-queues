@@ -5,7 +5,8 @@ import msgspec
 import pytest
 
 from litestar_queues import EventDeliveryConfig, QueueConfig, WorkerConfig
-from litestar_queues.events import QueueEvent, QueueEventsConfig, create_event_producer
+from litestar_queues.events import InMemoryQueueEventSink, QueueEvent, QueueEventsConfig, create_event_producer
+from litestar_queues.exceptions import QueueConfigurationError
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -104,3 +105,26 @@ def _estimate_wrapped_event_bytes(event: "QueueEvent") -> "int":
         "metadata": {"transport": "test"},
     }
     return len(msgspec.json.encode(payload))
+
+
+async def test_channels_false_ignores_fallback_channels_backend() -> None:
+    fallback = _RecordingChannelsBackend()
+    sink = InMemoryQueueEventSink()
+    config = QueueConfig(
+        worker=WorkerConfig(placement="external"),
+        queue_backend="memory",
+        events=QueueEventsConfig(channels=False, delivery=EventDeliveryConfig(buffer=None, sinks=(sink,))),
+    )
+    event = QueueEvent(type="task.log", scope="task", task_id="task-1", message="sink only")
+
+    await config.get_event_publisher(channels_backend=fallback).publish(event)
+    assert fallback.published == []
+    assert [entry.message for entry in sink.events] == ["sink only"]
+
+    empty_config = QueueConfig(
+        worker=WorkerConfig(placement="external"),
+        queue_backend="memory",
+        events=QueueEventsConfig(channels=False, delivery=EventDeliveryConfig(buffer=None)),
+    )
+    with pytest.raises(QueueConfigurationError, match="custom sink"):
+        empty_config.get_event_publisher(channels_backend=fallback)

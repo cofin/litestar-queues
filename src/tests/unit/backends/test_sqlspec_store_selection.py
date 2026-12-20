@@ -12,6 +12,7 @@ import types
 from datetime import UTC
 from typing import Any, ClassVar, cast
 from unittest.mock import MagicMock
+from uuid import UUID
 
 import pytest
 from sqlspec.adapters.asyncpg import AsyncpgConfig
@@ -23,16 +24,18 @@ from sqlspec.exceptions import MigrationError
 from sqlspec.migrations.schema import SchemaTarget
 from sqlspec.utils.serializers import from_json, to_json
 
-from litestar_queues.backends.sqlspec import SQLSpecBackendConfig
+from litestar_queues.backends.sqlspec import SQLSpecBackendConfig, SQLSpecQueueBackend
 from litestar_queues.backends.sqlspec.backend import _adapter_wakeup_transport, _events_queue_store, _match_store_class
-from litestar_queues.backends.sqlspec.event_log import SQLSpecQueueEventLogStore
+from litestar_queues.backends.sqlspec.event_log import SQLSpecQueueEventLogStore, create_event_log_store
 from litestar_queues.backends.sqlspec.extension import QUEUE_EXTENSION_NAME
+from litestar_queues.backends.sqlspec.maintenance import create_maintenance_store
 from litestar_queues.backends.sqlspec.migrations.reconcile import (
     downgrade,
     reconcile,
     reconcile_stores_async,
     reconcile_stores_sync,
 )
+from litestar_queues.backends.sqlspec.reservation import create_task_reservation_store
 from litestar_queues.backends.sqlspec.schema import event_history_table_name_for, maintenance_table_name_for
 from litestar_queues.backends.sqlspec.stores._dialects import MySQLQueueStore, PostgresQueueStore
 from litestar_queues.backends.sqlspec.stores.asyncpg import AsyncpgQueueStore
@@ -294,7 +297,9 @@ async def test_locking_probe_failure_cleans_owned_resources(cancelled: bool) -> 
         msg = "secondary cleanup failure"
         raise ValueError(msg)
 
-    backend = SQLSpecQueueBackend(backend_config=SQLSpecBackendConfig(sqlspec_config=PyMysqlConfig()))
+    pymysql_config = PyMysqlConfig()
+    pymysql_config.close_pool = close_pools  # type: ignore[method-assign]
+    backend = SQLSpecQueueBackend(backend_config=SQLSpecBackendConfig(sqlspec_config=pymysql_config))
     backend._sqlspec = cast("Any", types.SimpleNamespace(provide_session=session, close_all_pools=close_pools))
     with pytest.raises(type(failure)) as caught:
         await backend.open()
@@ -324,7 +329,13 @@ async def test_oracle_locking_capability_uses_actual_dictionary_flags(major: int
     cache = OracleVersionCache()
     cache.resolved = True
     cache.version = OracleVersionInfo(major)
-    driver = types.SimpleNamespace(data_dictionary=OracledbAsyncDataDictionary(), _oracle_version_cache=cache)
+
+    async def select_empty(*_args: Any, **_kwargs: Any) -> list[dict[str, Any]]:
+        return []
+
+    driver = types.SimpleNamespace(
+        data_dictionary=OracledbAsyncDataDictionary(), _oracle_version_cache=cache, select=select_empty
+    )
 
     @asynccontextmanager
     async def session(config: Any) -> Any:
@@ -457,14 +468,17 @@ def test_external_config_prefers_explicit_queue_store_class() -> "None":
 
 
 def test_resolve_adapter_name_handles_mock_objects_safely() -> "None":
-    """Mock instances without explicit adapter settings return empty string without recursing."""
-    mock_config = MagicMock()
-    assert _adapter_name(mock_config) == ""
+    """Plain namespace instances without adapter metadata or with cycles return empty string."""
+    empty_config = types.SimpleNamespace()
+    assert _adapter_name(empty_config) == ""
 
-    mock_store = MagicMock()
-    inner = types.SimpleNamespace(adapter_name="asyncpg")
-    mock_store._config = inner
-    assert _adapter_name(mock_store) == "asyncpg"
+    wrapper = types.SimpleNamespace(_config=types.SimpleNamespace(adapter_name="asyncpg"))
+    assert _adapter_name(wrapper) == "asyncpg"
+
+    cyclic_a = types.SimpleNamespace()
+    cyclic_b = types.SimpleNamespace(_config=cyclic_a)
+    cyclic_a._config = cyclic_b
+    assert _adapter_name(cyclic_a) == ""
 
 
 @pytest.mark.parametrize(
@@ -1663,3 +1677,363 @@ def test_asyncpg_family_stores_support_disabled_json_codecs(
     assert isinstance(serialized, str)
     assert store.deserialize_json(canonical, serialized) == expected
     assert store.deserialize_json(canonical, memoryview(serialized.encode("utf-8"))) == expected
+
+
+def test_supported_adapter_names_includes_adbc() -> "None":
+    """Unsupported adapter error text lists adbc among supported adapters."""
+    with pytest.raises(QueueConfigurationError, match=r"\badbc\b"):
+        _adapter_store_type(_fake_config("nonexistent_driver"))
+
+
+def test_native_uuid_id_and_custom_store_class_forwarding() -> "None":
+    """native_uuid_id switches queue task id DDL to UUID and omits kwarg when False for custom stores."""
+    pg_store = create_queue_store(_fake_config("asyncpg", dialect="postgres"), native_uuid_id=True)
+    assert pg_store._id_type() == "UUID"
+    assert '"id" UUID PRIMARY KEY' in pg_store.create_table_statement()
+    bulk = pg_store.bulk_touch_heartbeats(
+        touches=[{"task_id": "00000000-0000-0000-0000-000000000001", "expected_retry_count": 0, "metadata_json": "{}"}],
+        heartbeat_at="2026-07-06T22:00:00Z",
+    )
+    assert bulk is not None
+    assert "AS UUID" in bulk.sql
+
+    class LegacyCustomStore(SQLSpecQueueStore):
+        def __init__(self, config: "Any", *, table_name: "str | None" = None, **kwargs: "Any") -> "None":
+            assert "native_uuid_id" not in kwargs
+            super().__init__(config, table_name=table_name, **kwargs)
+
+    custom = create_queue_store(
+        _fake_config("sqlite", dialect="sqlite"), queue_store_class=LegacyCustomStore, native_uuid_id=False
+    )
+    assert isinstance(custom, LegacyCustomStore)
+
+
+def test_reconcile_honors_queue_settings_queue_store_class() -> "None":
+    """reconcile() allows an explicit queue_store_class supplied in extension settings."""
+
+    class CustomSettingsStore(SQLSpecQueueStore):
+        data_dictionary_dialect: "ClassVar[str | None]" = "sqlite"
+
+    config = _fake_config("spanner", is_async=False, dialect="sqlite")
+    config.extension_config = {QUEUE_EXTENSION_NAME: {"queue_store_class": CustomSettingsStore}}
+    catalog = _SpyIndexCatalog(dialect="sqlite")
+    driver = _SpySyncReconcileDriver(catalog=catalog)
+    context = types.SimpleNamespace(config=config, driver=driver, is_async_driver=False, extension_config={})
+
+    assert reconcile(cast("Any", context)) is None
+    assert any("CREATE TABLE" in stmt for stmt in driver.scripts)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_third_party_adapter_forwards_queue_store_class_to_maintenance_and_reconcile(is_async: "bool") -> "None":
+    """Non-Spanner custom adapters honor queue_store_class in maintenance and direct reconcile."""
+
+    class CustomThirdPartyStore(SQLSpecQueueStore):
+        __slots__ = ()
+        data_dictionary_dialect: "ClassVar[str | None]" = "sqlite"
+
+    config = _fake_config("custom_vendor", is_async=is_async, dialect="sqlite")
+    config.extension_config = {QUEUE_EXTENSION_NAME: {"queue_store_class": CustomThirdPartyStore}}
+    maintenance = create_maintenance_store(
+        config, queue_table_name="queue_task", queue_store_class=CustomThirdPartyStore
+    )
+    assert isinstance(maintenance, CustomThirdPartyStore)
+
+    backend = SQLSpecQueueBackend(
+        backend_config=SQLSpecBackendConfig(sqlspec_config=config, queue_store_class=CustomThirdPartyStore)
+    )
+    assert isinstance(backend._get_maintenance_store(), CustomThirdPartyStore)
+
+    driver = (
+        _SpyAsyncReconcileDriver(catalog=_SpyIndexCatalog(dialect="sqlite"))
+        if is_async
+        else _SpySyncReconcileDriver(catalog=_SpyIndexCatalog(dialect="sqlite"))
+    )
+    store = create_queue_store(config, queue_store_class=CustomThirdPartyStore)
+    if is_async:
+        await reconcile_stores_async(driver, [store], config=config, validate_adapter=True)
+    else:
+        reconcile_stores_sync(driver, [store], config=config, validate_adapter=True)
+    assert any("CREATE TABLE" in stmt for stmt in driver.scripts)
+
+
+def test_postgres_mixed_case_table_name_is_consistent_across_ddl() -> "None":
+    """PostgresQueueStore folds mixed-case table names consistently across DDL, indexes, and drops."""
+    store = create_queue_store(
+        AsyncpgConfig(connection_config={"dsn": "postgresql://localhost/db"}), table_name="MyQueue"
+    )
+    assert store.table_name == "myqueue"
+    assert store._quoted_table_name() == '"myqueue"'
+    assert 'CREATE TABLE IF NOT EXISTS "myqueue"' in store.create_table_statement()
+    for name, ddl in store.companion_indexes():
+        assert "myqueue" in name
+        assert 'ON "myqueue"' in ddl
+    assert all("myqueue" in stmt for stmt in store.drop_statements())
+    assert 'ALTER TABLE "myqueue"' in store.create_statements()[-1]
+
+    event_store = create_event_log_store(
+        AsyncpgConfig(connection_config={"dsn": "postgresql://localhost/db"}),
+        queue_table_name="MyQueue",
+        event_history_table_name="MyQueueEvents",
+    )
+    assert event_store.table_name == "myqueueevents"
+    reservation_store = create_task_reservation_store(
+        AsyncpgConfig(connection_config={"dsn": "postgresql://localhost/db"}),
+        queue_table_name="MyQueue",
+        task_reservation_table_name="MyQueueReservations",
+    )
+    assert reservation_store.table_name == "myqueuereservations"
+
+
+def test_postgres_interruptions_and_combined_claim_sql_guards() -> "None":
+    """Postgres guards interruptions casting and drops redundant NOT IN from combined expiry claim."""
+    store = create_queue_store(_fake_config("asyncpg", dialect="postgres"))
+    expr = store.interruptions_expression()
+    assert "jsonb_typeof" in expr
+    assert "GREATEST" in expr
+    claim_sql = store.claim_batch_with_expired_returning_sql(queue_count=0, filter_execution_backend=False)
+    assert "NOT IN (SELECT" not in claim_sql
+    assert "ESCAPE '!'" in claim_sql
+
+
+def test_base_store_query_and_json_fixes() -> "None":
+    """Base store fences null_heartbeats, checks retry_at > queued_at, nulls heartbeat_at, and preserves scalars."""
+    store = create_queue_store(_fake_config("sqlite", is_async=False, dialect="sqlite"))
+    assert store.insert_tasks_template() is store.insert_tasks_template()
+
+    nulled = store.null_heartbeats(task_ids=["t1"], expected_retry_count=2).build(dialect="sqlite")
+    assert '"retry_count" = :retry_count' in nulled.sql
+
+    cleared = store.clear_keys(task_ids=["t1", "t2"]).build(dialect="sqlite")
+    assert '"task_key" = :task_key' in cleared.sql
+    assert cleared.parameters["task_key"] is None
+
+    completed = store.complete_task(task_id="t1", completed_at="now", result_json="{}").build(dialect="sqlite")
+    assert '"heartbeat_at" = :heartbeat_at' in completed.sql
+    assert completed.parameters["heartbeat_at"] is None
+    assert '"status" =' not in completed.sql.split("WHERE", maxsplit=1)[1]
+
+    fenced_completed = store.complete_task(
+        task_id="t1", completed_at="now", result_json="{}", expected_retry_count=2
+    ).build(dialect="sqlite")
+    fenced_where = fenced_completed.sql.split("WHERE", maxsplit=1)[1]
+    assert '"status" = :status' in fenced_where
+    assert '"retry_count" = :retry_count' in fenced_where
+
+    failed = store.fail_task(task_id="t1", completed_at="now", error="boom").build(dialect="sqlite")
+    assert '"heartbeat_at" = :heartbeat_at' in failed.sql
+    assert failed.parameters["heartbeat_at"] is None
+
+    immediate_retry = store.retry_task(
+        task_id="t1",
+        error="e",
+        retry_count=1,
+        retry_at="2026-01-01T00:00:00+00:00",
+        queued_at="2026-01-01T00:00:00+00:00",
+    ).build(dialect="sqlite")
+    assert immediate_retry.parameters["status"] == "pending"
+
+    delayed_retry = store.retry_task(
+        task_id="t1",
+        error="e",
+        retry_count=1,
+        retry_at="2026-01-01T00:01:00+00:00",
+        queued_at="2026-01-01T00:00:00+00:00",
+    ).build(dialect="sqlite")
+    assert delayed_retry.parameters["status"] == "scheduled"
+
+    completed_list = store.list_completed_by_task(task_name="tasks.a").build(dialect="sqlite")
+    assert 'NOT "queue_task"."completed_at" IS NULL' in completed_list.sql
+
+    assert store.deserialize_json("result_json", 42) == 42
+    assert store.deserialize_json("result_json", 3.5) == 3.5
+    assert store.deserialize_json("result_json", True) is True
+
+    pending = store.list_pending(now="2026-01-01T00:00:00+00:00", limit=5).build(dialect="sqlite")
+    assert "ESCAPE '!'" in pending.sql
+    assert "!_" in str(pending.parameters["reservation_prefix"])
+
+    spanner_store = create_queue_store(_fake_config("spanner", is_async=False, dialect="spanner"))
+    spanner_pending = spanner_store.list_pending(now="2026-01-01T00:00:00+00:00", limit=5).build(dialect="spanner")
+    assert "ESCAPE" not in spanner_pending.sql
+    assert "\\_" in str(spanner_pending.parameters["reservation_prefix"])
+
+
+def test_oracledb_claimable_error_truncation_and_native_json_strings() -> "None":
+    """Oracle unlimited claim filters expiry/reservations, truncates UTF-8 bytes, and keeps native strings."""
+    config = _fake_config("oracledb", is_async=True, dialect="oracle")
+    config.extension_config = {QUEUE_EXTENSION_NAME: {"json_storage": "json"}}
+    store = create_queue_store(config)
+
+    claim_sql = (
+        cast("Any", store)
+        ._select_claimable_unlimited(now="2026-01-01T00:00:00+00:00")
+        .build(dialect="oracle")
+        .sql.upper()
+    )
+    assert "EXPIRES_AT" in claim_sql
+    assert "RESERVATION_PREFIX" in claim_sql
+    assert "PRIORITY DESC,\n  QUEUED_AT,\n  CREATED_AT,\n  ID" in claim_sql
+
+    multibyte = "\u00e9" * 2500
+    truncated = store.serialize_error(multibyte)
+    assert len(truncated.encode("utf-8")) <= 4000
+    assert truncated == "\u00e9" * 2000
+
+    assert store.deserialize_json("result_json", "[INFO] done") == "[INFO] done"
+    assert store.deserialize_json("result_json", '{"a": 1}') == '{"a": 1}'
+    assert store.deserialize_json("kwargs_json", '{"ok": true}') == {"ok": True}
+
+
+def test_duckdb_bulk_touch_heartbeats_uses_cte_and_merges_null_and_empty_patches() -> "None":
+    """DuckDB bulk heartbeat merge avoids correlated subqueries and preserves null/empty patches."""
+    duckdb = pytest.importorskip("duckdb")
+    store = create_queue_store(_fake_config("duckdb", is_async=False, dialect="duckdb"))
+    stmt = store.bulk_touch_heartbeats(
+        touches=[
+            {"task_id": "t1", "expected_retry_count": 0, "metadata_json": '{"b": null, "c": 3}'},
+            {"task_id": "t2", "expected_retry_count": 0, "metadata_json": "{}"},
+            {"task_id": "t3", "expected_retry_count": 0, "metadata_json": None},
+        ],
+        heartbeat_at="2026-07-06 22:00:00",
+    )
+    assert stmt is not None
+    assert "WHERE existing.key NOT IN" not in stmt.sql
+
+    conn = duckdb.connect()
+    try:
+        conn.execute(
+            'CREATE TABLE "queue_task" ("id" VARCHAR(64) PRIMARY KEY, "status" VARCHAR(32), '
+            '"retry_count" INT, "heartbeat_at" TIMESTAMP, "metadata" JSON)'
+        )
+        conn.execute(
+            """INSERT INTO "queue_task" VALUES
+            ('t1', 'running', 0, '2026-01-01', '{"a": 1, "b": 2}'),
+            ('t2', 'running', 0, '2026-01-01', '{"keep": 1}'),
+            ('t3', 'running', 0, '2026-01-01', '{"keep": true}')"""
+        )
+        updated = conn.execute(stmt.sql, stmt.parameters).fetchall()
+        assert {row[0] for row in updated} == {"t1", "t2", "t3"}
+        rows = {
+            row[0]: from_json(row[1]) for row in conn.execute('SELECT "id", "metadata" FROM "queue_task"').fetchall()
+        }
+        assert rows["t1"] == {"a": 1, "b": None, "c": 3}
+        assert rows["t2"] == {"keep": 1}
+        assert rows["t3"] == {"keep": True}
+    finally:
+        conn.close()
+
+
+def test_psqlpy_unions_explicit_native_json_columns_with_defaults() -> "None":
+    """PsqlpyQueueStore keeps container defaults when native_json_columns adds result_json."""
+    store = create_queue_store(
+        _fake_config("psqlpy", dialect="postgres"), native_json_columns=frozenset({"result_json"})
+    )
+    assert {"args_json", "kwargs_json", "metadata_json", "result_json"}.issubset(store._native_json_columns)
+
+
+def test_spanner_create_schema_batches_ddl_with_already_exists_fallback() -> "None":
+    """SpannerQueueStore submits DDL in one batch and falls back per statement on AlreadyExists."""
+    calls: "list[list[str]]" = []
+
+    class AlreadyExistsError(Exception):
+        pass
+
+    def update_ddl(statements: "list[str]") -> "Any":
+        calls.append(list(statements))
+        if len(statements) > 1 or "CREATE TABLE" in statements[0]:
+
+            def raise_exists() -> "None":
+                msg = "Table already exists"
+                raise AlreadyExistsError(msg)
+
+            return types.SimpleNamespace(result=raise_exists)
+        return types.SimpleNamespace(result=lambda: None)
+
+    config = _fake_config("spanner", is_async=False, dialect="spanner")
+    config.get_database = lambda: types.SimpleNamespace(update_ddl=update_ddl)
+    store = create_queue_store(config)
+    cast("Any", store).create_schema_for_config(config)
+
+    assert len(calls[0]) == len(store.create_statements())
+    assert len(calls) == 1 + len(store.create_statements())
+
+
+@pytest.mark.parametrize(
+    ("adapter", "dialect", "expected_ddl", "expected_type"),
+    [
+        ("asyncpg", "postgres", "UUID", UUID),
+        ("psqlpy", "postgres", "UUID", UUID),
+        ("psycopg", "postgres", "UUID", UUID),
+        ("cockroach_asyncpg", "postgres", "UUID", UUID),
+        ("duckdb", "duckdb", "UUID", UUID),
+        ("pymssql", "tsql", "UNIQUEIDENTIFIER", str),
+        ("mssql_python", "tsql", "UNIQUEIDENTIFIER", str),
+        ("sqlite", "sqlite", "UUID", str),
+    ],
+)
+def test_native_uuid_id_supported_dialects_and_serialization(
+    adapter: "str", dialect: "str", expected_ddl: "str", expected_type: "type[object]"
+) -> "None":
+    """native_uuid_id shapes DDL and ID parameter binding for each supported adapter."""
+    raw_id = "00000000-0000-0000-0000-000000000001"
+    store = create_queue_store(
+        _fake_config(adapter, is_async=(adapter not in {"pymssql", "duckdb", "sqlite"}), dialect=dialect),
+        native_uuid_id=True,
+    )
+    assert store._id_type() == expected_ddl
+    assert isinstance(store.serialize_id(raw_id), expected_type)
+
+
+@pytest.mark.parametrize(
+    ("adapter", "dialect"),
+    [
+        ("pymysql", "mysql"),
+        ("aiomysql", "mysql"),
+        ("asyncmy", "mysql"),
+        ("mysqlconnector", "mysql"),
+        ("oracledb", "oracle"),
+        ("spanner", "spanner"),
+        ("arrow_odbc", "mssql"),
+    ],
+)
+def test_native_uuid_id_rejected_on_unsupported_dialects(adapter: "str", dialect: "str") -> "None":
+    """native_uuid_id=True raises QueueConfigurationError on stores without native UUID DDL."""
+    with pytest.raises(QueueConfigurationError, match="native_uuid_id"):
+        create_queue_store(_fake_config(adapter, is_async=False, dialect=dialect), native_uuid_id=True)
+
+
+def test_fail_returning_sql_projections_cache_bound_and_reconcile_native_uuid_validation() -> "None":
+    """Covers GREATEST clamp, narrow id projections, bulk heartbeat cache bound, and string bool rejection."""
+    pg_store = create_queue_store(_fake_config("asyncpg", dialect="postgres"))
+    fail_sql = pg_store.fail_returning_sql(fence_retry_count=True)
+    assert "GREATEST(" in fail_sql
+
+    expired_sql = pg_store.select_expired(now="2026-01-01T00:00:00Z", limit=5).build(dialect="postgres").sql
+    expired_select = expired_sql.split("\nFROM ", maxsplit=1)[0]
+    assert '"id"' in expired_select
+    assert '"task_name"' not in expired_select
+    repair_sql = (
+        pg_store
+        .list_dispatch_repair_candidates(execution_backend="cloudtasks", now="2026-01-01T00:00:00Z", limit=5)
+        .build(dialect="postgres")
+        .sql
+    )
+    repair_select = repair_sql.split("\nFROM ", maxsplit=1)[0]
+    assert '"id"' in repair_select
+    assert '"task_name"' not in repair_select
+
+    big_touches = [
+        {"task_id": f"00000000-0000-0000-0000-{index:012d}", "expected_retry_count": 0, "metadata_json": None}
+        for index in range(129)
+    ]
+    assert pg_store.bulk_touch_heartbeats(touches=big_touches, heartbeat_at="2026-01-01T00:00:00Z") is not None
+    assert "bulk_touch_heartbeats:129" not in pg_store._cached_sql
+
+    config = _fake_config("aiosqlite", is_async=True, dialect="sqlite")
+    config.extension_config = {QUEUE_EXTENSION_NAME: {"native_uuid_id": "false"}}
+    driver = _SpyAsyncReconcileDriver(catalog=_SpyIndexCatalog(dialect="sqlite"))
+    context = types.SimpleNamespace(config=config, driver=driver, is_async_driver=True, extension_config={})
+    with pytest.raises(MigrationError, match="native_uuid_id must be a bool"):
+        reconcile(cast("Any", context))

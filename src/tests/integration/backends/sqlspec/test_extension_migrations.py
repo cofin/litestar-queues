@@ -774,15 +774,47 @@ async def test_reconcile_refuses_strict_non_additive_table_drift(tmp_path: "Path
         await manager.close_all_pools()
 
 
+def _legacy_queue_table_ddl(sqlspec_config: "Any", *, table_name: "str | None" = None) -> "str":
+    """Return a pre-expiration SQLite queue table DDL for migration tests."""
+    store = create_queue_store(sqlspec_config, table_name=table_name, manage_schema=True)
+    return f"""
+    CREATE TABLE IF NOT EXISTS {store._quoted_table_name()} (
+        {store._col("id")} VARCHAR(64) PRIMARY KEY,
+        {store._col("task_name")} VARCHAR(255) NOT NULL,
+        {store._col("args_json")} TEXT NOT NULL,
+        {store._col("kwargs_json")} TEXT NOT NULL,
+        {store._col("queue")} VARCHAR(255) NOT NULL,
+        {store._col("execution_backend")} VARCHAR(255) NOT NULL,
+        {store._col("execution_profile")} VARCHAR(255),
+        {store._col("execution_ref")} VARCHAR(255),
+        {store._col("worker_id")} VARCHAR(255),
+        {store._col("status")} VARCHAR(255) NOT NULL,
+        {store._col("priority")} INTEGER NOT NULL,
+        {store._col("max_retries")} INTEGER NOT NULL,
+        {store._col("retry_count")} INTEGER NOT NULL,
+        {store._col("scheduled_at")} TIMESTAMP,
+        {store._col("created_at")} TIMESTAMP NOT NULL,
+        {store._col("queued_at")} TIMESTAMP NOT NULL,
+        {store._col("started_at")} TIMESTAMP,
+        {store._col("completed_at")} TIMESTAMP,
+        {store._col("heartbeat_at")} TIMESTAMP,
+        {store._col("dispatch_checked_at")} TIMESTAMP,
+        {store._col("result_json")} TEXT NOT NULL,
+        {store._col("error")} TEXT,
+        {store._col("task_key")} VARCHAR(255) UNIQUE,
+        {store._col("metadata_json")} TEXT NOT NULL
+    );
+    """
+
+
 async def test_reconcile_adds_missing_nullable_column_and_honors_context_extension_config(tmp_path: "Path") -> "None":
     db_path = tmp_path / "additive_reconcile.db"
     config = SqliteConfig(
         connection_config={"database": str(db_path)},
         extension_config={QUEUE_EXTENSION_NAME: {"queue_table_name": "base_queue"}},
     )
-    initial_store = create_queue_store(config, table_name="custom_ctx_queue", manage_schema=True)
     with contextlib.closing(sqlite3.connect(db_path)) as connection:
-        connection.executescript(initial_store._create_initial_table_sql())
+        connection.executescript(_legacy_queue_table_ddl(config, table_name="custom_ctx_queue"))
         columns_before = {row[1] for row in connection.execute("PRAGMA table_info(custom_ctx_queue)").fetchall()}
         assert "expires_at" not in columns_before
         connection.commit()
@@ -983,9 +1015,8 @@ class _FallbackEventQueueStore:
 
 
 def _seed_legacy_queue_task(db_path: "Path", sqlspec_config: "Any", task_id: "UUID", task_name: "str") -> "None":
-    initial_store = create_queue_store(sqlspec_config, manage_schema=True)
     with contextlib.closing(sqlite3.connect(db_path)) as connection:
-        connection.executescript(initial_store._create_initial_table_sql())
+        connection.executescript(_legacy_queue_table_ddl(sqlspec_config))
         connection.execute('CREATE INDEX "ix_queue_task_heartbeat" ON "queue_task"("status", "heartbeat_at")')
         connection.execute(
             """
@@ -1610,6 +1641,7 @@ def _build_index_repair_target(request: "FixtureRequest", dialect: "str") -> "tu
             "user": svc.user,
             "password": svc.password,
             "database": svc.db,
+            "allow_public_key_retrieval": True,
         },
         migration_config={"version_table_name": tracking},
     )
@@ -1687,6 +1719,7 @@ async def _verify_mysql_foreign_same_name_index(request: "FixtureRequest") -> "N
             "user": mysql_svc.user,
             "password": mysql_svc.password,
             "database": mysql_svc.db,
+            "allow_public_key_retrieval": True,
         },
         migration_config={"version_table_name": tracking},
     )

@@ -50,11 +50,15 @@ class _RecordingSocket:
     def __init__(self) -> None:
         self.accepted = False
         self.sent_json: list[dict[str, object]] = []
+        self.closed_codes: list[int] = []
         self._sending = False
         self.reentered_send = False
 
     async def accept(self) -> None:
         self.accepted = True
+
+    async def close(self, code: int = 1000) -> None:
+        self.closed_codes.append(code)
 
     async def send_json(self, data: dict[str, object]) -> None:
         if self._sending:
@@ -187,7 +191,7 @@ async def test_ws_relay_closes_cleanly_on_max_stream_duration_rollover() -> None
     async def _close(code: int = 1000) -> None:
         closed_codes.append(code)
 
-    socket.close = _close  # type: ignore[attr-defined]
+    socket.close = _close  # type: ignore[method-assign]
 
     await _stream_queue_events_ws(
         socket,

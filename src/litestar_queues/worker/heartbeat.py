@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING
 from uuid import UUID
 
 from litestar_queues.models import HeartbeatTouch
-from litestar_queues.namespace import QueueNamespace
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -19,6 +18,7 @@ if TYPE_CHECKING:
 
     from litestar_queues.backends.base import ThreadedHeartbeater
     from litestar_queues.models import HeartbeatTouchResult, QueuedTaskRecord
+    from litestar_queues.namespace import QueueNamespace
 
     class _HeartbeatBackend(Protocol):
         async def touch_heartbeats(self, touches: "Sequence[HeartbeatTouch]") -> "HeartbeatTouchResult": ...
@@ -26,6 +26,10 @@ if TYPE_CHECKING:
         async def get_task(self, task_id: "UUID") -> "QueuedTaskRecord | None": ...
 
         def open_threaded_heartbeater(self) -> "ThreadedHeartbeater": ...
+
+    class _HeartbeatConfig(Protocol):
+        @property
+        def names(self) -> "QueueNamespace": ...
 
     class _ObservabilityRuntime(Protocol):
         def record_counter(self, name: "str", value: "int" = 1, *, attributes: "Mapping[str, str]") -> "None": ...
@@ -35,6 +39,9 @@ if TYPE_CHECKING:
         def record_gauge_delta(self, name: "str", delta: "int" = 1, *, attributes: "Mapping[str, str]") -> "None": ...
 
     class _HeartbeatService(Protocol):
+        @property
+        def config(self) -> "_HeartbeatConfig": ...
+
         @property
         def observability_runtime(self) -> "_ObservabilityRuntime": ...
 
@@ -129,9 +136,7 @@ class WorkerHeartbeatManager:
     ) -> "None":
         self._service = service
         self._on_claim_lost = on_claim_lost
-        config = getattr(service, "config", None)
-        names = getattr(config, "names", QueueNamespace())
-        self._logger = logging.getLogger(names.logger("worker", "heartbeat"))
+        self._logger = logging.getLogger(service.config.names.logger("worker", "heartbeat"))
         self._interval = interval
         self._miss_threshold = max(1, miss_threshold)
         self._worker_id = worker_id
@@ -295,6 +300,17 @@ class WorkerHeartbeatManager:
                     claim_lost.append((task_id, missed_registration.expected_retry_count))
         return missed_count, claim_lost
 
+    def _record_touch_result(
+        self, started_at: "float", result: "HeartbeatTouchResult", *, remove_claim_lost: "bool"
+    ) -> "list[tuple[UUID, int | None]]":
+        attributes = self._record_flush_metrics(started_at, result)
+        missed_count, claim_lost = self._apply_touch_result(result, remove_claim_lost=remove_claim_lost)
+        if missed_count > 0:
+            self._service.observability_runtime.record_counter(
+                "litestar_queues.heartbeat.missed", missed_count, attributes=attributes
+            )
+        return claim_lost
+
     async def _tick(self) -> "None":
         touches = self._snapshot_touches()
         if not touches:
@@ -306,13 +322,7 @@ class WorkerHeartbeatManager:
             self.record_failure(exc)
             return
 
-        attributes = self._record_flush_metrics(started_at, result)
-        missed_count, claim_lost = self._apply_touch_result(result, remove_claim_lost=False)
-        for _ in range(missed_count):
-            self._service.observability_runtime.record_counter(
-                "litestar_queues.heartbeat.missed", 1, attributes=attributes
-            )
-        for task_id, expected_retry_count in claim_lost:
+        for task_id, expected_retry_count in self._record_touch_result(started_at, result, remove_claim_lost=False):
             await self._publish_claim_lost(task_id, _HeartbeatRegistration(expected_retry_count=expected_retry_count))
 
     def _tick_threaded(self) -> "None":
@@ -329,13 +339,7 @@ class WorkerHeartbeatManager:
             self.record_failure(exc)
             return
 
-        attributes = self._record_flush_metrics(started_at, result)
-        missed_count, claim_lost = self._apply_touch_result(result, remove_claim_lost=True)
-        for _ in range(missed_count):
-            self._service.observability_runtime.record_counter(
-                "litestar_queues.heartbeat.missed", 1, attributes=attributes
-            )
-        for task_id, expected_retry_count in claim_lost:
+        for task_id, expected_retry_count in self._record_touch_result(started_at, result, remove_claim_lost=True):
             self._record_gauge_delta("litestar_queues.heartbeat.active", -1)
             self._schedule_claim_lost_from_thread(task_id, expected_retry_count)
 
@@ -396,14 +400,24 @@ class WorkerHeartbeatManager:
                 )
         except Exception as exc:  # noqa: BLE001 - backend/event failures are reported and contained.
             self.record_failure(exc)
-            return
-        self.unregister(task_id)
-        if self._on_claim_lost is None:
-            return
-        try:
-            self._on_claim_lost(task_id)
-        except Exception as exc:  # noqa: BLE001 - a cancel hiccup must not kill the heartbeat loop.
-            self.record_failure(exc, "Queue worker claim-loss cancellation failed")
+        finally:
+            superseded = False
+            removed = False
+            with self._lock:
+                current = self._registrations.get(task_id)
+                if current is not None and current.expected_retry_count != registration.expected_retry_count:
+                    superseded = True
+                elif current is not None:
+                    del self._registrations[task_id]
+                    self._beats.pop(task_id, None)
+                    removed = True
+            if removed:
+                self._record_gauge_delta("litestar_queues.heartbeat.active", -1)
+            if not superseded and self._on_claim_lost is not None:
+                try:
+                    self._on_claim_lost(task_id)
+                except Exception as exc:  # noqa: BLE001 - a cancel hiccup must not kill the heartbeat loop.
+                    self.record_failure(exc, "Queue worker claim-loss cancellation failed")
 
     async def _safe_tick(self) -> "None":
         try:

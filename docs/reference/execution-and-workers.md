@@ -58,10 +58,11 @@ API reference for execution backend contracts, serverless and broker execution c
       show_source: false
       members:
         - __init__
-        - dispatch
+        - schedule
         - schedule_deferred_wakeup
+        - repair_deferred_wakeup
+        - delivery_exists
         - cancel_execution
-        - reconcile
         - repair
         - close
 
@@ -113,7 +114,6 @@ API reference for execution backend contracts, serverless and broker execution c
         - __init__
         - dispatch
         - run_consumer
-        - repair
         - close
 
 ::: litestar_queues.execution.rabbitmq.RabbitMQExecutionConfig
@@ -157,9 +157,13 @@ API reference for execution backend contracts, serverless and broker execution c
 
 ::: litestar_queues.consumer.run_task
 
+::: litestar_queues.consumer.main
+
 ::: litestar_queues.consumer.TaskExitCode
     options:
       inherited_members: false
+
+The root `litestar_queues` package also exports `TASK_ID_ENV` (`"QUEUES_TASK_ID"`) and `CONFIG_FACTORY_ENV` (`"QUEUES_CONFIG_FACTORY"`).
 
 `QueueMaintenanceConfig.opt: dict[str, Any] | None = None` merges extra Litestar route-handler metadata over the default `{"exclude_from_csrf": True, "exclude_from_auth": True}` dictionary on the mounted HTTP maintenance endpoint (`mount_route=True`).
 

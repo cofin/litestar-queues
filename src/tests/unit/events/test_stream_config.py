@@ -4,6 +4,7 @@ from typing import get_type_hints
 import pytest
 
 from litestar_queues import WorkerConfig
+from litestar_queues.events import EventStreamConfig
 from litestar_queues.exceptions import QueueConfigurationError
 
 
@@ -34,12 +35,30 @@ def test_event_stream_config_rejects_non_positive_max_stream_duration(invalid_du
         EventStreamConfig(max_stream_duration=invalid_duration)
 
 
-@pytest.mark.parametrize("invalid_retry", [0, -100, False])
+@pytest.mark.parametrize("invalid_retry", [0, -100, False, True])
 def test_event_stream_config_rejects_non_positive_retry_ms(invalid_retry: int) -> "None":
     from litestar_queues.events import EventStreamConfig
 
     with pytest.raises(QueueConfigurationError, match="retry_ms"):
         EventStreamConfig(retry_ms=invalid_retry)
+
+
+@pytest.mark.parametrize("invalid_policy", ["deny", "", None])
+def test_event_stream_config_rejects_invalid_unauthenticated_access(invalid_policy: object) -> "None":
+    with pytest.raises(QueueConfigurationError, match="unauthenticated_access"):
+        EventStreamConfig(unauthenticated_access=invalid_policy)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("invalid_interval", [-1.0, float("inf"), float("nan"), True, False])
+def test_event_stream_config_rejects_invalid_heartbeat_interval(invalid_interval: float) -> "None":
+    with pytest.raises(QueueConfigurationError, match="heartbeat_interval"):
+        EventStreamConfig(heartbeat_interval=invalid_interval)
+
+
+@pytest.mark.parametrize("invalid_replay", [-1, True, False, 1.5])
+def test_event_stream_config_rejects_invalid_replay_limit(invalid_replay: object) -> "None":
+    with pytest.raises(QueueConfigurationError, match="replay_limit"):
+        EventStreamConfig(replay_limit=invalid_replay)  # type: ignore[arg-type]
 
 
 def test_event_stream_config_type_hints_resolve() -> "None":

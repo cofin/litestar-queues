@@ -28,7 +28,7 @@ async def test_advanced_alchemy_backend_bounded_operations(advanced_alchemy_back
 
 
 async def test_advanced_alchemy_backend_maintenance_expires(
-    advanced_alchemy_backend: "SQLAlchemyBackend", monkeypatch: "pytest.MonkeyPatch", request: "pytest.FixtureRequest"
+    advanced_alchemy_backend: "SQLAlchemyBackend", monkeypatch: "pytest.MonkeyPatch"
 ) -> "None":
     """An expired ownership is reacquirable within the database timestamp precision."""
     sqlalchemy_config = advanced_alchemy_backend._sqlalchemy_config
@@ -40,12 +40,6 @@ async def test_advanced_alchemy_backend_maintenance_expires(
             datetime(2026, 7, 22, 12, 0, 0, 800_000, tzinfo=UTC),
         ))
         monkeypatch.setattr(backend_module, "_utc_now", lambda: next(current_times))
-        request.node.add_marker(
-            pytest.mark.xfail(
-                reason="Advanced Alchemy has no UTC datetime type preserving MySQL fractional seconds; see AA#777",
-                strict=True,
-            )
-        )
     await assert_coordination_expiry(advanced_alchemy_backend)
 
 

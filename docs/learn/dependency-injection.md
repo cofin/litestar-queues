@@ -39,25 +39,41 @@ its running service lifecycle. Helpers can also use
 `litestar_queues.integrations.dishka` during an attempt.
 
 Call `dependencies.bind(container)` only when you manage a container outside
-`setup_dishka` or want to override `app.state.dishka_container`. For server or
-external workers that build their own container, use
+`setup_dishka` or want to override `app.state.dishka_container`. For server or external workers that build their own container, use
 `DishkaTaskDependencyProvider(container_factory=make_container)`. The factory
 runs in the worker process on the first task attempt, and the provider closes a
 factory-created root during queue shutdown. Keep a borrowed root open until the
 queue service has stopped, and use shared queue storage for separate worker
-processes.
+processes. Each child scope receives `{QueuedTaskRecord: record, TaskExecutionContext: context}`
+in its `context` dictionary, and `close()` releases an auto-bound container once
+the last service using the provider stops.
 
 The `litestar-autowire` integration named `queues` discovers task modules.
 Configure the task dependency provider on `QueuePlugin`. Autowire's `dishka`
 integration wraps HTTP controllers and uses the application's `setup_dishka`
 configuration.
 
+## Composing Multiple Providers with `TaskDependencyGroup`
+
+Use [`TaskDependencyGroup`](../reference/tasks-and-models.md#litestar_queues.config.TaskDependencyGroup) to combine multiple `task_dependency_provider` implementations and `task_dependency_resolver` callables into one `task_dependency_provider` hook (`task_dependency_provider` and `task_dependency_resolver` remain mutually exclusive on `QueueConfig`):
+
+```python
+from litestar_queues import QueueConfig, TaskDependencyGroup
+
+config = QueueConfig(
+    queue_backend="memory",
+    task_dependency_provider=TaskDependencyGroup([dishka_provider, session_provider, resolve_static_config]),
+)
+```
+
+`TaskDependencyGroup` opens child providers in declaration order, rolls back already-opened providers if startup fails, merges yielded mappings in declaration order (later entries override earlier ones), and closes or unbinds providers in reverse order. It rejects bare `str`, `bytes`, non-sequence inputs, and non-callable entries with `QueueConfigurationError`.
+
 ## Attempt-Scoped Providers vs Stateless Resolvers
 
 | Capability | `task_dependency_provider` | `task_dependency_resolver` |
 | :--- | :--- | :--- |
 | **Callable Shape** | `(task, record, context) -> AbstractAsyncContextManager[Mapping[str, object]]` | `async (task, record, context) -> Mapping[str, object]` |
-| **Per-Attempt Teardown** | Yes — `__aexit__` is awaited `exactly once` after every attempt outcome | No — returns a mapping with no post-attempt teardown hook |
+| **Per-Attempt Teardown** | Yes, `__aexit__` is awaited `exactly once` after every attempt outcome | No, returns a mapping with no post-attempt teardown hook |
 | **Service-Level Lifecycle** | Optional `open()` and `close()` hooks managed by `QueueService` | None |
 | **Attempt Timeout Coverage** | Both `__aenter__`, task body, and `__aexit__` run inside `task.timeout` | Resolution and task body run inside `task.timeout` |
 | **Recommended Use Case** | Database transactions, unit-of-work sessions, leased connections | Stateless configuration objects, pre-built singletons, request metadata |

@@ -2,7 +2,7 @@
 
 import pytest
 
-from litestar_queues.events import QueueEvent, QueueEventActor, QueueEventEntityRef, event_entity_key
+from litestar_queues.events import QueueEvent, QueueEventActor, QueueEventEntityRef, event_actor_key, event_entity_key
 from litestar_queues.events._log_records import event_log_record_from_event
 
 
@@ -10,6 +10,23 @@ def test_event_entity_key() -> "None":
     assert event_entity_key(None) is None
     assert event_entity_key(QueueEventEntityRef(type="invoice", id="42")) == "invoice:42"
     assert event_entity_key({"type": "invoice", "id": "42"}) == "invoice:42"
+
+
+@pytest.mark.parametrize(
+    ("actor", "expected"),
+    [
+        (None, None),
+        (QueueEventActor(type="user", id="u-1"), "user:u-1"),
+        (QueueEventActor(type="user", id=None), None),
+        (QueueEventActor(type=None, id="u-1"), None),
+        (QueueEventActor(type="", id="u-1"), None),
+        ({"type": "service", "id": "svc-1"}, "service:svc-1"),
+        ({"type": "service", "id": None}, None),
+        ({"type": "service"}, None),
+    ],
+)
+def test_event_actor_key(actor: "QueueEventActor | dict[str, str | None] | None", expected: "str | None") -> "None":
+    assert event_actor_key(actor) == expected
 
 
 def test_record_carries_the_four_dimensions() -> "None":
@@ -24,7 +41,7 @@ def test_record_carries_the_four_dimensions() -> "None":
 
     record = event_log_record_from_event(event)
 
-    assert (record.scope, record.scope_key, record.entity) == ("task", "acme", "invoice:42")
+    assert (record.scope, record.scope_key, record.actor, record.entity) == ("task", "acme", "user:u-1", "invoice:42")
 
 
 pytestmark = pytest.mark.anyio

@@ -104,7 +104,7 @@ channels = ChannelsPlugin(
 alchemy_config = SQLAlchemyAsyncConfig(connection_string=f"sqlite+aiosqlite:///{QUEUE_DB_PATH}", create_all=True)
 
 queue_config = QueueConfig(
-    worker=WorkerConfig(graceful_shutdown_timeout=5),
+    worker=WorkerConfig(placement="asgi", graceful_shutdown_timeout=5),
     queue_backend=SQLAlchemyBackendConfig(sqlalchemy_config=alchemy_config),
     events=QueueEventsConfig(
         channels=channels,
@@ -120,7 +120,6 @@ vite_config = ViteConfig(enabled=True, mode="htmx", paths=PathConfig(root=SHARED
 app = Litestar(
     route_handlers=[index, status_json, restart_demo],
     template_config=TemplateConfig(directory=SHARED_ROOT / "templates", engine=JinjaTemplateEngine),
-    signature_namespace={"NamedDependency": NamedDependency},
     plugins=[
         HTMXPlugin(),
         channels,

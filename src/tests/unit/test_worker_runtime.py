@@ -7,7 +7,7 @@ import pytest
 
 from litestar_queues import QueueConfig
 from litestar_queues.config import WorkerConfig
-from litestar_queues.worker.runtime import WorkerRunResult, _WorkerStage, _WorkerStageError, run_worker
+from litestar_queues.worker.runtime import WorkerRunResult, _task_exception, _WorkerStage, _WorkerStageError, run_worker
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
@@ -870,3 +870,12 @@ async def test_worker_runtime_manages_dependency_provider() -> "None":
 
     assert result is WorkerRunResult.CLEAN
     assert order == ["provider.open", "provider.close"]
+
+
+async def test_task_exception_returns_none_for_cancelled_task() -> "None":
+    task: "asyncio.Task[None]" = asyncio.create_task(asyncio.sleep(10))
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert _task_exception(task) is None

@@ -78,7 +78,7 @@ async def test_repair_rotates_stale_attempt_before_republishing(monkeypatch: "py
     record = await queue_backend.enqueue("tasks.sqs-repair", execution_backend="sqs")
     old_ref = f"sqs:0:1:{UUID(int=1)}"
     await queue_backend.reserve_external_dispatch(record.id, "sqs", old_ref, expected_retry_count=0)
-    monkeypatch.setattr("litestar_queues.execution.sqs.backend.time.time", lambda: 10.0)
+    monkeypatch.setattr("litestar_queues.execution.base.time.time", lambda: 10.0)
 
     async with QueueService(config, queue_backend=queue_backend, execution_backend=backend) as service:
         repaired = await backend.repair(service, limit=1)
@@ -86,6 +86,9 @@ async def test_repair_rotates_stale_attempt_before_republishing(monkeypatch: "py
     stored = await queue_backend.get_task(record.id)
     assert repaired.examined == 1
     assert repaired.changed == 1
+    assert repaired.failed == 0
+    assert repaired.unchanged == 0
+    assert repaired.limit_reached is True
     assert stored is not None
     assert stored.execution_ref != old_ref
     assert client.sent[0]["MessageBody"] == str(record.id)
@@ -144,3 +147,95 @@ async def test_visibility_extension_targets_only_the_active_receipt(monkeypatch:
     assert client.visibility_changes == [
         {"QueueUrl": config.queue_url, "ReceiptHandle": "receipt-1", "VisibilityTimeout": config.visibility_timeout}
     ]
+
+
+async def test_failed_client_enter_does_not_store_client_context(monkeypatch: "pytest.MonkeyPatch") -> "None":
+    class FailingContext:
+        async def __aenter__(self) -> "object":
+            msg = "enter failed"
+            raise RuntimeError(msg)
+
+        async def __aexit__(self, *_args: "object") -> "None":
+            msg = "should not exit failed enter"
+            raise AssertionError(msg)
+
+    class FakeSession:
+        def create_client(self, *_args: "object", **_kwargs: "object") -> "FailingContext":
+            return FailingContext()
+
+    monkeypatch.setattr(
+        "litestar_queues.execution.sqs.backend.import_module",
+        lambda name: (
+            type("M", (), {"get_session": FakeSession})
+            if name == "aiobotocore.session"
+            else type("C", (), {"Config": lambda **_kwargs: object()})
+        ),
+    )
+    backend = SqsExecutionBackend(execution_config=SqsExecutionConfig(queue_url="http://sqs.test/queue"))
+
+    with pytest.raises(RuntimeError, match="enter failed"):
+        await backend._get_client()
+
+    assert backend._client_context is None
+    assert backend._client is None
+
+
+async def test_close_resets_owned_context_even_when_aexit_raises() -> "None":
+    class FailingExitContext:
+        def __init__(self) -> "None":
+            self.exited = False
+
+        async def __aexit__(self, *_args: "object") -> "None":
+            self.exited = True
+            msg = "exit failed"
+            raise RuntimeError(msg)
+
+    context: Any = FailingExitContext()
+    client: Any = FakeSqsClient()
+    backend = SqsExecutionBackend(execution_config=SqsExecutionConfig(queue_url="http://sqs.test/queue"))
+    backend._client_context = context
+    backend._client = client
+
+    with pytest.raises(RuntimeError, match="exit failed"):
+        await backend.close()
+
+    assert context.exited is True
+    assert backend._client_context is None
+    assert backend._client is None
+
+
+async def test_close_preserves_injected_client() -> "None":
+    client = FakeSqsClient()
+    backend = SqsExecutionBackend(execution_config=SqsExecutionConfig(queue_url="http://sqs.test/queue"), client=client)
+
+    await backend.close()
+
+    assert backend._client is client
+    assert backend._client_context is None
+
+
+async def test_concurrent_close_exits_owned_context_once() -> "None":
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    class SlowExitContext:
+        def __init__(self) -> "None":
+            self.exit_calls = 0
+
+        async def __aexit__(self, *_args: "object") -> "None":
+            self.exit_calls += 1
+            entered.set()
+            await release.wait()
+
+    context = SlowExitContext()
+    backend = SqsExecutionBackend(execution_config=SqsExecutionConfig(queue_url="http://sqs.test/queue"))
+    backend._client_context = context
+    backend._client = FakeSqsClient()
+
+    first = asyncio.create_task(backend.close())
+    await entered.wait()
+    await backend.close()
+    release.set()
+    await first
+
+    assert context.exit_calls == 1

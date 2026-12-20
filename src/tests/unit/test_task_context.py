@@ -20,6 +20,7 @@ from litestar_queues.events import (
     publish_task_progress,
     require_current_task_context,
 )
+from litestar_queues.events.context import _cancel_task_context
 
 pytestmark = pytest.mark.anyio
 
@@ -221,6 +222,18 @@ async def test_bind_task_context_supports_cancellation_fanin() -> "None":
     unbound = _build_context()
     _cancel_task_context(unbound.task_id)
     assert unbound.is_cancelled is False
+
+
+async def test_nested_bind_task_context_restores_previous_entry() -> "None":
+    outer = _build_context()
+    inner = _build_context()
+    with bind_task_context(outer):
+        with bind_task_context(inner):
+            _cancel_task_context(outer.task_id)
+            assert inner.is_cancelled is True
+            assert outer.is_cancelled is False
+        _cancel_task_context(outer.task_id)
+        assert outer.is_cancelled is True
 
 
 def _build_context(*, event_publisher: "object | None" = None) -> "TaskExecutionContext":

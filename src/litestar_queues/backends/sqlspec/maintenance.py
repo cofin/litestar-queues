@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 from sqlspec import sql
 
 from litestar_queues.backends.sqlspec.schema import maintenance_table_name_for, validate_table_name
-from litestar_queues.backends.sqlspec.stores.base import SQLSpecQueueStore, _adapter_name
+from litestar_queues.backends.sqlspec.stores.base import SQLSpecQueueStore, _adapter_name, _validate_queue_store_class
 from litestar_queues.backends.sqlspec.stores.factory import _adapter_store_type
 
 if TYPE_CHECKING:
@@ -59,6 +59,9 @@ class _AdvisoryLockEntry:
 
 def advisory_lock_keys(namespace: "str", name: "str") -> "tuple[int, int]":
     """Derive a pair of signed 32-bit PostgreSQL advisory-lock keys from namespace and name.
+
+    Keys are scoped to ``(namespace, name)`` across the database rather than
+    ``queue_table_name``.
 
     Returns:
         Two signed 32-bit integers ``(classid, objid)`` derived via blake2b.
@@ -119,13 +122,17 @@ class SQLSpecMaintenanceStore(SQLSpecQueueStore):
     def acquire_update(
         self, *, name: "str", token: "str", expires_at: "DatetimeParam", now: "DatetimeParam"
     ) -> "Update":
-        """Return an UPDATE that claims the named operation when ownership expired."""
+        """Return an UPDATE that claims the named operation when expired or already held by ``token``."""
         return (
             sql
             .update(self.table_name)
             .set(token=token, expires_at=expires_at)
             .where_eq("name", name)
-            .where("expires_at <= :coordination_now", coordination_now=now)
+            .where(
+                "(expires_at <= :coordination_now OR token = :coordination_token)",
+                coordination_now=now,
+                coordination_token=token,
+            )
         )
 
     def insert_coordination(self, *, name: "str", token: "str", expires_at: "DatetimeParam") -> "Insert":
@@ -158,6 +165,10 @@ class SQLSpecMaintenanceStore(SQLSpecQueueStore):
     def _is_oracle(self) -> "bool":
         return "oracle" in (self._data_dictionary_dialect_name() or "").lower()
 
+    def _is_tsql(self) -> "bool":
+        dialect = (self._data_dictionary_dialect_name() or self.sqlglot_dialect() or "").lower()
+        return dialect in {"mssql", "tsql"}
+
     def _rendered_create(self, *, if_not_exists: "bool") -> "str":
         statement = sql.create_table(self.table_name)
         if if_not_exists:
@@ -168,17 +179,12 @@ class SQLSpecMaintenanceStore(SQLSpecQueueStore):
             .column("token", self._indexed_text_type(), not_null=True)
             .column("expires_at", self._timestamp_type(), not_null=True)
         )
-        rendered = self._to_sql(statement)
-        unsplit_target = self._quote_unsplit_identifier(self.table_name)
-        split_target = self._quoted_table_name()
-        if unsplit_target != split_target:
-            rendered = rendered.replace(unsplit_target, split_target, 1)
-        return rendered
+        return self._qualify_created_table(self._to_sql(statement))
 
     def _create_table_sql(self) -> "str":
         if self._is_oracle():
             return _oracle_ddl_block(self._rendered_create(if_not_exists=False), ignored_code=-955)
-        if type(self).identifier_quote_style == "none":
+        if self._is_tsql():
             columns = (
                 f"{self._quoted_col('name')} {self._indexed_text_type()} PRIMARY KEY, "
                 f"{self._quoted_col('token')} {self._indexed_text_type()} NOT NULL, "
@@ -193,7 +199,7 @@ class SQLSpecMaintenanceStore(SQLSpecQueueStore):
     def _drop_table_sql(self) -> "str":
         if self._is_oracle():
             return _oracle_ddl_block(f"DROP TABLE {self._quoted_table_name()}", ignored_code=-942)
-        if type(self).identifier_quote_style == "none":
+        if self._is_tsql():
             return f"IF OBJECT_ID(N'{self.table_name}', N'U') IS NOT NULL DROP TABLE {self._quoted_table_name()};"
         return self._to_sql(sql.drop_table(self.table_name).if_exists())
 
@@ -274,17 +280,24 @@ def create_maintenance_store(
     queue_table_name: "str",
     maintenance_table_name: "str | None" = None,
     manage_schema: "bool" = True,
+    queue_store_class: "type[SQLSpecQueueStore] | None" = None,
 ) -> "SQLSpecMaintenanceStore":
     """Create a maintenance coordination store for a SQLSpec adapter configuration.
 
     Returns:
         A store configured for the resolved maintenance table.
     """
-    maintenance_store_type = (
-        SpannerMaintenanceStore
-        if _adapter_name(config) == "spanner"
-        else _maintenance_store_type_for(_adapter_store_type(config))
+    validated_store_class = _validate_queue_store_class(
+        queue_store_class, name="create_maintenance_store queue_store_class"
     )
+    if _adapter_name(config) == "spanner" and (
+        validated_store_class is None or validated_store_class.data_dictionary_dialect == "spanner"
+    ):
+        maintenance_store_type: type[SQLSpecMaintenanceStore] = SpannerMaintenanceStore
+    else:
+        maintenance_store_type = _maintenance_store_type_for(
+            _adapter_store_type(config, queue_store_class=validated_store_class)
+        )
     return maintenance_store_type(
         config,
         table_name=resolve_maintenance_table_name(queue_table_name, maintenance_table_name=maintenance_table_name),

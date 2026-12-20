@@ -6,7 +6,7 @@ import pytest
 
 from litestar_queues.events import EventBufferConfig, QueueEvent, QueueEventPublisher, QueueEventScope
 from litestar_queues.events.buffer import LiveEventBuffer
-from litestar_queues.exceptions import QueueEventBufferFull
+from litestar_queues.exceptions import QueueConfigurationError, QueueEventBufferFull
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -585,3 +585,136 @@ async def test_bound_release_does_not_borrow_workers_unrelated_active_token(stal
         finish.set()
         await asyncio.gather(flushing, *workers, return_exceptions=True)
         await buffer.stop()
+
+
+async def test_stop_shields_final_drain_and_rejects_new_adds() -> None:
+    entered = asyncio.Event()
+    finish = asyncio.Event()
+    delivered: "list[str]" = []
+
+    async def publish(batch: "Sequence[tuple[QueueEvent, Sequence[str]]]") -> None:
+        entered.set()
+        await finish.wait()
+        delivered.extend(event.type for event, _ in batch)
+
+    buffer = LiveEventBuffer(EventBufferConfig(batch_size=10), sink_publish=publish, record_drop=_ignore_drop)
+    await buffer.add(_event("one"), ("tasks",))
+    stopping = asyncio.create_task(buffer.stop())
+    await entered.wait()
+    with pytest.raises(QueueConfigurationError, match="closing or closed"):
+        await buffer.add(_event("two"), ("tasks",))
+    stopping.cancel()
+    await asyncio.sleep(0)
+    assert not stopping.done()
+    finish.set()
+    with pytest.raises(asyncio.CancelledError):
+        await stopping
+    await buffer.stop()
+    assert delivered == ["one"]
+    with pytest.raises(QueueConfigurationError, match="closing or closed"):
+        await buffer.add(_event("three"), ("tasks",))
+
+
+async def test_scoped_drain_marks_drained_and_drop_oldest_skips_drained_entries() -> None:
+    delivered: "list[str]" = []
+    dropped = 0
+
+    async def publish(batch: "Sequence[tuple[QueueEvent, Sequence[str]]]") -> None:
+        delivered.extend(event.type for event, _ in batch)
+
+    def record_drop(_scope: "str") -> None:
+        nonlocal dropped
+        dropped += 1
+
+    buffer = LiveEventBuffer(
+        EventBufferConfig(batch_size=10, max_pending=2, overflow="drop_oldest"),
+        sink_publish=publish,
+        record_drop=record_drop,
+    )
+    await buffer.add(_event("a1", task_id="task-a"), ("tasks",))
+    await buffer.add(_event("b1", task_id="task-b"), ("tasks",))
+    await buffer.flush(key="task-b")
+    await buffer.add(_event("c1", task_id="task-c"), ("tasks",))
+    await buffer.add(_event("d1", task_id="task-d"), ("tasks",))
+    await buffer.stop()
+
+    assert dropped == 1
+    assert delivered == ["b1", "c1", "d1"]
+
+
+async def test_block_overflow_waiter_wakes_and_raises_on_stop() -> None:
+    delivered: "list[str]" = []
+
+    async def publish(batch: "Sequence[tuple[QueueEvent, Sequence[str]]]") -> None:
+        delivered.extend(event.type for event, _ in batch)
+
+    buffer = LiveEventBuffer(
+        EventBufferConfig(batch_size=10, max_pending=1, overflow="block"),
+        sink_publish=publish,
+        record_drop=_ignore_drop,
+    )
+    await buffer.add(_event("one"), ("tasks",))
+    waiter = asyncio.create_task(buffer.add(_event("two"), ("tasks",)))
+    await asyncio.sleep(0)
+    assert not waiter.done()
+
+    await buffer.stop()
+    with pytest.raises(QueueConfigurationError, match="closing or closed"):
+        await asyncio.wait_for(waiter, timeout=1.0)
+    assert delivered == ["one"]
+
+
+async def test_scoped_drain_compacts_tombstones_via_remove_drained() -> None:
+    delivered: "list[str]" = []
+
+    async def publish(batch: "Sequence[tuple[QueueEvent, Sequence[str]]]") -> None:
+        delivered.extend(event.type for event, _ in batch)
+
+    buffer = LiveEventBuffer(
+        EventBufferConfig(batch_size=100, max_pending=4), sink_publish=publish, record_drop=_ignore_drop
+    )
+    await buffer.add(_event("keep-1", task_id="keep"), ("tasks",))
+    await buffer.add(_event("drop-1", task_id="drop-1"), ("tasks",))
+    await buffer.add(_event("drop-2", task_id="drop-2"), ("tasks",))
+    await buffer.add(_event("drop-3", task_id="drop-3"), ("tasks",))
+    await buffer.flush(key="drop-1")
+    await buffer.flush(key="drop-2")
+    await buffer.add(_event("drop-4", task_id="drop-4"), ("tasks",))
+    await buffer.flush(key="drop-3")
+    assert all(not item.drained for item in buffer._order)
+    await buffer.stop()
+    assert delivered == ["drop-1", "drop-2", "drop-3", "keep-1", "drop-4"]
+
+
+async def test_buffer_reopens_after_stop_and_rejects_publish_immediate_when_closed() -> None:
+    delivered: "list[str]" = []
+    entered = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def publish(batch: "Sequence[tuple[QueueEvent, Sequence[str]]]") -> None:
+        entered.set()
+        await finish.wait()
+        delivered.extend(event.type for event, _ in batch)
+
+    async def release() -> None:
+        delivered.append("release")
+
+    buffer = LiveEventBuffer(
+        EventBufferConfig(batch_size=10, flush_interval=60), sink_publish=publish, record_drop=_ignore_drop
+    )
+    await buffer.add(_event("first"), ("tasks",))
+    stopping = asyncio.create_task(buffer.stop())
+    await entered.wait()
+    with pytest.raises(QueueConfigurationError, match="while it is closing"):
+        buffer.start()
+    finish.set()
+    await stopping
+
+    with pytest.raises(QueueConfigurationError, match="closing or closed"):
+        await buffer.publish_immediate(key="task-a", release=release)
+
+    buffer.start()
+    await buffer.add(_event("second"), ("tasks",))
+    await buffer.publish_immediate(key="task-a", release=release)
+    await buffer.stop()
+    assert delivered == ["first", "second", "release"]

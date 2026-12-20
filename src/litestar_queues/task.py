@@ -2,7 +2,9 @@
 
 import asyncio
 import contextvars
+import copy
 import inspect
+import math
 import os
 import pkgutil
 import random
@@ -10,18 +12,20 @@ import sys
 import warnings
 import zoneinfo
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta, tzinfo
 from functools import cached_property, partial
 from importlib import import_module, reload
-from typing import TYPE_CHECKING, Any, Generic, Literal, NoReturn, Self, TypeVar, cast, overload
+from typing import TYPE_CHECKING, Any, Generic, Literal, NoReturn, ParamSpec, Protocol, Self, TypeGuard, cast, overload
 
-from typing_extensions import ParamSpec
+import msgspec
+from typing_extensions import TypeVar
 
-from litestar_queues.exceptions import QueueWarning
-from litestar_queues.models import TERMINAL_STATUSES
+from litestar_queues.exceptions import QueueConfigurationError, QueueWarning
+from litestar_queues.models import TERMINAL_STATUSES, _ensure_utc_datetime
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from concurrent.futures import Executor
     from types import ModuleType
     from uuid import UUID
@@ -50,6 +54,9 @@ __all__ = (
 
 P = ParamSpec("P")
 T = TypeVar("T")
+T_co = TypeVar("T_co", covariant=True)
+R = TypeVar("R")
+T_Result_co = TypeVar("T_Result_co", covariant=True, default=Any)
 TaskCallable = Callable[P, T | Awaitable[T]]
 AnyTaskCallable = Callable[..., Any]
 StaleFailureHandler = Callable[["QueuedTaskRecord"], object | Awaitable[object]]
@@ -64,12 +71,71 @@ TaskUniqueUntil = Literal["terminal", "forever"]
 CRON_FIELD_COUNT = 5
 CRON_SEARCH_YEARS = 8
 SUNDAY_CRON_VALUE = 7
+_MONTHS_PER_YEAR = 12
+_CRON_DAY_OF_MONTH_INDEX = 2
+_CRON_DAY_OF_WEEK_INDEX = 4
+
+_CRON_ALIASES = {
+    "@annually": "0 0 1 1 *",
+    "@daily": "0 0 * * *",
+    "@hourly": "0 * * * *",
+    "@midnight": "0 0 * * *",
+    "@monthly": "0 0 1 * *",
+    "@weekly": "0 0 * * 0",
+    "@yearly": "0 0 1 1 *",
+}
+_CRON_MONTH_NAMES = {
+    "APR": 4,
+    "AUG": 8,
+    "DEC": 12,
+    "FEB": 2,
+    "JAN": 1,
+    "JUL": 7,
+    "JUN": 6,
+    "MAR": 3,
+    "MAY": 5,
+    "NOV": 11,
+    "OCT": 10,
+    "SEP": 9,
+}
+_CRON_WEEKDAY_NAMES = {"FRI": 5, "MON": 1, "SAT": 6, "SUN": 0, "THU": 4, "TUE": 2, "WED": 3}
+_UTC_TIMEZONE_NAMES = frozenset({"UTC", "Etc/UTC"})
+_MAX_PUSH_WAIT_SECONDS = 5.0
+_UNSET = object()
 
 _task_registry: 'dict[str, "Task[Any, Any]"]' = {}
 _schedule_registry: 'dict[str, "ScheduleConfig"]' = {}
 _loaded_modules: "set[str]" = set()
 _RANDOM = random.SystemRandom()
 _default_service_holder: 'list["QueueService | None"]' = [None]
+_ENQUEUE_OPTION_NAMES = frozenset({
+    "description",
+    "execution_backend",
+    "execution_profile",
+    "expires_at",
+    "expires_in",
+    "key",
+    "log_level",
+    "log_success",
+    "metadata",
+    "priority",
+    "queue",
+    "requeue_on_stale",
+    "retries",
+    "run_after",
+    "scheduled_at",
+    "timeout",
+})
+
+
+class _TaskDecorator(Protocol):
+    @overload
+    def __call__(self, func: "Callable[..., Awaitable[T]]", /) -> "Task[Any, T]": ...
+
+    @overload
+    def __call__(self, func: "Callable[..., T]", /) -> "Task[Any, T]": ...
+
+    def __call__(self, func: "AnyTaskCallable", /) -> "Task[Any, Any]": ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,12 +151,23 @@ class RetryBackoff:
     max_delay: "float | None" = None
     """Optional upper bound in seconds for any computed retry delay."""
 
+    jitter: "float" = 0.0
+    """Optional maximum additive jitter in seconds, capped at `max_delay` when `max_delay` is set."""
+
     def __post_init__(self) -> "None":
+        _validate_finite_number("RetryBackoff.initial_delay", self.initial_delay)
+        _validate_finite_number("RetryBackoff.multiplier", self.multiplier)
+        _validate_finite_number("RetryBackoff.jitter", self.jitter)
+        if self.max_delay is not None:
+            _validate_finite_number("RetryBackoff.max_delay", self.max_delay)
         if self.initial_delay < 0:
             msg = "RetryBackoff.initial_delay must be greater than or equal to 0."
             raise ValueError(msg)
         if self.multiplier < 1:
             msg = "RetryBackoff.multiplier must be greater than or equal to 1."
+            raise ValueError(msg)
+        if self.jitter < 0:
+            msg = "RetryBackoff.jitter must be greater than or equal to 0."
             raise ValueError(msg)
         if self.max_delay is not None and self.max_delay < self.initial_delay:
             msg = "RetryBackoff.max_delay must be greater than or equal to initial_delay."
@@ -98,29 +175,44 @@ class RetryBackoff:
 
     def delay_for(self, retry_count: "int") -> "float":
         """Return the delay for a zero-based retry count."""
-        delay = self.initial_delay * self.multiplier**retry_count
+        if self.initial_delay == 0:
+            delay = 0.0
+        else:
+            try:
+                delay = float(self.initial_delay * self.multiplier**retry_count)
+            except OverflowError:
+                if self.max_delay is not None:
+                    return self.max_delay
+                raise
+            if not math.isfinite(delay):
+                if self.max_delay is not None:
+                    return self.max_delay
+                msg = "Retry delay overflowed to a non-finite value."
+                raise OverflowError(msg)
+        if self.jitter > 0:
+            delay += _RANDOM.uniform(0, self.jitter)
         return min(delay, self.max_delay) if self.max_delay is not None else delay
 
     def as_metadata(self) -> "dict[str, float | None]":
         """Return the JSON-compatible persisted representation."""
-        return {"initial_delay": self.initial_delay, "multiplier": self.multiplier, "max_delay": self.max_delay}
-
-
-def _normalize_retry_backoff(value: "float | RetryBackoff | None") -> "RetryBackoff | None":
-    if value is None or isinstance(value, RetryBackoff):
-        return value
-    return RetryBackoff(initial_delay=float(value))
+        metadata: "dict[str, float | None]" = {
+            "initial_delay": self.initial_delay,
+            "multiplier": self.multiplier,
+            "max_delay": self.max_delay,
+        }
+        if self.jitter > 0:
+            metadata["jitter"] = self.jitter
+        return metadata
 
 
 @dataclass(frozen=True, slots=True)
 class _ParsedCron:
-    minutes: "set[int]"
-    hours: "set[int]"
-    days: "set[int]"
-    months: "set[int]"
-    weekdays: "set[int]"
+    days: "frozenset[int]"
+    months: "frozenset[int]"
+    weekdays: "frozenset[int]"
     day_of_month_restricted: "bool"
     day_of_week_restricted: "bool"
+    time_slots: "tuple[tuple[int, int], ...]"
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,13 +232,15 @@ class ScheduleConfig:
     """IANA timezone used to evaluate the cron expression."""
 
     initial_delay: "timedelta | int | float" = 0
-    """Delay before the first interval run as a duration or seconds."""
+    """Delay before the first run when ``use_initial_delay=True`` (for both interval and cron schedules)."""
 
     jitter: "timedelta | int | float" = 0
     """Maximum random scheduling offset as a duration or seconds."""
 
     resident_only: "bool" = False
     """Whether this schedule runs only under resident workers and is skipped by non-resident maintenance or consumers."""
+
+    _parsed_cron: "_ParsedCron | None" = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> "None":
         resident_only: "object" = self.resident_only
@@ -169,11 +263,11 @@ class ScheduleConfig:
             msg = "Schedule jitter cannot be negative"
             raise ValueError(msg)
         _get_timezone(self.timezone)
-        if self.cron is not None:
-            self._parse_cron()
+        parsed_cron = self._parse_cron() if self.cron is not None else None
         object.__setattr__(self, "interval", interval)
         object.__setattr__(self, "initial_delay", initial_delay)
         object.__setattr__(self, "jitter", jitter)
+        object.__setattr__(self, "_parsed_cron", parsed_cron)
 
     def get_next_run(self, after: "datetime | None" = None, *, use_initial_delay: "bool" = False) -> "datetime":
         """Calculate the next scheduled run time.
@@ -184,9 +278,9 @@ class ScheduleConfig:
         Raises:
             ValueError: If no interval or cron expression is configured.
         """
-        base = _ensure_utc(after or datetime.now(UTC))
-        initial_delay = self._initial_delay_value
-        interval = self._interval_value
+        base = _ensure_utc_datetime(after or datetime.now(UTC))
+        initial_delay = cast("timedelta", self.initial_delay)
+        interval = cast("timedelta | None", self.interval)
 
         if use_initial_delay and initial_delay:
             return self._apply_jitter(base + initial_delay)
@@ -199,11 +293,12 @@ class ScheduleConfig:
 
     def as_metadata(self) -> "dict[str, Any]":
         """Return a JSON-compatible metadata representation."""
+        interval = cast("timedelta | None", self.interval)
         metadata: "dict[str, Any]" = {
             "cron": self.cron,
-            "initial_delay": self._initial_delay_value.total_seconds(),
-            "interval": self._interval_value.total_seconds() if self._interval_value is not None else None,
-            "jitter": self._jitter_value.total_seconds(),
+            "initial_delay": cast("timedelta", self.initial_delay).total_seconds(),
+            "interval": interval.total_seconds() if interval is not None else None,
+            "jitter": cast("timedelta", self.jitter).total_seconds(),
             "task_name": self.task_name,
             "timezone": self.timezone,
         }
@@ -213,31 +308,18 @@ class ScheduleConfig:
 
     def copy_for_task(self, task_name: "str") -> "ScheduleConfig":
         """Return this normalized schedule for another task name."""
-        return ScheduleConfig(
-            task_name=task_name,
-            cron=self.cron,
-            initial_delay=self._initial_delay_value,
-            interval=self._interval_value,
-            jitter=self._jitter_value,
-            timezone=self.timezone,
-            resident_only=self.resident_only,
-        )
+        if task_name == self.task_name:
+            return self
+        copied = copy.copy(self)
+        object.__setattr__(copied, "task_name", task_name)
+        return copied
 
     def _parse_cron(self) -> "_ParsedCron":
         if self.cron is None:
             msg = "Cron expression is not configured"
             raise ValueError(msg)
 
-        aliases = {
-            "@annually": "0 0 1 1 *",
-            "@daily": "0 0 * * *",
-            "@hourly": "0 * * * *",
-            "@midnight": "0 0 * * *",
-            "@monthly": "0 0 1 * *",
-            "@weekly": "0 0 * * 0",
-            "@yearly": "0 0 1 1 *",
-        }
-        expression = aliases.get(self.cron, self.cron)
+        expression = _CRON_ALIASES.get(self.cron, self.cron)
         _raise_for_unsupported_cron_syntax(self.cron, expression)
         parts = expression.split()
         if len(parts) != CRON_FIELD_COUNT:
@@ -249,88 +331,69 @@ class ScheduleConfig:
             msg = f"Invalid cron expression: {self.cron}"
             raise ValueError(msg)
 
-        month_names = {
-            "APR": 4,
-            "AUG": 8,
-            "DEC": 12,
-            "FEB": 2,
-            "JAN": 1,
-            "JUL": 7,
-            "JUN": 6,
-            "MAR": 3,
-            "MAY": 5,
-            "NOV": 11,
-            "OCT": 10,
-            "SEP": 9,
-        }
-        weekday_names = {"FRI": 5, "MON": 1, "SAT": 6, "SUN": 0, "THU": 4, "TUE": 2, "WED": 3}
         try:
-            return _ParsedCron(
-                minutes=_expand_cron_field(parts[0], minimum=0, maximum=59),
-                hours=_expand_cron_field(parts[1], minimum=0, maximum=23),
-                days=_expand_cron_field(day_field, minimum=1, maximum=31, allow_question=True),
-                months=_expand_cron_field(parts[3], minimum=1, maximum=12, names=month_names),
-                weekdays=_expand_cron_field(
-                    weekday_field, minimum=0, maximum=7, names=weekday_names, normalize_sunday=True, allow_question=True
-                ),
-                day_of_month_restricted=day_field not in {"*", "?"},
-                day_of_week_restricted=weekday_field not in {"*", "?"},
+            minutes = tuple(sorted(_expand_cron_field(parts[0], minimum=0, maximum=59)))
+            hours = tuple(sorted(_expand_cron_field(parts[1], minimum=0, maximum=23)))
+            days = frozenset(_expand_cron_field(day_field, minimum=1, maximum=31, allow_question=True))
+            months = frozenset(_expand_cron_field(parts[3], minimum=1, maximum=12, names=_CRON_MONTH_NAMES))
+            weekdays = frozenset(
+                _expand_cron_field(
+                    weekday_field,
+                    minimum=0,
+                    maximum=7,
+                    names=_CRON_WEEKDAY_NAMES,
+                    normalize_sunday=True,
+                    allow_question=True,
+                )
             )
         except (KeyError, TypeError, ValueError) as exc:
             msg = f"Invalid cron expression: {self.cron}"
             raise ValueError(msg) from exc
+        return _ParsedCron(
+            days=days,
+            months=months,
+            weekdays=weekdays,
+            day_of_month_restricted=day_field not in {"*", "?"},
+            day_of_week_restricted=weekday_field not in {"*", "?"},
+            time_slots=tuple((hour, minute) for hour in hours for minute in minutes),
+        )
 
     def _get_next_cron_run(self, after: "datetime") -> "datetime":
-        parsed = self._parse_cron()
+        parsed = self._parsed_cron if self._parsed_cron is not None else self._parse_cron()
         tz = _get_timezone(self.timezone)
-        candidate = after.astimezone(tz).replace(second=0, microsecond=0) + timedelta(minutes=1)
-        search_end = candidate + timedelta(days=CRON_SEARCH_YEARS * 366)
+        min_utc = after.astimezone(UTC).replace(second=0, microsecond=0) + timedelta(minutes=1)
+        candidate = min_utc.astimezone(tz)
+        search_end_date = (candidate + timedelta(days=CRON_SEARCH_YEARS * 366)).date()
         day = candidate.replace(hour=0, minute=0, second=0, microsecond=0)
-        time_slots = tuple((hour, minute) for hour in sorted(parsed.hours) for minute in sorted(parsed.minutes))
+        is_utc = tz is UTC
 
-        while day <= search_end:
+        while day.date() <= search_end_date:
+            if day.month not in parsed.months:
+                next_month = day.month + 1
+                next_year = day.year
+                if next_month > _MONTHS_PER_YEAR:
+                    next_month = 1
+                    next_year += 1
+                day = datetime(next_year, next_month, 1, tzinfo=tz)
+                continue
             cron_weekday = (day.weekday() + 1) % 7
-            if day.month in parsed.months and _cron_day_matches(parsed, day=day.day, weekday=cron_weekday):
-                for hour, minute in time_slots:
-                    proposed = day.replace(hour=hour, minute=minute)
-                    if proposed < candidate or not _is_valid_local_time(proposed, tz):
-                        continue
-                    return proposed.astimezone(UTC)
+            if _cron_day_matches(parsed, day=day.day, weekday=cron_weekday):
+                matched = _first_matching_cron_instant(day, parsed.time_slots, min_utc=min_utc, tz=tz, is_utc=is_utc)
+                if matched is not None:
+                    return matched
             day = (day + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
 
         msg = f"No matching run found for cron expression: {self.cron}"
         raise ValueError(msg)
 
     def _apply_jitter(self, value: "datetime") -> "datetime":
-        jitter = self._jitter_value
-        jitter_seconds = jitter.total_seconds()
+        jitter_seconds = cast("timedelta", self.jitter).total_seconds()
         if jitter_seconds <= 0:
             return value
         return value + timedelta(seconds=_RANDOM.uniform(0, jitter_seconds))
 
-    @property
-    def _initial_delay_value(self) -> "timedelta":
-        value = self.initial_delay
-        if isinstance(value, timedelta):
-            return value
-        return _coerce_interval(value) or timedelta()
 
-    @property
-    def _interval_value(self) -> "timedelta | None":
-        value = self.interval
-        if value is None or isinstance(value, timedelta):
-            return value
-        return _coerce_interval(value)
-
-    @property
-    def _jitter_value(self) -> "timedelta":
-        value = self.jitter
-        if isinstance(value, timedelta):
-            return value
-        return _coerce_interval(value) or timedelta()
-
-
-class TaskResult:
+class TaskResult(Generic[T_Result_co]):
     """Handle to a queued task result."""
 
     __slots__ = ("_cached_record", "_service", "_task_id", "_task_name")
@@ -364,9 +427,14 @@ class TaskResult:
         return self._cached_record.status if self._cached_record is not None else None
 
     @property
-    def result(self) -> "Any":
+    def is_terminal(self) -> "bool":
+        """Whether the cached task record is in a terminal status."""
+        return self._cached_record.is_terminal if self._cached_record is not None else False
+
+    @property
+    def result(self) -> "T_Result_co | None":
         """Cached task result."""
-        return self._cached_record.result if self._cached_record is not None else None
+        return cast("T_Result_co | None", self._cached_record.result) if self._cached_record is not None else None
 
     @property
     def error(self) -> "str | None":
@@ -377,6 +445,14 @@ class TaskResult:
     def record(self) -> "QueuedTaskRecord | None":
         """Cached queue record."""
         return self._cached_record
+
+    def result_as(self, type_: "type[R]") -> "R":
+        """Convert the cached task result to ``type_`` using msgspec.
+
+        Returns:
+            The converted result value.
+        """
+        return msgspec.convert(self.result, type=type_, strict=False, str_keys=True)
 
     async def refresh(self) -> "Self":
         """Refresh this handle from its queue service.
@@ -393,6 +469,24 @@ class TaskResult:
         self._cached_record = await self._service.get_task(self._task_id)
         return self
 
+    async def cancel(self, *, include_running: "bool" = False) -> "bool":
+        """Cancel this task through its associated or default queue service.
+
+        Returns:
+            ``True`` if the task was cancelled, ``False`` otherwise.
+
+        Raises:
+            RuntimeError: If no queue service is associated or configured as default.
+        """
+        service = self._service if self._service is not None else get_default_service()
+        if service is None:
+            msg = "TaskResult.cancel() requires an associated or default QueueService."
+            raise RuntimeError(msg)
+        cancelled = await service.cancel_task(self._task_id, include_running=include_running)
+        if cancelled:
+            self._cached_record = await service.get_task(self._task_id)
+        return cancelled
+
     async def wait(self, *, timeout: "float | None" = None, poll_interval: "float" = 0.1) -> "Self":
         """Wait until the task reaches a terminal status.
 
@@ -400,12 +494,19 @@ class TaskResult:
             The completed result handle.
 
         Raises:
+            ValueError: If ``poll_interval`` is not a positive finite number.
             TimeoutError: If the timeout elapses before a terminal status.
             RuntimeError: If the task no longer exists in the queue backend.
         """
-        start = asyncio.get_running_loop().time()
+        if not _is_finite_number(poll_interval) or poll_interval <= 0:
+            msg = "TaskResult.wait() poll_interval must be a positive finite number."
+            raise ValueError(msg)
+        loop = asyncio.get_running_loop()
+        start = loop.time()
         backend = self._service.get_queue_backend() if self._service is not None else None
-        push = backend is not None and backend.capabilities.supports_completion_events
+        capabilities = backend.capabilities if backend is not None else None
+        push = capabilities is not None and capabilities.supports_completion_events
+        durable_push = push and capabilities is not None and capabilities.wakeups_durable
         while self.status not in TERMINAL_STATUSES:
             await self.refresh()
             if self.record is None:
@@ -413,12 +514,11 @@ class TaskResult:
                 raise RuntimeError(msg)
             if self.status in TERMINAL_STATUSES:
                 break
-            if timeout is not None and asyncio.get_running_loop().time() - start >= timeout:
+            if timeout is not None and loop.time() - start >= timeout:
                 msg = f"Task {self._task_id} did not complete within {timeout}s"
                 raise TimeoutError(msg)
-            wait_for = poll_interval
-            if timeout is not None:
-                wait_for = min(poll_interval, max(0.0, timeout - (asyncio.get_running_loop().time() - start)))
+            max_wait = max(poll_interval, _MAX_PUSH_WAIT_SECONDS) if durable_push else poll_interval
+            wait_for = max_wait if timeout is None else min(max_wait, max(0.0, timeout - (loop.time() - start)))
             if push and backend is not None:
                 await backend.wait_for_completion(self._task_id, timeout=wait_for)
             else:
@@ -426,25 +526,41 @@ class TaskResult:
         return self
 
 
-class Task(Generic[P, T]):
+class Task(Generic[P, T_co]):
     """Registered task wrapper with direct call and enqueue APIs."""
 
+    _accepted_extra_kwargs: "frozenset[str] | object | None"
+    _accepts_context: "bool | None"
+    _decode_arguments: "bool | None"
+    _expires_at: "datetime | None"
+    _is_async: "bool"
+    _metadata: "dict[str, Any] | None"
+    _non_retryable: "tuple[type[Exception], ...]"
     _on_final_failure: "FinalFailureHandler | None"
+    _scheduled_at: "datetime | None"
+    _service: "QueueService | None"
     _unique_by: "TaskUniqueBy | None"
     _unique_until: "TaskUniqueUntil"
 
     __slots__ = (
         "__dict__",
+        "_accepted_extra_kwargs",
+        "_accepts_context",
         "_actor",
+        "_decode_arguments",
         "_description",
         "_execution_backend",
         "_execution_profile",
+        "_expires_at",
         "_expires_in",
         "_func",
+        "_is_async",
         "_key",
         "_log_level",
         "_log_success",
+        "_metadata",
         "_name",
+        "_non_retryable",
         "_on_final_failure",
         "_on_stale_failure",
         "_priority",
@@ -454,6 +570,8 @@ class Task(Generic[P, T]):
         "_retries",
         "_retry_backoff",
         "_run_after",
+        "_scheduled_at",
+        "_service",
         "_sync_to_thread",
         "_timeout",
         "_unique_by",
@@ -462,7 +580,7 @@ class Task(Generic[P, T]):
 
     def __init__(
         self,
-        func: "TaskCallable[P, T]",
+        func: "TaskCallable[P, T_co]",
         *,
         name: "str",
         queue: "str" = "default",
@@ -476,7 +594,13 @@ class Task(Generic[P, T]):
         unique_by: "TaskUniqueBy | None" = None,
         unique_until: "TaskUniqueUntil" = "terminal",
         run_after: "float | timedelta | None" = None,
+        scheduled_at: "datetime | None" = None,
         expires_in: "float | timedelta | None" = None,
+        expires_at: "datetime | None" = None,
+        metadata: "Mapping[str, Any] | None" = None,
+        service: "QueueService | None" = None,
+        non_retryable: "tuple[type[Exception], ...]" = (),
+        decode_arguments: "bool | None" = None,
         description: "str | None" = None,
         log_level: "str | None" = None,
         log_success: "bool | None" = None,
@@ -488,13 +612,22 @@ class Task(Generic[P, T]):
         actor: "QueueEventActor | Callable[[], QueueEventActor] | None" = None,
     ) -> "None":
         _validate_uniqueness(name=name, key=key, unique_by=unique_by, unique_until=unique_until)
+        _validate_task_timeout(timeout)
+        _validate_schedule_and_expiration_args(
+            scheduled_at=scheduled_at, run_after=run_after, expires_at=expires_at, expires_in=expires_in
+        )
+        validated_non_retryable = _validate_non_retryable(name=name, non_retryable=non_retryable)
         self._sync_to_thread = sync_to_thread
         self._func = func
         self._name = name
         self._queue = queue
         self._priority = priority
         self._retries = retries
-        self._retry_backoff = _normalize_retry_backoff(retry_backoff)
+        self._retry_backoff = (
+            retry_backoff
+            if retry_backoff is None or isinstance(retry_backoff, RetryBackoff)
+            else RetryBackoff(initial_delay=retry_backoff)
+        )
         self._timeout = timeout
         self._execution_backend = execution_backend
         self._execution_profile = execution_profile
@@ -502,7 +635,13 @@ class Task(Generic[P, T]):
         self._unique_by = unique_by
         self._unique_until = unique_until
         self._run_after = _coerce_interval(run_after)
+        self._scheduled_at = _ensure_utc_datetime(scheduled_at) if scheduled_at is not None else None
         self._expires_in = _coerce_interval(expires_in)
+        self._expires_at = _ensure_utc_datetime(expires_at) if expires_at is not None else None
+        self._metadata = dict(metadata) if metadata is not None else None
+        self._service = service
+        self._non_retryable = validated_non_retryable
+        self._decode_arguments = decode_arguments
         self._description = description
         self._log_level = log_level
         self._log_success = log_success
@@ -511,6 +650,14 @@ class Task(Generic[P, T]):
         self._on_stale_failure = on_stale_failure
         self._on_final_failure = on_final_failure
         self._actor = actor
+        self._is_async = _is_async_callable(func)
+        self._accepted_extra_kwargs = _UNSET
+        self._accepts_context = None
+        self.__wrapped__ = func
+        self.__name__ = getattr(func, "__name__", None) or _derive_task_name(func)
+        self.__qualname__ = getattr(func, "__qualname__", None) or self.__name__
+        self.__doc__ = getattr(func, "__doc__", None)
+        self.__module__ = getattr(func, "__module__", None) or type(func).__module__
 
     @property
     def name(self) -> "str":
@@ -578,9 +725,34 @@ class Task(Generic[P, T]):
         return self._run_after
 
     @property
+    def scheduled_at(self) -> "datetime | None":
+        """Absolute UTC timestamp for enqueue operations."""
+        return self._scheduled_at
+
+    @property
     def expires_in(self) -> "timedelta | None":
         """Relative not-started deadline for enqueue operations."""
         return self._expires_in
+
+    @property
+    def expires_at(self) -> "datetime | None":
+        """Absolute UTC not-started deadline for enqueue operations."""
+        return self._expires_at
+
+    @property
+    def service(self) -> "QueueService | None":
+        """Bound queue service override used by ``enqueue()``."""
+        return self._service
+
+    @property
+    def non_retryable(self) -> "tuple[type[Exception], ...]":
+        """Exception subclasses that fail immediately without retrying."""
+        return self._non_retryable
+
+    @property
+    def decode_arguments(self) -> "bool | None":
+        """Task-specific override for decoding stored argument payloads."""
+        return self._decode_arguments
 
     @property
     def description(self) -> "str | None":
@@ -594,7 +766,7 @@ class Task(Generic[P, T]):
 
     @property
     def log_success(self) -> "bool | None":
-        """Whether successful completion logging should be quiet."""
+        """Whether successful completion is logged."""
         return self._log_success
 
     @property
@@ -618,7 +790,7 @@ class Task(Generic[P, T]):
         return self._on_final_failure
 
     @property
-    def function(self) -> "TaskCallable[P, T]":
+    def function(self) -> "TaskCallable[P, T_co]":
         """Wrapped callable."""
         return self._func
 
@@ -636,7 +808,7 @@ class Task(Generic[P, T]):
         """Task-specific declared actor or actor resolver."""
         return self._actor
 
-    async def __call__(self, *args: "P.args", **kwargs: "P.kwargs") -> "T":
+    async def __call__(self, *args: "P.args", **kwargs: "P.kwargs") -> "T_co":
         """Execute the wrapped callable directly.
 
         Unless ``sync_to_thread=False`` was set, a synchronous callable runs in a
@@ -650,17 +822,17 @@ class Task(Generic[P, T]):
 
     async def _invoke(
         self, args: "tuple[Any, ...]", kwargs: "dict[str, Any]", *, sync_executor: "Executor | None"
-    ) -> "T":
-        if _is_async_callable(self._func):
-            coroutine_func = cast("Callable[..., Awaitable[T]]", self._func)
+    ) -> "T_co":
+        if self._is_async:
+            coroutine_func = cast("Callable[..., Awaitable[T_co]]", self._func)
             return await coroutine_func(*args, **kwargs)
-        sync_func = cast("Callable[..., T]", self._func)
+        sync_func = cast("Callable[..., T_co]", self._func)
         if self._sync_to_thread is False:
             result = sync_func(*args, **kwargs)
         else:
             result = await _run_sync_callable(sync_func, args, kwargs, sync_executor=sync_executor)
         if inspect.isawaitable(result):
-            return await cast("Awaitable[T]", result)
+            return await cast("Awaitable[T_co]", result)
         return result
 
     async def execute_record(
@@ -671,7 +843,7 @@ class Task(Generic[P, T]):
         extra_kwargs: "Mapping[str, object] | None" = None,
         sync_executor: "Executor | None" = None,
         payload_signature: "inspect.Signature | None" = None,
-    ) -> "T":
+    ) -> "T_co":
         """Execute this task for a queued record in worker context.
 
         Returns:
@@ -729,7 +901,9 @@ class Task(Generic[P, T]):
 
     def metadata(self, values: "dict[str, Any] | None" = None) -> "dict[str, Any]":
         """Return enqueue metadata for this task."""
-        metadata = dict(values or {})
+        metadata = dict(self._metadata) if self._metadata is not None else {}
+        if values:
+            metadata.update(values)
         if self._description is not None:
             metadata["description"] = self._description
         if self._log_level is not None:
@@ -758,7 +932,11 @@ class Task(Generic[P, T]):
         unique_by: "TaskUniqueBy | None" = None,
         unique_until: "TaskUniqueUntil | None" = None,
         run_after: "float | timedelta | None" = None,
+        scheduled_at: "datetime | None" = None,
         expires_in: "float | timedelta | None" = None,
+        expires_at: "datetime | None" = None,
+        metadata: "Mapping[str, Any] | None" = None,
+        service: "QueueService | None" = None,
         description: "str | None" = None,
         log_level: "str | None" = None,
         log_success: "bool | None" = None,
@@ -767,9 +945,47 @@ class Task(Generic[P, T]):
         on_stale_failure: "StaleFailureHandler | None" = None,
         on_final_failure: "FinalFailureHandler | None" = None,
         sync_to_thread: "bool | None" = None,
-    ) -> "Task[P, T]":
+        actor: "QueueEventActor | Callable[[], QueueEventActor] | None" = None,
+    ) -> "Task[P, T_co]":
         """Return a configured copy with enqueue overrides."""
-        return Task(
+        _validate_schedule_and_expiration_args(
+            scheduled_at=scheduled_at, run_after=run_after, expires_at=expires_at, expires_in=expires_in
+        )
+        if key is not None or unique_by is not None:
+            resolved_key = key
+            resolved_unique_by = unique_by
+        else:
+            resolved_key = self._key
+            resolved_unique_by = self._unique_by
+
+        if run_after is not None:
+            resolved_run_after: "float | timedelta | None" = run_after
+            resolved_scheduled_at: "datetime | None" = None
+        elif scheduled_at is not None:
+            resolved_run_after = None
+            resolved_scheduled_at = scheduled_at
+        else:
+            resolved_run_after = self._run_after
+            resolved_scheduled_at = self._scheduled_at
+
+        if expires_in is not None:
+            resolved_expires_in: "float | timedelta | None" = expires_in
+            resolved_expires_at: "datetime | None" = None
+        elif expires_at is not None:
+            resolved_expires_in = None
+            resolved_expires_at = expires_at
+        else:
+            resolved_expires_in = self._expires_in
+            resolved_expires_at = self._expires_at
+
+        if metadata is None:
+            resolved_metadata = self._metadata
+        elif self._metadata is None:
+            resolved_metadata = dict(metadata)
+        else:
+            resolved_metadata = {**self._metadata, **metadata}
+
+        copied = Task(
             self._func,
             sync_to_thread=sync_to_thread if sync_to_thread is not None else self._sync_to_thread,
             name=self._name,
@@ -780,11 +996,17 @@ class Task(Generic[P, T]):
             timeout=timeout if timeout is not None else self._timeout,
             execution_backend=execution_backend if execution_backend is not None else self._execution_backend,
             execution_profile=execution_profile if execution_profile is not None else self._execution_profile,
-            key=key if key is not None else self._key,
-            unique_by=unique_by if unique_by is not None else self._unique_by,
+            key=resolved_key,
+            unique_by=resolved_unique_by,
             unique_until=unique_until if unique_until is not None else self._unique_until,
-            run_after=run_after if run_after is not None else self._run_after,
-            expires_in=expires_in if expires_in is not None else self._expires_in,
+            run_after=resolved_run_after,
+            scheduled_at=resolved_scheduled_at,
+            expires_in=resolved_expires_in,
+            expires_at=resolved_expires_at,
+            metadata=resolved_metadata,
+            service=service if service is not None else self._service,
+            non_retryable=self._non_retryable,
+            decode_arguments=self._decode_arguments,
             description=description if description is not None else self._description,
             log_level=log_level if log_level is not None else self._log_level,
             log_success=log_success if log_success is not None else self._log_success,
@@ -792,44 +1014,85 @@ class Task(Generic[P, T]):
             requeue_on_shutdown=(requeue_on_shutdown if requeue_on_shutdown is not None else self._requeue_on_shutdown),
             on_stale_failure=on_stale_failure if on_stale_failure is not None else self._on_stale_failure,
             on_final_failure=on_final_failure if on_final_failure is not None else self._on_final_failure,
+            actor=actor if actor is not None else self._actor,
         )
+        copied._accepted_extra_kwargs = self._accepted_extra_kwargs
+        copied._accepts_context = self._accepts_context
+        if "signature" in self.__dict__:
+            copied.__dict__["signature"] = self.__dict__["signature"]
+        return copied
 
-    async def enqueue(self, *args: "P.args", **kwargs: "P.kwargs") -> "TaskResult":
-        """Enqueue this task using the configured default service or fall back to an immediate service.
+    async def enqueue(self, *args: "P.args", **kwargs: "P.kwargs") -> "TaskResult[T_co]":
+        """Enqueue this task using the configured service, default service, or an immediate fallback.
+
+        Keyword arguments matching explicit keyword-capable parameters on this task's
+        signature are routed into the task payload; undeclared enqueue-option keywords
+        are forwarded as enqueue options. Use ``.using(...)`` when a task declares an
+        option name and the caller also wants to override that enqueue option.
 
         Returns:
             A result handle for the queued record.
         """
-        from litestar_queues.config import QueueConfig, WorkerConfig
+        option_kwargs, payload_kwargs = self._split_enqueue_kwargs(cast("Mapping[str, Any]", kwargs))
+        service = self._service if self._service is not None else get_default_service()
+        if service is not None:
+            return await service._enqueue(  # noqa: SLF001
+                cast("Task[Any, Any]", self), args=args, kwargs=payload_kwargs, **option_kwargs
+            )
+
+        from litestar_queues.config import QueueConfig
         from litestar_queues.service import QueueService
 
-        enqueue_kwargs = cast("dict[str, Any]", kwargs)
-        service = get_default_service()
-        if service is not None:
-            return await service.enqueue(cast("Task[Any, Any]", self), *args, **enqueue_kwargs)
+        fallback = QueueConfig(queue_backend="memory", execution_backend="immediate")
+        async with QueueService(fallback) as fallback_service:
+            return await fallback_service._enqueue(  # noqa: SLF001
+                cast("Task[Any, Any]", self), args=args, kwargs=payload_kwargs, **option_kwargs
+            )
 
-        fallback = QueueConfig(
-            queue_backend="memory", execution_backend="immediate", worker=WorkerConfig(placement="external")
+    def _split_enqueue_kwargs(self, raw_kwargs: "Mapping[str, Any]") -> "tuple[dict[str, Any], dict[str, Any]]":
+        if not raw_kwargs:
+            return {}, {}
+        explicit_params = self._explicit_keyword_parameters
+        option_kwargs: "dict[str, Any]" = {}
+        payload_kwargs: "dict[str, Any]" = {}
+        for name, value in raw_kwargs.items():
+            if name not in explicit_params and name in _ENQUEUE_OPTION_NAMES:
+                option_kwargs[name] = value
+            else:
+                payload_kwargs[name] = value
+        return option_kwargs, payload_kwargs
+
+    @cached_property
+    def _explicit_keyword_parameters(self) -> "frozenset[str]":
+        return frozenset(
+            name
+            for name, param in self.signature.parameters.items()
+            if param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
         )
-        async with QueueService(fallback) as service:
-            return await service.enqueue(cast("Task[Any, Any]", self), *args, **enqueue_kwargs)
+
+    def _resolve_signature_caches(self) -> "None":
+        parameters = self.signature.parameters
+        if any(param.kind is inspect.Parameter.VAR_KEYWORD for param in parameters.values()):
+            self._accepted_extra_kwargs = None
+            self._accepts_context = True
+            return
+        accepted = self._explicit_keyword_parameters
+        self._accepted_extra_kwargs = accepted
+        self._accepts_context = "_task_context" in accepted
 
     def _filter_extra_kwargs(self, extra_kwargs: "Mapping[str, object]") -> "dict[str, object]":
-        parameters = self.signature.parameters
-        if any(param.kind == inspect.Parameter.VAR_KEYWORD for param in parameters.values()):
+        if self._accepted_extra_kwargs is _UNSET:
+            self._resolve_signature_caches()
+        accepted = self._accepted_extra_kwargs
+        if accepted is None:
             return dict(extra_kwargs)
-        accepted = {
-            name
-            for name, param in parameters.items()
-            if param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
-        }
-        return {key: value for key, value in extra_kwargs.items() if key in accepted}
+        accepted_names = cast("frozenset[str]", accepted)
+        return {key: value for key, value in extra_kwargs.items() if key in accepted_names}
 
     def _accepts_task_context(self) -> "bool":
-        parameters = self.signature.parameters
-        return "_task_context" in parameters or any(
-            param.kind == inspect.Parameter.VAR_KEYWORD for param in parameters.values()
-        )
+        if self._accepts_context is None:
+            self._resolve_signature_caches()
+        return bool(self._accepts_context)
 
 
 def get_task_registry() -> "dict[str, Task[Any, Any]]":
@@ -860,7 +1123,7 @@ def clear_task_registry() -> "None":
     _default_service_holder[0] = None
 
 
-def load_task_modules(modules: "tuple[str, ...] | list[str]", *, force_reload: "bool" = False) -> "int":
+def load_task_modules(modules: "Sequence[str]", *, force_reload: "bool" = False) -> "int":
     """Import configured task modules so decorators register tasks.
 
     Returns:
@@ -939,9 +1202,10 @@ def task(func: "Callable[P, T]", /) -> "Task[P, T]": ...
 
 @overload
 def task(
-    name: "str | None" = None,
+    func_or_name: "str | None" = None,
     /,
     *,
+    name: "str | None" = None,
     queue: "str" = "default",
     priority: "int" = 0,
     retries: "int" = 0,
@@ -953,7 +1217,13 @@ def task(
     unique_by: "TaskUniqueBy | None" = None,
     unique_until: "TaskUniqueUntil" = "terminal",
     run_after: "float | timedelta | None" = None,
+    scheduled_at: "datetime | None" = None,
     expires_in: "float | timedelta | None" = None,
+    expires_at: "datetime | None" = None,
+    metadata: "Mapping[str, Any] | None" = None,
+    service: "QueueService | None" = None,
+    non_retryable: "tuple[type[Exception], ...]" = (),
+    decode_arguments: "bool | None" = None,
     description: "str | None" = None,
     log_level: "str | None" = None,
     log_success: "bool | None" = None,
@@ -969,13 +1239,14 @@ def task(
     initial_delay: "float | timedelta" = 0,
     jitter: "float | timedelta" = 0,
     resident_only: "bool" = False,
-) -> "Callable[[AnyTaskCallable], Task[Any, Any]]": ...
+) -> "_TaskDecorator": ...
 
 
 def task(
     func_or_name: "AnyTaskCallable | str | None" = None,
     /,
     *,
+    name: "str | None" = None,
     queue: "str" = "default",
     priority: "int" = 0,
     retries: "int" = 0,
@@ -987,7 +1258,13 @@ def task(
     unique_by: "TaskUniqueBy | None" = None,
     unique_until: "TaskUniqueUntil" = "terminal",
     run_after: "float | timedelta | None" = None,
+    scheduled_at: "datetime | None" = None,
     expires_in: "float | timedelta | None" = None,
+    expires_at: "datetime | None" = None,
+    metadata: "Mapping[str, Any] | None" = None,
+    service: "QueueService | None" = None,
+    non_retryable: "tuple[type[Exception], ...]" = (),
+    decode_arguments: "bool | None" = None,
     description: "str | None" = None,
     log_level: "str | None" = None,
     log_success: "bool | None" = None,
@@ -1003,20 +1280,24 @@ def task(
     initial_delay: "float | timedelta" = 0,
     jitter: "float | timedelta" = 0,
     resident_only: "bool" = False,
-) -> "Task[Any, Any] | Callable[[AnyTaskCallable], Task[Any, Any]]":
+) -> "Task[Any, Any] | _TaskDecorator":
     """Register a callable as a queue task.
 
     Returns:
         A task wrapper when used bare, otherwise a decorator.
 
     Raises:
-        ValueError: If both cron and interval are configured.
+        ValueError: If both cron and interval are configured, or both a
+            positional task/name and keyword ``name`` are passed.
     """
+    if func_or_name is not None and name is not None:
+        msg = "Cannot pass both a positional task/name and the 'name' keyword argument."
+        raise ValueError(msg)
     if cron is not None and interval is not None:
         msg = "Cannot specify both cron and interval"
         raise ValueError(msg)
 
-    explicit_name = func_or_name if isinstance(func_or_name, str) else None
+    explicit_name = name if name is not None else (func_or_name if isinstance(func_or_name, str) else None)
     schedule = (
         ScheduleConfig(
             task_name=explicit_name or "",
@@ -1032,7 +1313,7 @@ def task(
     )
 
     def decorator(func: "AnyTaskCallable") -> "Task[Any, Any]":
-        task_name = explicit_name or func.__name__
+        task_name = explicit_name or _derive_task_name(func)
         if sync_to_thread is not None and _is_async_callable(func):
             _warn_sync_to_thread_with_async_callable(func)
         task_obj: "Task[Any, Any]" = Task(
@@ -1049,7 +1330,13 @@ def task(
             unique_by=unique_by,
             unique_until=unique_until,
             run_after=run_after,
+            scheduled_at=scheduled_at,
             expires_in=expires_in,
+            expires_at=expires_at,
+            metadata=metadata,
+            service=service,
+            non_retryable=non_retryable,
+            decode_arguments=decode_arguments,
             description=description,
             log_level=log_level,
             log_success=log_success,
@@ -1063,11 +1350,13 @@ def task(
         _task_registry[task_name] = task_obj
         if schedule is not None:
             _schedule_registry[task_name] = schedule.copy_for_task(task_name)
+        else:
+            _schedule_registry.pop(task_name, None)
         return task_obj
 
-    if callable(func_or_name) and not isinstance(func_or_name, str):
+    if callable(func_or_name):
         return decorator(func_or_name)
-    return decorator
+    return cast("_TaskDecorator", decorator)
 
 
 def _validate_uniqueness(
@@ -1093,10 +1382,62 @@ def _validate_uniqueness(
         raise ValueError(msg)
 
 
-def _ensure_utc(value: "datetime") -> "datetime":
-    if value.tzinfo is None:
-        return value.replace(tzinfo=UTC)
-    return value.astimezone(UTC)
+def _is_finite_number(value: "object") -> "TypeGuard[int | float]":
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _validate_finite_number(name: "str", value: "object") -> "float":
+    if not _is_finite_number(value):
+        msg = f"{name} must be a finite number."
+        raise ValueError(msg)
+    return float(value)
+
+
+def _validate_task_timeout(timeout: "object") -> "None":
+    if isinstance(timeout, bool):
+        msg = "Task timeout must not be a bool."
+        raise QueueConfigurationError(msg)
+
+
+def _validate_schedule_and_expiration_args(
+    *,
+    scheduled_at: "datetime | None",
+    run_after: "float | timedelta | None",
+    expires_at: "datetime | None",
+    expires_in: "float | timedelta | None",
+) -> "None":
+    if scheduled_at is not None and run_after is not None:
+        msg = "Cannot specify both scheduled_at and run_after."
+        raise ValueError(msg)
+    if expires_in is not None and expires_at is not None:
+        msg = "Cannot specify both expires_in and expires_at."
+        raise ValueError(msg)
+
+
+def _validate_non_retryable(
+    *, name: "str", non_retryable: "tuple[type[Exception], ...]"
+) -> "tuple[type[Exception], ...]":
+    raw_entries = cast("tuple[object, ...]", tuple(non_retryable))
+    for exc_type in raw_entries:
+        if not (isinstance(exc_type, type) and issubclass(exc_type, Exception)):
+            msg = f"Task {name!r} non_retryable entries must be Exception subclasses; got {exc_type!r}."
+            raise TypeError(msg)
+    return cast("tuple[type[Exception], ...]", raw_entries)
+
+
+def _derive_task_name(func: "object") -> "str":
+    target = func
+    while isinstance(target, partial):
+        target = target.func
+    name = getattr(target, "__name__", None)
+    if isinstance(name, str) and name:
+        return name
+    return type(target).__name__
 
 
 def _coerce_interval(value: "float | timedelta | None") -> "timedelta | None":
@@ -1107,12 +1448,77 @@ def _coerce_interval(value: "float | timedelta | None") -> "timedelta | None":
     return timedelta(seconds=value)
 
 
-def _get_timezone(name: "str") -> "zoneinfo.ZoneInfo":
+def _get_timezone(name: "str") -> "tzinfo":
+    if name in _UTC_TIMEZONE_NAMES:
+        return UTC
     try:
         return zoneinfo.ZoneInfo(name)
     except zoneinfo.ZoneInfoNotFoundError as exc:
+        try:
+            zoneinfo.ZoneInfo("UTC")
+        except zoneinfo.ZoneInfoNotFoundError:
+            has_tzdb = bool(zoneinfo.available_timezones())
+        else:
+            has_tzdb = True
+        if not has_tzdb:
+            msg = (
+                f"Cannot resolve timezone {name!r}: no system timezone database is available. "
+                "Install the 'tzdata' package (for example, pip install tzdata)."
+            )
+            raise ValueError(msg) from exc
         msg = f"Invalid timezone: {name}"
         raise ValueError(msg) from exc
+
+
+def _is_uniform_offset_day(day: "datetime", tz: "tzinfo") -> "bool":
+    start_fold_0 = day.replace(hour=0, minute=0, fold=0)
+    start_fold_1 = day.replace(hour=0, minute=0, fold=1)
+    end_fold_0 = day.replace(hour=23, minute=59, fold=0)
+    end_fold_1 = day.replace(hour=23, minute=59, fold=1)
+    return (
+        _is_valid_local_time(start_fold_0, tz)
+        and start_fold_0.utcoffset() == start_fold_1.utcoffset() == end_fold_0.utcoffset() == end_fold_1.utcoffset()
+    )
+
+
+def _first_matching_dst_instant(
+    day: "datetime", time_slots: "tuple[tuple[int, int], ...]", *, min_utc: "datetime", tz: "tzinfo"
+) -> "datetime | None":
+    best_utc: "datetime | None" = None
+    for hour, minute in time_slots:
+        for fold in (0, 1):
+            proposed = day.replace(hour=hour, minute=minute, fold=fold)
+            proposed_utc = proposed.astimezone(UTC)
+            if proposed_utc < min_utc:
+                continue
+            if best_utc is not None and proposed_utc >= best_utc:
+                continue
+            if not _is_valid_local_time(proposed, tz):
+                continue
+            best_utc = proposed_utc
+            if fold == 0:
+                break
+    return best_utc
+
+
+def _first_matching_cron_instant(
+    day: "datetime", time_slots: "tuple[tuple[int, int], ...]", *, min_utc: "datetime", tz: "tzinfo", is_utc: "bool"
+) -> "datetime | None":
+    if is_utc:
+        return next(
+            (proposed for hour, minute in time_slots if (proposed := day.replace(hour=hour, minute=minute)) >= min_utc),
+            None,
+        )
+    if _is_uniform_offset_day(day, tz):
+        return next(
+            (
+                proposed_utc
+                for hour, minute in time_slots
+                if (proposed_utc := day.replace(hour=hour, minute=minute, fold=0).astimezone(UTC)) >= min_utc
+            ),
+            None,
+        )
+    return _first_matching_dst_instant(day, time_slots, min_utc=min_utc, tz=tz)
 
 
 def _cron_day_matches(parsed: "_ParsedCron", *, day: "int", weekday: "int") -> "bool":
@@ -1123,7 +1529,7 @@ def _cron_day_matches(parsed: "_ParsedCron", *, day: "int", weekday: "int") -> "
     return day_matches and weekday_matches
 
 
-def _is_valid_local_time(value: "datetime", tz: "zoneinfo.ZoneInfo") -> "bool":
+def _is_valid_local_time(value: "datetime", tz: "tzinfo") -> "bool":
     round_tripped = value.astimezone(UTC).astimezone(tz)
     return (
         round_tripped.year == value.year
@@ -1151,6 +1557,8 @@ def _is_async_callable(value: "object") -> "bool":
     """
     while isinstance(value, partial):
         value = value.func
+    if inspect.isclass(value):
+        return False
     if inspect.iscoroutinefunction(value):
         return True
     call = getattr(value, "__call__", None)  # noqa: B004
@@ -1251,9 +1659,11 @@ def _raise_for_unsupported_cron_syntax(original: "str", expression: "str") -> "N
         unsupported.append("@reboot")
     if len(parts) > CRON_FIELD_COUNT:
         unsupported.append("year fields")
-    if any("L" in part.upper() for part in parts):
+    if any(
+        len(parts) > idx and "L" in parts[idx].upper() for idx in (_CRON_DAY_OF_MONTH_INDEX, _CRON_DAY_OF_WEEK_INDEX)
+    ):
         unsupported.append("L")
-    if any("W" in part.upper() for part in parts):
+    if len(parts) > _CRON_DAY_OF_MONTH_INDEX and "W" in parts[_CRON_DAY_OF_MONTH_INDEX].upper():
         unsupported.append("W")
     if any("#" in part for part in parts):
         unsupported.append("#")
@@ -1275,7 +1685,7 @@ def _load_child_modules(module: "ModuleType", *, force_reload: "bool") -> "int":
     for _, module_name, is_package in pkgutil.walk_packages(
         module_paths, prefix=f"{module.__name__}.", onerror=_raise_walk_packages_error
     ):
-        if is_package or (module_name in _loaded_modules and not force_reload):
+        if not force_reload and (is_package or module_name in _loaded_modules):
             continue
         if force_reload and module_name in sys.modules:
             reload(sys.modules[module_name])

@@ -1,10 +1,10 @@
-# Installation & Extras
+# Installation and Extras
 
-`litestar-queues` supports **Python 3.11 through 3.15** and requires `litestar>=2.25.0`.
+`litestar-queues` supports **Python 3.11 through 3.15**. The base package requires `litestar>=2.25.0` and `typing_extensions>=4.12.0`.
 
 ## Core Package
 
-The base installation includes the core task runtime, `InMemoryQueueBackend`, `EphemeralQueueBackend` (built on Python's standard-library `sqlite3`), `LocalExecutionBackend`, `ImmediateExecutionBackend`, cron/interval scheduling, and realtime SSE/WebSocket event streams.
+The base installation includes the core task runtime, `InMemoryQueueBackend`, `EphemeralQueueBackend` (built on Python's standard-library `sqlite3`), `LocalExecutionBackend`, `ImmediateExecutionBackend`, cron and interval scheduling, and realtime SSE and WebSocket event streams.
 
 === "uv"
 
@@ -32,9 +32,11 @@ The base installation includes the core task runtime, `InMemoryQueueBackend`, `E
 
 ## Storage Backend Extras
 
-Install the extra corresponding to your production database or key-value store:
+Install the extra for your production database or key-value store:
 
-### SQLSpec (SQLite, PostgreSQL, CockroachDB, MySQL, MariaDB, Oracle, DuckDB, Spanner)
+### SQLSpec (`sqlspec>=0.72.2`)
+
+Covers SQLite (including `adbc`), PostgreSQL, CockroachDB, MySQL, MariaDB, Oracle, SQL Server, DuckDB, and Spanner.
 
 === "uv"
 
@@ -60,7 +62,7 @@ Install the extra corresponding to your production database or key-value store:
     poetry add "litestar-queues[sqlspec]"
     ```
 
-### Advanced Alchemy (SQLAlchemy 2.0 Async)
+### Advanced Alchemy (`advanced-alchemy>=1.13.0rc1`, `sqlalchemy>=2.0.41`)
 
 === "uv"
 
@@ -116,14 +118,14 @@ Install the extra corresponding to your production database or key-value store:
     poetry add "litestar-queues[valkey]"
     ```
 
-## Execution Transport & Observability Extras
+## Execution Transport and Observability Extras
 
 | Extra | Package Dependency | Purpose |
 | :--- | :--- | :--- |
 | `cloud-tasks` | `google-cloud-tasks>=2.23.0` | Serverless HTTP push dispatch via `CloudTasksExecutionConfig` and `/_litestar-queues/cloud-tasks`. |
 | `cloudrun` | `google-cloud-run>=0.10.0` | Serverless batch container execution via `CloudRunExecutionConfig` and `litestar queues run-task`. |
 | `pubsub` | `google-cloud-pubsub>=2.39.0` | Google Cloud Pub/Sub ID-only execution dispatch via `PubSubExecutionConfig`. |
-| `sqs` | `aiobotocore>=3.8.0` | AWS SQS standard and FIFO execution dispatch via `SQSExecutionConfig`. |
+| `sqs` | `aiobotocore>=3.8.0` | AWS SQS standard and FIFO execution dispatch via `SqsExecutionConfig`. |
 | `rabbitmq` | `aio-pika>=10.0.1` | RabbitMQ AMQP 0-9-1 execution dispatch via `RabbitMQExecutionConfig`. |
 | `kafka` | `aiokafka>=0.14.0` | Apache Kafka execution dispatch via `KafkaExecutionConfig`. |
 | `otel` | `opentelemetry-api`, `opentelemetry-sdk` | OpenTelemetry distributed tracing spans and metrics via `ObservabilityConfig(enable_otel=True)`. |

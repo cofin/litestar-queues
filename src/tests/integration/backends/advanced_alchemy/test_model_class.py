@@ -508,3 +508,38 @@ def test_dispatch_repair_index_compiles_for_long_custom_table_name() -> "None":
     dialect = cast("Any", postgresql.dialect)()
     assert "dispatch_checked_at" in str(CreateIndex(index).compile(dialect=dialect))
     assert len(dialect.identifier_preparer.format_index(index)) <= 63
+
+
+@pytest.mark.parametrize(
+    ("config_attr", "missing_column"),
+    [
+        pytest.param("model_class", "expires_at", id="task-expires-at"),
+        pytest.param("event_history_model_class", "actor_type", id="event-actor-type"),
+        pytest.param("event_history_model_class", "actor_id", id="event-actor-id"),
+        pytest.param("event_history_model_class", "stage", id="event-stage"),
+        pytest.param("event_history_model_class", "scope", id="event-scope"),
+        pytest.param("event_history_model_class", "scope_key", id="event-scope-key"),
+        pytest.param("event_history_model_class", "actor", id="event-actor"),
+        pytest.param("event_history_model_class", "entity", id="event-entity"),
+        pytest.param("event_history_model_class", "duration_ms", id="event-duration-ms"),
+    ],
+)
+def test_missing_required_model_columns_fail_configuration(
+    tmp_path: "Path", config_attr: "str", missing_column: "str"
+) -> "None":
+    mixin = QueueTaskModelMixin if config_attr == "model_class" else QueueEventHistoryModelMixin
+    model = type(
+        f"Missing_{missing_column}",
+        (UUIDAuditBase, mixin),
+        {
+            "__module__": __name__,
+            "__tablename__": f"missing_{missing_column}_{uuid4().hex[:8]}",
+            "__mapper_args__": {"exclude_properties": [missing_column]},
+        },
+    )
+    config_kwargs: dict[str, Any] = {
+        "sqlalchemy_config": _sqlite_config(tmp_path / f"missing-{missing_column}.db"),
+        config_attr: model,
+    }
+    with pytest.raises(QueueConfigurationError, match=missing_column):
+        SQLAlchemyBackend(backend_config=SQLAlchemyBackendConfig(**config_kwargs))

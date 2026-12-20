@@ -104,7 +104,7 @@ channels = ChannelsPlugin(
 )
 
 queue_config = QueueConfig(
-    worker=WorkerConfig(graceful_shutdown_timeout=5),
+    worker=WorkerConfig(placement="asgi", graceful_shutdown_timeout=5),
     queue_backend=SQLSpecBackendConfig(sqlspec_config=sqlspec_config),
     events=QueueEventsConfig(
         channels=channels,
@@ -126,7 +126,6 @@ async def bootstrap_queue_schema() -> None:
 app = Litestar(
     route_handlers=[index, status_json, restart_demo],
     template_config=TemplateConfig(directory=SHARED_ROOT / "templates", engine=JinjaTemplateEngine),
-    signature_namespace={"NamedDependency": NamedDependency},
     on_startup=[bootstrap_queue_schema],
     plugins=[HTMXPlugin(), channels, QueuePlugin(queue_config), VitePlugin(config=vite_config)],
 )

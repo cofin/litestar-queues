@@ -4,23 +4,35 @@ The ``run`` subcommand is exercised by ``test_cli_run.py`` via subprocess
 because ``CliRunner`` cannot deliver real signals.
 """
 
+import asyncio
+import contextlib
 import json
 import os
 import re
+import signal
 import sys
+from pathlib import Path
 from types import ModuleType
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Self, cast
 
 import anyio
 import pytest
+from click.testing import CliRunner
 from litestar import Litestar
+from litestar.cli._utils import LitestarCLIException, LitestarEnv
+from litestar.cli.main import litestar_group
 
-from litestar_queues import QueueConfig, QueuePlugin, WorkerConfig, _cli, task
+from litestar_queues import QueueConfig, QueueMaintenanceConfig, QueuePlugin, QueueService, WorkerConfig, _cli, task
+from litestar_queues import service as service_module
+from litestar_queues.backends import InMemoryQueueBackend
+from litestar_queues.consumer import TaskExitCode
 from litestar_queues.events import QueueEventRetentionRule
 from litestar_queues.exceptions import QueueConfigurationError
+from litestar_queues.execution.base import BaseConsumerExecutionBackend
+from litestar_queues.worker import runtime
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import AsyncIterator, Iterator
     from uuid import UUID
 
     from click.testing import Result
@@ -326,6 +338,9 @@ class _FakeMaintenanceServiceHost:
     def get_queue_backend(self) -> "_FakeMaintenanceBackend":
         return self._backend
 
+    def get_event_publisher(self) -> "object":
+        return object()
+
 
 class _FakePlugin:
     def __init__(self, config: "object", service: "_FakeMaintenanceServiceHost") -> "None":
@@ -338,6 +353,11 @@ class _FakePlugin:
 
     def get_service(self, state: "object | None" = None) -> "_FakeMaintenanceServiceHost":
         return self._service
+
+    @contextlib.asynccontextmanager
+    async def open_worker_service(self, app: "object | None" = None) -> "AsyncIterator[_FakeMaintenanceServiceHost]":
+        del app
+        yield self._service
 
 
 def _install_fake_maintenance(monkeypatch: "pytest.MonkeyPatch", summary: "object") -> "dict[str, object]":
@@ -688,7 +708,7 @@ async def test_cli_maintain_run_enters_app_lifespan_when_configured(
         )
     )
     app = Litestar(plugins=[plugin], on_startup=[on_startup], on_shutdown=[on_shutdown])
-    monkeypatch.setattr(_cli, "_open_service", lambda _plugin: service)
+    monkeypatch.setattr(QueuePlugin, "create_worker_service", lambda _self, **_kwargs: service)
     _install_fake_maintenance(monkeypatch, _summary("completed"))
 
     code = await _cli._maintain_run(plugin, (), True, app=app)
@@ -974,3 +994,461 @@ async def test_list_run_closes_service_cleanly_on_error(
     assert service.open_calls == 1
     assert service.close_calls == 1
     assert f"error: {expected_error}" in captured.err
+
+
+@pytest.mark.parametrize(("failure_stage", "expected_error"), [("open", "open failed"), ("stats", "stats failed")])
+async def test_status_run_closes_service_cleanly_on_error(
+    capsys: "pytest.CaptureFixture[str]", failure_stage: "str", expected_error: "str"
+) -> "None":
+    class _FakeStatusServiceHost:
+        def __init__(self) -> "None":
+            self.open_calls = 0
+            self.close_calls = 0
+
+        async def open(self) -> "None":
+            self.open_calls += 1
+            if failure_stage == "open":
+                raise QueueConfigurationError(expected_error)
+
+        async def close(self) -> "None":
+            self.close_calls += 1
+
+        async def get_statistics(self, *, queue: "str | None" = None) -> "object":
+            del queue
+            if failure_stage == "stats":
+                raise QueueConfigurationError(expected_error)
+            return None
+
+    service = _FakeStatusServiceHost()
+    plugin = _FakeListPlugin(cast("Any", service))
+
+    code = await _cli._status_run(cast("Any", plugin), None, False)
+
+    captured = capsys.readouterr()
+    assert code == 1
+    assert service.open_calls == 1
+    assert service.close_calls == 1
+    assert f"error: {expected_error}" in captured.err
+
+
+class _FakeWatchdog:
+    exited: "list[int]" = []
+
+    def __init__(self, _timeout: "float | None") -> "None":
+        pass
+
+    def arm(self, _signum: "int") -> "None":
+        return None
+
+    def disarm(self) -> "None":
+        return None
+
+    def exit_now(self, signum: "int") -> "None":
+        self.exited.append(signum)
+
+
+def test_run_consumer_accepts_secondary_configured_backend_and_uses_service_instance(
+    monkeypatch: "pytest.MonkeyPatch",
+) -> "None":
+    events: "list[str]" = []
+    consumed_instances: "list[object]" = []
+
+    class _ProbeConsumerBackend(BaseConsumerExecutionBackend):
+        backend_name = "sqs"
+
+        async def run_consumer(self, service: "object", *, max_concurrency: "int", drain_timeout: "float") -> "None":
+            del service, max_concurrency, drain_timeout
+            msg = "probe class must never be instantiated"
+            raise AssertionError(msg)
+
+    class _FakeConsumerBackend(BaseConsumerExecutionBackend):
+        backend_name = "sqs"
+
+        async def run_consumer(self, service: "object", *, max_concurrency: "int", drain_timeout: "float") -> "None":
+            del service, max_concurrency, drain_timeout
+            events.append("consume")
+            consumed_instances.append(self)
+
+    class _FakeConsumerConfig:
+        backend_name = "sqs"
+
+    fake_backend = _FakeConsumerBackend()
+    plugin = QueuePlugin(
+        QueueConfig(
+            queue_backend="redis",
+            execution_backend="local",
+            execution_backends=(cast("Any", _FakeConsumerConfig()),),
+            worker=WorkerConfig(placement="external", run_app_lifespan=False),
+        )
+    )
+    app = Litestar(plugins=[plugin])
+    monkeypatch.setattr(_cli, "get_execution_backend_class", lambda _name: _ProbeConsumerBackend)
+
+    original_get_execution_backend = service_module.QueueService.get_execution_backend
+
+    def patched_get_execution_backend(self: "Any", name: "str | None" = None) -> "Any":
+        if name == "sqs":
+            self._execution_backends["sqs"] = fake_backend
+            return fake_backend
+        return original_get_execution_backend(self, name)
+
+    async def spy_open(self: "Any") -> "Any":
+        events.append("open")
+        return self
+
+    async def spy_close(self: "Any") -> "None":
+        events.append("close")
+
+    monkeypatch.setattr(service_module.QueueService, "get_execution_backend", patched_get_execution_backend)
+    monkeypatch.setattr(service_module.QueueService, "open", spy_open)
+    monkeypatch.setattr(service_module.QueueService, "close", spy_close)
+
+    result = _invoke_litestar_app(app, ["queues", "run-consumer", "--backend", "sqs"], monkeypatch)
+
+    assert result.exit_code == 0, result.output
+    assert consumed_instances == [fake_backend]
+    assert not isinstance(fake_backend, _ProbeConsumerBackend)
+    assert events == ["open", "consume", "close"]
+
+
+def test_run_consumer_rejects_unconfigured_backend(monkeypatch: "pytest.MonkeyPatch") -> "None":
+    plugin = QueuePlugin(
+        QueueConfig(queue_backend="redis", execution_backend="local", worker=WorkerConfig(placement="external"))
+    )
+    app = Litestar(plugins=[plugin])
+
+    result = _invoke_litestar_app(app, ["queues", "run-consumer", "--backend", "sqs"], monkeypatch)
+
+    assert result.exit_code != 0
+    assert "not configured" in result.output.lower()
+
+
+async def test_run_consumer_windows_signal_fallback_threads_loop_and_exits_on_third(
+    monkeypatch: "pytest.MonkeyPatch",
+) -> "None":
+    exited: "list[int]" = []
+    installed: "dict[int, Any]" = {}
+    scheduled: "list[Any]" = []
+    started = asyncio.Event()
+
+    class _BlockingConsumerBackend(BaseConsumerExecutionBackend):
+        backend_name = "sqs"
+
+        async def run_consumer(self, service: "object", *, max_concurrency: "int", drain_timeout: "float") -> "None":
+            del service, max_concurrency, drain_timeout
+            started.set()
+            await asyncio.Event().wait()
+
+    class _FakeService:
+        async def __aenter__(self) -> Self:
+            return self
+
+        async def __aexit__(self, *_exc: "object") -> "None":
+            return None
+
+        def get_execution_backend(self, _name: "str") -> "_BlockingConsumerBackend":
+            return _BlockingConsumerBackend()
+
+    plugin = _FakePlugin(
+        QueueConfig(queue_backend="redis", worker=WorkerConfig(placement="external")), cast("Any", _FakeService())
+    )
+    loop = asyncio.get_running_loop()
+
+    def raise_not_implemented(*_args: "object") -> "None":
+        raise NotImplementedError
+
+    monkeypatch.setattr(_FakeWatchdog, "exited", exited)
+    monkeypatch.setattr(runtime, "ShutdownWatchdog", _FakeWatchdog)
+    monkeypatch.setattr(loop, "add_signal_handler", raise_not_implemented)
+    monkeypatch.setattr(loop, "call_soon_threadsafe", lambda fn, *args: scheduled.append((fn, args)))
+    monkeypatch.setattr(signal, "signal", lambda sig, handler: installed.__setitem__(int(sig), handler))
+
+    task_obj = asyncio.create_task(_cli._run_consumer(cast("Any", plugin), "sqs", 1, 1.0))
+    await asyncio.wait_for(started.wait(), timeout=1.0)
+
+    handler = installed[int(signal.SIGTERM)]
+    handler(int(signal.SIGTERM), None)
+    handler(int(signal.SIGTERM), None)
+    handler(int(signal.SIGTERM), None)
+
+    assert len(scheduled) == 2
+    assert exited == [int(signal.SIGTERM)]
+    fn, args = scheduled[0]
+    fn(*args)
+    assert await asyncio.wait_for(task_obj, timeout=1.0) == 0
+
+
+async def test_run_consumer_loads_task_modules_and_cancels_task_on_outer_cancel(
+    monkeypatch: "pytest.MonkeyPatch",
+) -> "None":
+    events: "list[str]" = []
+    started = asyncio.Event()
+
+    class _BlockingConsumerBackend(BaseConsumerExecutionBackend):
+        backend_name = "sqs"
+
+        async def run_consumer(self, service: "object", *, max_concurrency: "int", drain_timeout: "float") -> "None":
+            del service, max_concurrency, drain_timeout
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                events.append("task_cancelled")
+                raise
+
+    class _FakeService:
+        async def __aenter__(self) -> Self:
+            return self
+
+        async def __aexit__(self, *_exc: "object") -> "None":
+            events.append("service_exit")
+
+        def get_execution_backend(self, _name: "str") -> "_BlockingConsumerBackend":
+            return _BlockingConsumerBackend()
+
+    plugin = _FakePlugin(
+        QueueConfig(
+            queue_backend="redis", task_modules=("pkg.consumer_tasks",), worker=WorkerConfig(placement="external")
+        ),
+        cast("Any", _FakeService()),
+    )
+    loaded: "list[tuple[str, ...]]" = []
+
+    def fake_load(modules: "tuple[str, ...]") -> "int":
+        loaded.append(modules)
+        return len(modules)
+
+    monkeypatch.setattr(_cli, "load_task_modules", fake_load)
+
+    task_obj = asyncio.create_task(_cli._run_consumer(cast("Any", plugin), "sqs", 1, 1.0))
+    await asyncio.wait_for(started.wait(), timeout=1.0)
+    task_obj.cancel()
+
+    assert await asyncio.wait_for(task_obj, timeout=1.0) == 0
+    assert loaded == [("pkg.consumer_tasks",)]
+    assert events == ["task_cancelled", "service_exit"]
+
+
+async def test_run_worker_windows_signal_fallback_threads_loop_and_exits_on_third(
+    monkeypatch: "pytest.MonkeyPatch",
+) -> "None":
+    exited: "list[int]" = []
+    installed: "dict[int, Any]" = {}
+    scheduled: "list[Any]" = []
+    started = asyncio.Event()
+
+    async def fake_run_worker(
+        service: "object",
+        config: "object",
+        *,
+        graceful_stop: "asyncio.Event",
+        force_stop: "asyncio.Event",
+        ready: "Any",
+    ) -> "runtime.WorkerRunResult":
+        del service, config, force_stop, ready
+        started.set()
+        await graceful_stop.wait()
+        return runtime.WorkerRunResult.CLEAN
+
+    class _FakeService:
+        pass
+
+    plugin = _FakePlugin(
+        QueueConfig(queue_backend="redis", worker=WorkerConfig(placement="external")), cast("Any", _FakeService())
+    )
+    loop = asyncio.get_running_loop()
+
+    def raise_not_implemented(*_args: "object") -> "None":
+        raise NotImplementedError
+
+    monkeypatch.setattr(_FakeWatchdog, "exited", exited)
+    monkeypatch.setattr(runtime, "ShutdownWatchdog", _FakeWatchdog)
+    monkeypatch.setattr(runtime, "run_worker", fake_run_worker)
+    monkeypatch.setattr(loop, "add_signal_handler", raise_not_implemented)
+    monkeypatch.setattr(loop, "call_soon_threadsafe", lambda fn, *args: scheduled.append((fn, args)))
+    monkeypatch.setattr(signal, "signal", lambda sig, handler: installed.__setitem__(int(sig), handler))
+
+    task_obj = asyncio.create_task(_cli._run_worker(cast("Any", plugin), 1, 1.0))
+    await asyncio.wait_for(started.wait(), timeout=1.0)
+
+    handler = installed[int(signal.SIGTERM)]
+    handler(int(signal.SIGTERM), None)
+    handler(int(signal.SIGTERM), None)
+    handler(int(signal.SIGTERM), None)
+
+    assert len(scheduled) == 2
+    assert exited == [int(signal.SIGTERM)]
+    fn, args = scheduled[0]
+    fn(*args)
+    assert await asyncio.wait_for(task_obj, timeout=1.0) == 0
+
+
+def test_run_task_uses_loaded_app_plugin_when_no_config_factory(
+    monkeypatch: "pytest.MonkeyPatch", tmp_path: "Path"
+) -> "None":
+    @task("tasks.cli_app_default")
+    async def cli_app_default(value: "int") -> "int":
+        return value * 2
+
+    backend = InMemoryQueueBackend()
+    config = QueueConfig(
+        queue_backend="memory", execution_backend="cloudrun", worker=WorkerConfig(placement="external")
+    )
+    plugin = QueuePlugin(config)
+    app = Litestar(plugins=[plugin])
+
+    async def _seed() -> "UUID":
+        async with QueueService(config, queue_backend=backend) as service:
+            result = await service.enqueue(cli_app_default.using(execution_backend="cloudrun"), 21)
+            return result.id
+
+    task_id = anyio.run(_seed)
+    monkeypatch.delenv("QUEUES_CONFIG_FACTORY", raising=False)
+    monkeypatch.delenv("QUEUES_TASK_ID", raising=False)
+    monkeypatch.delenv("LITESTAR_APP", raising=False)
+    monkeypatch.setattr(
+        QueuePlugin, "create_worker_service", lambda _self, **_kwargs: QueueService(config, queue_backend=backend)
+    )
+
+    env = LitestarEnv(app_path="example:app", app=app, cwd=Path.cwd())
+    runner = CliRunner()
+    result = runner.invoke(
+        litestar_group, ["queues", "run-task", "--task-id", str(task_id)], obj=env, catch_exceptions=False
+    )
+
+    lazy_calls = 0
+
+    def lazy_env() -> "LitestarEnv":
+        nonlocal lazy_calls
+        lazy_calls += 1
+        return env
+
+    missing_id = runner.invoke(_cli.queues_group, ["run-task"], obj=lazy_env, catch_exceptions=False)
+    monkeypatch.chdir(tmp_path)
+    no_app = runner.invoke(
+        litestar_group, ["queues", "run-task", "--task-id", str(task_id)], obj=None, catch_exceptions=False
+    )
+
+    assert result.exit_code == 0, result.output
+    assert missing_id.exit_code == int(TaskExitCode.MISSING_TASK_ID)
+    assert lazy_calls == 0
+    assert no_app.exit_code == int(TaskExitCode.MISSING_CONFIG_FACTORY)
+    stored = anyio.run(backend.get_task, task_id)
+    assert stored is not None
+    assert stored.status == "completed"
+    assert stored.result == 42
+
+
+def test_run_task_app_fallback_surfaces_errors_and_rechecks_dotenv_factory(monkeypatch: "pytest.MonkeyPatch") -> "None":
+    monkeypatch.delenv("QUEUES_CONFIG_FACTORY", raising=False)
+    monkeypatch.delenv("QUEUES_TASK_ID", raising=False)
+    runner = CliRunner()
+
+    no_plugin_env = LitestarEnv(app_path="example:app", app=Litestar(), cwd=Path.cwd())
+    no_plugin = runner.invoke(
+        litestar_group, ["queues", "run-task", "--task-id", "00000000-0000-0000-0000-000000000001"], obj=no_plugin_env
+    )
+    assert isinstance(no_plugin.exception, RuntimeError)
+
+    def missing_app() -> "LitestarEnv":
+        msg = "no app"
+        raise LitestarCLIException(msg)
+
+    def dotenv_sets_factory() -> "LitestarEnv":
+        monkeypatch.setenv("QUEUES_CONFIG_FACTORY", "does_not_exist:factory")
+        return no_plugin_env
+
+    no_app = runner.invoke(
+        _cli.queues_group, ["run-task", "--task-id", "00000000-0000-0000-0000-000000000001"], obj=missing_app
+    )
+    dotenv_result = runner.invoke(
+        _cli.queues_group, ["run-task", "--task-id", "00000000-0000-0000-0000-000000000001"], obj=dotenv_sets_factory
+    )
+    assert no_app.exit_code == int(TaskExitCode.MISSING_CONFIG_FACTORY)
+    assert dotenv_result.exit_code == int(TaskExitCode.MISSING_CONFIG_FACTORY)
+
+
+@pytest.mark.parametrize(("phase", "expected_stage"), [("startup", "open"), ("shutdown", "close")])
+async def test_maintain_run_sanitizes_open_worker_service_failures(
+    capsys: "pytest.CaptureFixture[str]", phase: "str", expected_stage: "str"
+) -> "None":
+    class _LifespanFailingPlugin:
+        def __init__(self) -> "None":
+            self.config = QueueConfig(
+                queue_backend="redis", maintenance=QueueMaintenanceConfig(), worker=WorkerConfig(placement="external")
+            )
+
+        @contextlib.asynccontextmanager
+        async def open_worker_service(self, _app: "object | None" = None) -> "AsyncIterator[object]":
+            if phase == "startup":
+                msg = "secret-password-startup"
+                raise RuntimeError(msg)
+            yield _FakeMaintenanceServiceHost(_FakeMaintenanceBackend())
+            if phase == "shutdown":
+                msg = "secret-password-shutdown"
+                raise RuntimeError(msg)
+
+    code = await _cli._maintain_run(cast("Any", _LifespanFailingPlugin()), (), False)
+    captured = capsys.readouterr()
+
+    assert code == 1
+    assert f"maintenance_{expected_stage}_failed:RuntimeError" in captured.err
+    assert "secret-password" not in captured.err
+
+
+async def test_scheduler_health_run_closes_service_when_open_fails() -> "None":
+    @task("tasks.cli_health_canary")
+    async def health_canary() -> "None":
+        return None
+
+    class _FailingOpenService:
+        def __init__(self) -> "None":
+            self.close_calls = 0
+
+        async def open(self) -> "None":
+            msg = "connect failed"
+            raise QueueConfigurationError(msg)
+
+        async def close(self) -> "None":
+            self.close_calls += 1
+
+    service = _FailingOpenService()
+    plugin = _FakePlugin(
+        QueueConfig(
+            queue_backend="redis",
+            scheduler_canary_task="tasks.cli_health_canary",
+            worker=WorkerConfig(placement="external"),
+        ),
+        cast("Any", service),
+    )
+
+    with pytest.raises(QueueConfigurationError, match="connect failed"):
+        await _cli._scheduler_health_run(cast("Any", plugin), 5)
+
+    assert service.close_calls == 1
+
+
+async def test_run_task_with_plugin_returns_missing_config_factory_on_config_error() -> "None":
+    class _FailingServiceContext:
+        async def __aenter__(self) -> "object":
+            msg = "cannot attach"
+            raise QueueConfigurationError(msg)
+
+        async def __aexit__(self, *_exc: "object") -> "None":
+            return None
+
+    class _ConfigFailingPlugin:
+        def __init__(self) -> "None":
+            self.config = QueueConfig(queue_backend="redis", worker=WorkerConfig(placement="external"))
+
+        def open_worker_service(self, _app: "object | None" = None) -> "_FailingServiceContext":
+            return _FailingServiceContext()
+
+    code = await _cli._run_task_with_plugin(
+        cast("Any", _ConfigFailingPlugin()),
+        Litestar(),
+        task_id="00000000-0000-0000-0000-000000000001",
+        task_modules=None,
+    )
+
+    assert code == int(TaskExitCode.MISSING_CONFIG_FACTORY)

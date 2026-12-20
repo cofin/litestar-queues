@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 from litestar_queues.task import task
 
 if TYPE_CHECKING:
+    from litestar_queues._environment import CONFIG_FACTORY_ENV, TASK_ID_ENV
     from litestar_queues.backends import (
         BaseQueueBackend,
         InMemoryQueueBackend,
@@ -22,6 +23,7 @@ if TYPE_CHECKING:
         QueueBackendConfigProtocol,
         QueueConfig,
         StaleRequeuePriority,
+        TaskDependencyGroup,
         TaskDependencyProvider,
         TaskDependencyResolver,
         TaskErrorSanitizer,
@@ -62,6 +64,8 @@ if TYPE_CHECKING:
         QueueDispatchError,
         QueueDispatchRepairError,
         QueueError,
+        QueueEventBufferFull,
+        QueueWarning,
         TaskIdentityError,
         TaskIdentityTooLargeError,
         job_cancelled,
@@ -117,10 +121,12 @@ if TYPE_CHECKING:
         FinalFailureHandler,
         RetryBackoff,
         ScheduleConfig,
+        StaleFailureHandler,
         Task,
         TaskResult,
         TaskUniqueBy,
         TaskUniqueUntil,
+        clear_task_registry,
         discover_tasks,
         get_default_service,
         get_scheduled_tasks,
@@ -131,6 +137,8 @@ if TYPE_CHECKING:
     from litestar_queues.worker import Worker
 
 __all__ = (
+    "CONFIG_FACTORY_ENV",
+    "TASK_ID_ENV",
     "BaseExecutionBackend",
     "BaseQueueBackend",
     "CloudRunExecutionBackend",
@@ -171,6 +179,7 @@ __all__ = (
     "QueueError",
     "QueueEvent",
     "QueueEventActor",
+    "QueueEventBufferFull",
     "QueueEventEntityRef",
     "QueueEventLog",
     "QueueEventLogRecord",
@@ -185,6 +194,7 @@ __all__ = (
     "QueuePlugin",
     "QueueService",
     "QueueStatistics",
+    "QueueWarning",
     "QueuedBackgroundTask",
     "QueuedTaskRecord",
     "RabbitMQExecutionBackend",
@@ -194,9 +204,11 @@ __all__ = (
     "ScheduleConfig",
     "SqsExecutionBackend",
     "SqsExecutionConfig",
+    "StaleFailureHandler",
     "StaleRequeuePriority",
     "StaleTaskRecoveryResult",
     "Task",
+    "TaskDependencyGroup",
     "TaskDependencyProvider",
     "TaskDependencyResolver",
     "TaskErrorSanitizer",
@@ -217,6 +229,7 @@ __all__ = (
     "WorkerPlacement",
     "beat",
     "build_maintenance_route",
+    "clear_task_registry",
     "consume_one",
     "discover_tasks",
     "execution_backend",
@@ -244,6 +257,8 @@ __all__ = (
 )
 
 _EXPORTS = {
+    "CONFIG_FACTORY_ENV": "litestar_queues._environment",
+    "TASK_ID_ENV": "litestar_queues._environment",
     "BaseExecutionBackend": "litestar_queues.execution",
     "BaseQueueBackend": "litestar_queues.backends",
     "CloudRunExecutionBackend": "litestar_queues.execution",
@@ -289,6 +304,7 @@ _EXPORTS = {
     "QueueError": "litestar_queues.exceptions",
     "QueueEvent": "litestar_queues.events",
     "QueueEventActor": "litestar_queues.events",
+    "QueueEventBufferFull": "litestar_queues.exceptions",
     "QueueEventEntityRef": "litestar_queues.events",
     "QueueEventLog": "litestar_queues.events",
     "QueueEventLogRecord": "litestar_queues.events",
@@ -302,14 +318,17 @@ _EXPORTS = {
     "QueueNamespace": "litestar_queues.namespace",
     "QueuePlugin": "litestar_queues.plugin",
     "QueueService": "litestar_queues.service",
+    "QueueWarning": "litestar_queues.exceptions",
     "RetryBackoff": "litestar_queues.task",
     "QueueStatistics": "litestar_queues.models",
     "QueuedBackgroundTask": "litestar_queues.background",
     "QueuedTaskRecord": "litestar_queues.models",
     "ScheduleAssertionResult": "litestar_queues.models",
     "ScheduleConfig": "litestar_queues.task",
+    "StaleFailureHandler": "litestar_queues.task",
     "StaleTaskRecoveryResult": "litestar_queues.models",
     "Task": "litestar_queues.task",
+    "TaskDependencyGroup": "litestar_queues.config",
     "TaskDependencyProvider": "litestar_queues.config",
     "TaskDependencyResolver": "litestar_queues.config",
     "TaskErrorSanitizer": "litestar_queues.config",
@@ -329,6 +348,7 @@ _EXPORTS = {
     "WorkerPlacement": "litestar_queues.config",
     "beat": "litestar_queues.events",
     "build_maintenance_route": "litestar_queues.maintenance",
+    "clear_task_registry": "litestar_queues.task",
     "consume_one": "litestar_queues.consumer",
     "discover_tasks": "litestar_queues.task",
     "execution_backend": "litestar_queues.execution",
@@ -352,7 +372,6 @@ _EXPORTS = {
     "require_current_task_context": "litestar_queues.events",
     "run_task": "litestar_queues.consumer",
     "set_default_service": "litestar_queues.task",
-    "task": "litestar_queues.task",
 }
 
 
@@ -373,4 +392,4 @@ def __getattr__(name: "str") -> "Any":
 
 def __dir__() -> "list[str]":
     """Return the package root export names for interactive use."""
-    return sorted((*globals(), *__all__))
+    return sorted({*globals(), *__all__})

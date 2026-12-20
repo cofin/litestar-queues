@@ -1,11 +1,15 @@
 """spanner SQLSpec queue store."""
 
 import math
-from typing import Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from sqlspec.utils.serializers import from_json
 
-from litestar_queues.backends.sqlspec.stores.base import SQLSpecQueueStore
+from litestar_queues.backends.base import EXTERNAL_DISPATCH_RESERVATION_PREFIX
+from litestar_queues.backends.sqlspec.stores.base import SQLSpecQueueStore, _escape_like_prefix
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 __all__ = ("SpannerQueueStore",)
 
@@ -24,18 +28,13 @@ class SpannerQueueStore(SQLSpecQueueStore):
         "metadata_json",
         "result_json",
     })
+    supports_native_uuid_id: "ClassVar[bool]" = False
 
     def create_statements(self) -> "list[str]":
         """Return statements that create the Spanner queue table and indexes."""
-        return self._create_statements(include_expiration=True)
-
-    def _create_statements(self, *, include_expiration: "bool") -> "list[str]":
         if not self._manage_schema:
             return []
-        return [
-            self._build_create_table_sql(include_expiration=include_expiration),
-            *self._create_index_statements(include_expiration=include_expiration),
-        ]
+        return [self._build_create_table_sql(), *self._create_index_statements()]
 
     def drop_statements(self) -> "list[str]":
         """Return statements that drop Spanner queue artifacts."""
@@ -60,8 +59,15 @@ class SpannerQueueStore(SQLSpecQueueStore):
             msg = "Spanner queue schema creation requires a SQLSpec SpannerSyncConfig."
             raise TypeError(msg)
         database = get_database()
-        for statement in self.create_statements():
-            _execute_spanner_ddl(database, statement)
+        _execute_spanner_ddl_batch(database, self.create_statements())
+
+    def reservation_prefix_param(self) -> "str":
+        """Return the backslash-escaped ``LIKE`` pattern for Spanner GoogleSQL."""
+        escaped = _escape_like_prefix(EXTERNAL_DISPATCH_RESERVATION_PREFIX, escape_char="\\")
+        return f"{escaped}%"
+
+    def _not_reserved_sql(self, column: "str") -> "str":
+        return f"({column} IS NULL OR {column} NOT LIKE :reservation_prefix)"
 
     def serialize_json(self, canonical: "str", value: "Any") -> "Any":
         """Serialize JSON values as native Spanner JSON parameters.
@@ -86,7 +92,7 @@ class SpannerQueueStore(SQLSpecQueueStore):
             return _deserialize_spanner_json(value)
         return super().deserialize_json(canonical, value)
 
-    def _build_create_table_sql(self, *, include_expiration: "bool" = True) -> "str":
+    def _build_create_table_sql(self) -> "str":
         columns = [
             f"{self._quoted_col('id')} {self._id_type()} NOT NULL",
             f"{self._quoted_col('task_name')} {self._indexed_text_type()} NOT NULL",
@@ -102,10 +108,7 @@ class SpannerQueueStore(SQLSpecQueueStore):
             f"{self._quoted_col('max_retries')} {self._integer_type()} NOT NULL",
             f"{self._quoted_col('retry_count')} {self._integer_type()} NOT NULL",
             f"{self._quoted_col('scheduled_at')} {self._timestamp_type()}",
-        ]
-        if include_expiration:
-            columns.append(f"{self._quoted_col('expires_at')} {self._timestamp_type()}")
-        columns.extend((
+            f"{self._quoted_col('expires_at')} {self._timestamp_type()}",
             f"{self._quoted_col('created_at')} {self._timestamp_type()} NOT NULL",
             f"{self._quoted_col('queued_at')} {self._timestamp_type()} NOT NULL",
             f"{self._quoted_col('started_at')} {self._timestamp_type()}",
@@ -116,7 +119,7 @@ class SpannerQueueStore(SQLSpecQueueStore):
             f"{self._quoted_col('error')} {self._error_type()}",
             f"{self._quoted_col('task_key')} {self._indexed_text_type()}",
             f"{self._quoted_col('metadata_json')} {self._metadata_json_type('metadata_json')} NOT NULL",
-        ))
+        ]
         column_sql = ",\n  ".join(columns)
         ddl = f"CREATE TABLE {self._quoted_table_name()} (\n  {column_sql}\n) PRIMARY KEY ({self._quoted_col('id')})"
         if self._terminal_ttl is not None:
@@ -124,7 +127,7 @@ class SpannerQueueStore(SQLSpecQueueStore):
             ddl += f",\nROW DELETION POLICY (OLDER_THAN({self._quoted_col('completed_at')}, INTERVAL {ttl_days} DAY))"
         return ddl
 
-    def _create_index_statements(self, *, include_expiration: "bool" = True) -> "list[str]":
+    def _create_index_statements(self) -> "list[str]":
         return [
             self.dispatch_repair_index_sql(),
             (
@@ -173,19 +176,12 @@ def _is_spanner_already_exists_error(exc: "Exception") -> "bool":
 def _deserialize_spanner_json(value: "Any") -> "Any":
     if value is None:
         return None
-    if not _is_spanner_json_object(value):
+    if not callable(getattr(value, "serialize", None)) or not type(value).__module__.startswith("google.cloud.spanner"):
         return value
     serialized = value.serialize()
     if serialized is None:
         return None
     return from_json(serialized)
-
-
-def _is_spanner_json_object(value: "Any") -> "bool":
-    serialize = getattr(value, "serialize", None)
-    if not callable(serialize):
-        return False
-    return type(value).__module__.startswith("google.cloud.spanner")
 
 
 def _execute_spanner_ddl(database: "Any", statement: "str") -> "None":
@@ -195,3 +191,16 @@ def _execute_spanner_ddl(database: "Any", statement: "str") -> "None":
         if _is_spanner_already_exists_error(exc):
             return
         raise
+
+
+def _execute_spanner_ddl_batch(database: "Any", statements: "Sequence[str]") -> "None":
+    pending = [statement for statement in statements if statement.strip()]
+    if not pending:
+        return
+    try:
+        database.update_ddl(pending).result()
+    except Exception as exc:
+        if not _is_spanner_already_exists_error(exc):
+            raise
+        for statement in pending:
+            _execute_spanner_ddl(database, statement)

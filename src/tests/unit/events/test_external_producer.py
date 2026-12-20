@@ -1,10 +1,20 @@
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Self
 
 import pytest
+from litestar.channels import ChannelsPlugin
+from litestar.channels.backends.memory import MemoryChannelsBackend
 
 from litestar_queues import EventDeliveryConfig, QueueConfig, WorkerConfig
 from litestar_queues.backends.sqlspec.event_sink import SQLSpecQueueEventSink
-from litestar_queues.events import EventBufferConfig, QueueChannels, QueueEvent, QueueEventsConfig
+from litestar_queues.events import (
+    EventBufferConfig,
+    InMemoryQueueEventSink,
+    QueueChannels,
+    QueueEvent,
+    QueueEventsConfig,
+    create_event_producer,
+)
+from litestar_queues.exceptions import QueueConfigurationError
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -233,6 +243,68 @@ async def test_manual_aclose() -> None:
 
     assert backend.open_count == 1
     assert backend.close_count == 1
+
+
+async def test_factory_enters_and_exits_channels_plugin_lifecycle() -> None:
+    backend = MemoryChannelsBackend(history=10)
+    plugin = ChannelsPlugin(backend=backend, arbitrary_channels_allowed=True)
+    config = QueueConfig(
+        worker=WorkerConfig(placement="external"),
+        queue_backend="memory",
+        events=QueueEventsConfig(channels=plugin, delivery=EventDeliveryConfig(buffer=None)),
+    )
+
+    async with create_event_producer(config) as producer:
+        assert plugin._pub_queue is not None
+        await producer.channel("imports:acme").publish("import.started", immediate=True)
+        history = await backend.get_history(QueueChannels.custom("imports:acme"))
+        assert len(history) == 1
+        assert QueueEvent.from_json(history[0]).type == "import.started"
+
+    assert plugin._pub_queue is None
+
+
+async def test_factory_opens_and_closes_bare_memory_channels_backend() -> None:
+    backend = MemoryChannelsBackend(history=10)
+    config = QueueConfig(
+        worker=WorkerConfig(placement="external"),
+        queue_backend="memory",
+        events=QueueEventsConfig(channels=backend, delivery=EventDeliveryConfig(buffer=None)),
+    )
+
+    async with create_event_producer(config) as producer:
+        assert backend._queue is not None
+        await producer.channel("imports:acme").publish("import.done", immediate=True)
+        history = await backend.get_history(QueueChannels.custom("imports:acme"))
+        assert [QueueEvent.from_json(entry).type for entry in history] == ["import.done"]
+
+    assert backend._queue is None
+
+
+async def test_factory_handles_channels_disabled_with_custom_sink() -> None:
+    sink = InMemoryQueueEventSink()
+    config = QueueConfig(
+        worker=WorkerConfig(placement="external"),
+        queue_backend="memory",
+        events=QueueEventsConfig(channels=False, delivery=EventDeliveryConfig(buffer=None, sinks=(sink,))),
+    )
+
+    async with create_event_producer(config) as producer:
+        await producer.task("task-1").log("custom only", immediate=True)
+
+    assert [event.message for event in sink.events] == ["custom only"]
+
+
+async def test_factory_rejects_channels_disabled_without_custom_sink() -> None:
+    config = QueueConfig(
+        worker=WorkerConfig(placement="external"),
+        queue_backend="memory",
+        events=QueueEventsConfig(channels=False, delivery=EventDeliveryConfig(buffer=None)),
+    )
+
+    with pytest.raises(QueueConfigurationError, match="custom sink"):
+        async with create_event_producer(config):
+            pass
 
 
 class _RecordingChannelsBackend:
@@ -588,3 +660,37 @@ async def test_live_callback_cannot_close_its_own_producer_during_outer_cleanup(
     await external.aclose()
     assert calls == ["sink.open", "sink.publish", "sink.close"]
     await external.aclose()
+
+
+async def test_factory_uses_open_close_for_custom_channels_with_context_manager_methods() -> None:
+    calls: "list[str]" = []
+
+    class _DualLifecycleChannels:
+        async def open(self) -> None:
+            calls.append("open")
+
+        async def close(self) -> None:
+            calls.append("close")
+
+        async def __aenter__(self) -> Self:
+            calls.append("aenter")
+            return self
+
+        async def __aexit__(self, *_args: object) -> None:
+            calls.append("aexit")
+
+        async def publish(self, data: "bytes | str", channels: "Sequence[str]") -> None:
+            del data, channels
+            calls.append("publish")
+
+    backend = _DualLifecycleChannels()
+    async with create_event_producer(
+        QueueConfig(
+            worker=WorkerConfig(placement="external"),
+            queue_backend="memory",
+            events=QueueEventsConfig(channels=backend, delivery=EventDeliveryConfig()),
+        )
+    ) as producer:
+        await producer.channel("imports:acme").publish("x", immediate=True)
+
+    assert calls == ["open", "publish", "close"]

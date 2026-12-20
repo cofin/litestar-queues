@@ -68,27 +68,27 @@ When `CloudTasksExecutionConfig.mount_route=True` (the default), `QueuePlugin` r
 
 To prevent unauthenticated delivery spoofing, `CloudTasksExecutionConfig` requires at least one route protection layer when `mount_route=True`:
 
-1. **In-Process OIDC Verification (`verify_oidc=True`)**: Attaches [`CloudTasksOIDCGuard`](../reference/execution-and-workers.md#litestar_queues.execution.cloudtasks.CloudTasksOIDCGuard), which verifies the `Authorization: Bearer <token>` JWT signature against Google's certs, checks that the token `aud` matches `audience` (defaulting to the `service_url` origin), and verifies that `email` matches `service_account_email`.
-2. **Platform IAM (`trust_platform_auth=True`)**: Accepts Cloud Run's `--no-allow-unauthenticated` IAM perimeter (Combine both `trust_platform_auth=True` and `verify_oidc=True` for defense in depth).
+1. **In-Process OIDC Verification (`verify_oidc=True`)**: Attaches [`CloudTasksOIDCGuard`](../reference/execution-and-workers.md#litestar_queues.execution.cloudtasks.CloudTasksOIDCGuard), which checks the case-insensitive `Authorization: Bearer <token>` header against Google's signing certificates. Certificates are cached using `Cache-Control: max-age` (capped at 3600s, defaulting to 300s) and invalidated once for a fresh retry on verification failure. The guard also checks that `aud` matches `audience` (defaulting to the `service_url` origin), `email` matches `service_account_email`, and `email_verified is True`.
+2. **Platform IAM (`trust_platform_auth=True`)**: Accepts Cloud Run's `--no-allow-unauthenticated` IAM perimeter. Combine `trust_platform_auth=True` and `verify_oidc=True` for both IAM and in-process checks.
 3. **Custom Litestar Guards (`guards=(...)`)**: Attaches application-supplied Litestar `Guard` callables to the route.
 
-For public web tiers that only enqueue tasks and never execute them, set `mount_route=False`.
+For public web tiers that only enqueue tasks and never execute them, set `mount_route=False`. You can reuse the same route and OIDC settings for the HTTP maintenance endpoint via [`QueueMaintenanceConfig.from_cloud_tasks()`](maintenance.md#reusing-cloud-tasks-route-settings).
 
 ## Delivery HTTP Response Semantics
 
-The `/_litestar-queues/cloud-tasks` endpoint translates `consume_one()` outcomes into deterministic HTTP status codes understood by Cloud Tasks:
+The `/_litestar-queues/cloud-tasks` endpoint maps `consume_one()` outcomes to HTTP status codes understood by Cloud Tasks:
 
 | HTTP Status | Condition | Cloud Tasks Behavior |
 | :--- | :--- | :--- |
-| `204 No Content` | Task completed, permanently failed, was already terminal/cancelled, or was rescheduled for a future retry | Marks the Cloud Tasks delivery succeeded (no transport redelivery needed because `QueueService` already scheduled any retry in storage) |
-| `503 Service Unavailable` | Task is currently claimed by another live attempt or crashed mid-attempt before reaching a durable status transition | Retries the HTTP delivery according to the Cloud Tasks queue backoff policy |
+| `204 No Content` | Task completed, permanently failed, was already terminal or cancelled, was a duplicate after `CLAIM_LOST` on a non-running record, was rescheduled for a future retry, or was an expired deferred Cloud Run wakeup (wakeup ref cleared) | Marks the delivery succeeded because storage holds any retry or terminal state |
+| `503 Service Unavailable` | Task is still `running` after `CLAIM_LOST`, `get_task()` fails while checking state after `CLAIM_LOST`, or execution raises a transient error | Retries the HTTP delivery using the Cloud Tasks queue backoff policy |
 | `400 Bad Request` / `422 Unprocessable Entity` | Malformed JSON body, unknown field, or unsupported protocol `version` | Permanent delivery failure |
 | `401 Unauthorized` / `403 Forbidden` | Missing or invalid OIDC Bearer token rejected by `CloudTasksOIDCGuard` | Rejects unauthorized caller |
 
 ## Retry Layers & Inline Stale Recovery
 
-1. **Application Task Retries (`@task(retries=..., retry_backoff=...)`)**: When a task raises a Python exception, `QueueService` catches it, increments `retry_count` in storage, schedules a new Cloud Task at `scheduled_at = now + backoff`, and returns `204 No Content` so the completed HTTP delivery is acknowledged cleanly.
-2. **Transport Redelivery & Inline Stale Recovery (`WorkerConfig.stale_after`)**: If a Cloud Run container crashes or hits an OOM kill while a task is `running`, Cloud Tasks receives a `5xx` or connection reset and redelivers the same `{version, task_id}` payload. When `WorkerConfig.stale_after` is configured on the consumer service, the delivery route automatically checks whether the existing `running` claim's `heartbeat_at` has exceeded `stale_after` and recovers the stale claim inline before executing the redelivered attempt.
+1. **Application Task Retries (`@task(retries=..., retry_backoff=...)`)**: When a task raises a Python exception, `QueueService` increments `retry_count` in storage, schedules a new Cloud Task at `scheduled_at = now + backoff`, and returns `204 No Content` to acknowledge the current HTTP delivery.
+2. **Transport Redelivery & Inline Stale Recovery**: If a Cloud Run container crashes or hits an OOM kill while a task is `running`, Cloud Tasks receives a `5xx` or connection reset and redelivers the same `{version, task_id}` payload. On redelivery, `consume_one()` checks whether the `running` claim's `heartbeat_at` is stale using `QueueMaintenanceConfig.stale_after`, then `WorkerConfig.stale_after`, defaulting to `300.0` seconds when neither is set. It recovers the stale claim inline before executing the redelivered attempt.
 
 ## Deadlines & the 30-Day Scheduling Horizon
 
@@ -137,9 +137,11 @@ Overflowed records preserve their resolved `timeout` in task metadata and bypass
 
 ## Delivery Repair & Remote Cancellation
 
-- **Two-Phase Enqueue Reservation & Repair**: `QueueService.enqueue()` writes an `external-dispatch:<uuid>` reservation sentinel on `QueuedTaskRecord.execution_ref` before calling the Cloud Tasks API, then finalizes `execution_ref` with the created Cloud Task resource path. If a producer process crashes between storage commit and the Cloud Tasks API call, `litestar queues run-maintenance --phase external` (or `QueueService.reconcile_external_tasks()`) performs maintenance repair for the missing Cloud Task automatically.
+- **Two-Phase Reservation & Repair**: Before calling `create_task()`, `CloudTasksExecutionBackend` reserves a full Cloud Tasks resource name (`{queue_path}/tasks/{delivery_name_prefix}{record.id.hex}-r{record.retry_count}-{uuid4().hex}`, where `delivery_name_prefix` defaults to `"lq-"` or `<namespace>-`) on `QueuedTaskRecord.execution_ref` via `reserve_scheduled_execution_ref()`. If a producer crashes between storage commit and the Cloud Tasks API call, `litestar queues run-maintenance --phase external` (or `QueueService.reconcile_external(limit=...)`) runs delivery repair to recreate the missing Cloud Task.
+- **Default Worker Placement**: `QueueConfig` defaults `worker` placement to `"external"` for `"cloudtasks"`.
+- **Client Ownership**: Injected `CloudTasksClient` instances stay owned by the caller and the protocol omits `close()`. Clients created by `CloudTasksExecutionBackend` are closed via `__aexit__` when the backend closes.
 - **Remote Cancellation**: Calling `await queue_service.cancel_task(task_id)` deletes the scheduled Cloud Task in Google Cloud Tasks (`delete_task`) before marking the storage record `cancelled`.
-- **Local Testing Without an Emulator**: Google does not ship an official Cloud Tasks emulator. Because Cloud Tasks routes through `consume_one(service, task_id)`, unit and integration tests can test the exact execution path with `execution_backend="local"` and `await consume_one(service, handle.id)` without running a Cloud Tasks emulator.
+- **Local Testing Without an Emulator**: Google does not ship an official Cloud Tasks emulator. Because Cloud Tasks routes through `consume_one(service, task_id)`, unit and integration tests can exercise the same execution path with `execution_backend="local"` and `await consume_one(service, handle.id)`.
 
 ## Choosing Between Google Cloud Execution Products
 

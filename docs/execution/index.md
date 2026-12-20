@@ -12,10 +12,12 @@ An **execution backend** (`BaseExecutionBackend`) determines *how* a persisted [
 | **Immediate (`"immediate"`)** | `"immediate"` | Executed inline inside `QueueService.enqueue()` | N/A (in-process) | Milliseconds (testing) | Inline caller coroutine | Coroutine cancellation |
 | **Google Cloud Tasks (`"cloudtasks"`)** | [`CloudTasksExecutionConfig`](cloud-tasks.md) | `schedules_on_enqueue=True` (HTTP push delivery) | Yes (`--min-instances 0`) | Up to 30 minutes (`1800s` max deadline) | `POST /_litestar-queues/cloud-tasks` | Yes (`delete_task`) |
 | **Google Cloud Run Jobs (`"cloudrun"`)** | [`CloudRunExecutionConfig`](cloud-run.md) | `schedules_on_enqueue=True` (default) or worker dispatcher | Yes (ephemeral job container) | Minutes to 24 hours | `litestar queues run-task` (`python -m litestar_queues.consumer`) | Yes (`cancel_execution`) |
-| **Google Cloud Pub/Sub (`"pubsub"`)** | [`PubSubExecutionConfig`](pubsub.md) | Worker dispatcher publishes ID-only message | Consumer pool autoscaling | Up to 10m ack window (extended automatically) | `litestar queues run-consumer --backend pubsub` | Storage-fenced claim check + control wakeup |
-| **Amazon SQS (`"sqs"`)** | [`SqsExecutionConfig`](sqs.md) | Worker dispatcher publishes ID-only message | Consumer pool autoscaling | Up to 12h visibility window (extended automatically) | `litestar queues run-consumer --backend sqs` | Storage-fenced claim check + control wakeup |
-| **RabbitMQ 4.3+ (`"rabbitmq"`)** | [`RabbitMQExecutionConfig`](rabbitmq.md) | Worker dispatcher publishes ID-only message to quorum queue | Consumer pool autoscaling | Configurable consumer timeout | `litestar queues run-consumer --backend rabbitmq` | Storage-fenced claim check + control wakeup |
-| **Apache Kafka (`"kafka"`)** | [`KafkaExecutionConfig`](kafka.md) | Worker dispatcher publishes ID-only message to topic | Consumer group scaling | Unbounded (manual offset commit after attempt) | `litestar queues run-consumer --backend kafka` | Storage-fenced claim check + control wakeup |
+| **Google Cloud Pub/Sub (`"pubsub"`)** | [`PubSubExecutionConfig`](pubsub.md) | Worker dispatcher publishes raw task ID + attempt attribute | Consumer pool autoscaling | Up to 10m ack window (extended automatically) | `litestar queues run-consumer --backend pubsub` | Storage-fenced claim check + control wakeup |
+| **Amazon SQS (`"sqs"`)** | [`SqsExecutionConfig`](sqs.md) | Worker dispatcher publishes raw task ID + attempt attribute | Consumer pool autoscaling | Up to 12h visibility window (extended automatically) | `litestar queues run-consumer --backend sqs` | Storage-fenced claim check + control wakeup |
+| **RabbitMQ 4.3+ (`"rabbitmq"`)** | [`RabbitMQExecutionConfig`](rabbitmq.md) | Worker dispatcher publishes raw task ID + attempt header to quorum queue | Consumer pool autoscaling | Configurable consumer timeout | `litestar queues run-consumer --backend rabbitmq` | Storage-fenced claim check + control wakeup |
+| **Apache Kafka (`"kafka"`)** | [`KafkaExecutionConfig`](kafka.md) | Worker dispatcher publishes raw task ID + attempt header to topic | Consumer group scaling | Unbounded (manual offset commit after attempt) | `litestar queues run-consumer --backend kafka` | Storage-fenced claim check + control wakeup |
+
+When `QueueConfig.worker` is omitted, `QueueConfig` defaults `placement` to `"external"` for `"immediate"` and self-scheduling backends (`"cloudtasks"`, and `"cloudrun"` with `schedules_on_enqueue=True`), `"asgi"` for `"memory"`, and `"server"` otherwise.
 
 ## Multi-Backend Execution Routing
 
@@ -57,7 +59,7 @@ A single `QueueConfig` can register multiple execution backends via `execution_b
 
     ---
 
-    Run finite 6-phase repair and retention passes via CLI, Kubernetes CronJobs, or authenticated HTTP endpoints.
+    Run finite repair and retention passes via CLI, Kubernetes CronJobs, or authenticated HTTP endpoints.
 
     [:octicons-arrow-right-24: Maintenance Guide](maintenance.md)
 

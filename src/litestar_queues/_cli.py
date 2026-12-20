@@ -1,6 +1,6 @@
 """Click command surfaces for ``litestar queues …``.
 
-This module is private. :meth:`QueuePlugin.on_cli_init` imports it lazily
+This module is private. `QueuePlugin.on_cli_init` imports it lazily
 so ``import litestar_queues`` does not pull ``click`` into ``sys.modules``.
 Once *this* module is imported, ``import click`` at top level is fine
 because the decorator-style command bodies need it at definition time.
@@ -8,7 +8,6 @@ because the decorator-style command bodies need it at definition time.
 
 import asyncio
 import contextlib
-import json
 import logging
 import os
 import signal
@@ -18,10 +17,13 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, cast, get_args
 
 import click
+from litestar.serialization import encode_json
 
+from litestar_queues._environment import CONFIG_FACTORY_ENV, TASK_ID_ENV
 from litestar_queues.config import execution_backend_name, queue_backend_name
-from litestar_queues.consumer import run_task
-from litestar_queues.execution import get_execution_backend
+from litestar_queues.consumer import TaskExitCode, _run_task, run_task
+from litestar_queues.exceptions import QueueConfigurationError
+from litestar_queues.execution import get_execution_backend, get_execution_backend_class
 from litestar_queues.execution.base import BaseConsumerExecutionBackend
 from litestar_queues.maintenance import QueueMaintenanceService
 from litestar_queues.models import TaskStatus
@@ -29,7 +31,7 @@ from litestar_queues.plugin import QueuePlugin
 from litestar_queues.task import get_task_registry, load_task_modules
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Sequence
+    from collections.abc import Callable, Sequence
 
     from litestar import Litestar
     from litestar.cli._utils import LitestarEnv
@@ -176,33 +178,23 @@ def run_consumer_command(
     _reject_ephemeral_storage(plugin, "run-consumer")
     if queue_backend_name(plugin.config.queue_backend) == "memory":
         raise click.ClickException(_MEMORY_UNREACHABLE.replace("queues run", "queues run-consumer"))
-    configured = execution_backend_name(plugin.config.execution_backend)
-    if configured != backend:
-        msg = f"--backend {backend!r} does not match configured execution backend {configured!r}."
+    resolved = plugin.config.resolved_execution_backends()
+    if backend not in resolved:
+        configured = ", ".join(sorted(resolved))
+        msg = f"--backend {backend!r} is not configured in execution backends ({configured})."
         raise click.ClickException(msg)
-    consumer = get_execution_backend(plugin.config.execution_backend, config=plugin.config)
-    if not isinstance(consumer, BaseConsumerExecutionBackend):
-        msg = f"execution backend {configured!r} does not support run-consumer."
+    backend_class = get_execution_backend_class(execution_backend_name(resolved[backend]))
+    if not issubclass(backend_class, BaseConsumerExecutionBackend):
+        msg = f"execution backend {backend!r} does not support run-consumer."
         raise click.ClickException(msg)
     concurrency = max_concurrency or plugin.config.worker.max_concurrency
     timeout = drain_timeout if drain_timeout is not None else plugin.config.worker.graceful_shutdown_timeout
-    ctx.exit(asyncio.run(_run_consumer(plugin, consumer, concurrency, timeout, app=env.app)))
-
-
-@contextlib.asynccontextmanager
-async def _enter_standalone_lifespan(
-    plugin: "QueuePlugin", app: "Litestar | None", service: "QueueService"
-) -> "AsyncIterator[QueueService]":
-    if hasattr(plugin, "standalone_app_lifespan"):
-        async with plugin.standalone_app_lifespan(app, service=service) as bound:
-            yield bound
-    else:
-        yield service
+    ctx.exit(asyncio.run(_run_consumer(plugin, backend, concurrency, timeout, app=env.app)))
 
 
 async def _run_consumer(
     plugin: "QueuePlugin",
-    backend: "BaseConsumerExecutionBackend",
+    backend: "str",
     max_concurrency: "int",
     drain_timeout: "float",
     *,
@@ -210,16 +202,20 @@ async def _run_consumer(
 ) -> "int":
     from litestar_queues.worker.runtime import ShutdownWatchdog
 
-    service = _open_service(plugin)
-    await service.open()
+    if plugin.config.task_modules:
+        load_task_modules(plugin.config.task_modules)
+
     watchdog = ShutdownWatchdog(plugin.config.worker.hard_exit_timeout)
     stop_count = 0
     try:
-        async with _enter_standalone_lifespan(plugin, app, service):
+        async with plugin.open_worker_service(app) as service, service:
+            consumer = service.get_execution_backend(backend)
+            if not isinstance(consumer, BaseConsumerExecutionBackend):
+                msg = f"execution backend {backend!r} does not support run-consumer."
+                raise click.ClickException(msg)
             task = asyncio.create_task(
-                backend.run_consumer(service, max_concurrency=max_concurrency, drain_timeout=drain_timeout)
+                consumer.run_consumer(service, max_concurrency=max_concurrency, drain_timeout=drain_timeout)
             )
-            loop = asyncio.get_running_loop()
 
             def stop(signum: "int" = int(signal.SIGTERM)) -> "None":
                 nonlocal stop_count
@@ -231,18 +227,18 @@ async def _run_consumer(
                     watchdog.arm(signum)
                 task.cancel()
 
+            _install_stop_signal_handlers(asyncio.get_running_loop(), stop, watchdog)
             try:
-                for sig in (signal.SIGTERM, signal.SIGINT):
-                    loop.add_signal_handler(sig, partial(stop, int(sig)))
-            except NotImplementedError:
-                for sig in (signal.SIGTERM, signal.SIGINT):
-                    signal.signal(sig, lambda handled, _frame: stop(int(handled)))
-            await task
+                await task
+            finally:
+                if not task.done():
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
     except asyncio.CancelledError:
         return 2 if stop_count > 1 else 0
     finally:
         watchdog.disarm()
-        await service.close()
     return 0
 
 
@@ -325,6 +321,14 @@ def scheduler_health_command(ctx: "click.Context", minutes: "int") -> "None":
 def run_task_command(
     ctx: "click.Context", task_id: "str | None", config_factory: "str | None", task_modules: "str | None"
 ) -> "None":
+    if config_factory is None and not os.environ.get(CONFIG_FACTORY_ENV):
+        raw_task_id = task_id if task_id is not None else os.environ.get(TASK_ID_ENV)
+        if not raw_task_id:
+            ctx.exit(int(TaskExitCode.MISSING_TASK_ID))
+        resolved = _try_resolve_app_plugin(ctx)
+        if resolved is not None:
+            app, plugin = resolved
+            ctx.exit(asyncio.run(_run_task_with_plugin(plugin, app, task_id=task_id, task_modules=task_modules)))
     exit_code = asyncio.run(
         run_task(task_id=task_id, config_factory=config_factory, task_modules=task_modules, env=os.environ)
     )
@@ -380,33 +384,42 @@ async def _maintain_run(
     if config.task_modules:
         load_task_modules(config.task_modules)
 
-    service = _open_service(plugin)
-    try:
-        await service.open()
-    except Exception as exc:
-        _emit_maintenance_lifecycle_error("open", exc)
-        await _close_maintenance_service(service)
-        return 1
-
     selected = cast("tuple[MaintenancePhase, ...] | None", tuple(phases) or None)
     summary: "QueueMaintenanceSummary | None" = None
     run_failed = False
+    closed = True
+    stage = "open"
     try:
-        backend = service.get_queue_backend()
-        if not backend.capabilities.supports_maintenance:
-            click.echo(
-                f"error: {type(backend).__name__} does not support distributed maintenance coordination required by "
-                "'litestar queues run-maintenance'.",
-                err=True,
-            )
-            return 1
-        async with _enter_standalone_lifespan(plugin, app, service):
-            summary = await QueueMaintenanceService(service, maintenance_config).run(selected)
+        async with plugin.open_worker_service(app) as service:
+            try:
+                await service.open()
+            except Exception as exc:
+                _emit_maintenance_lifecycle_error("open", exc)
+                await _close_maintenance_service(service)
+                stage = "close"
+                return 1
+
+            try:
+                backend = service.get_queue_backend()
+                if not backend.capabilities.supports_maintenance:
+                    click.echo(
+                        f"error: {type(backend).__name__} does not support distributed maintenance coordination required by "
+                        "'litestar queues run-maintenance'.",
+                        err=True,
+                    )
+                    stage = "close"
+                    return 1
+                stage = "run"
+                summary = await QueueMaintenanceService(service, maintenance_config).run(selected)
+            except Exception as exc:
+                _emit_maintenance_lifecycle_error("run", exc)
+                run_failed = True
+            finally:
+                stage = "close"
+                closed = await _close_maintenance_service(service)
     except Exception as exc:
-        _emit_maintenance_lifecycle_error("run", exc)
-        run_failed = True
-    finally:
-        closed = await _close_maintenance_service(service)
+        _emit_maintenance_lifecycle_error(stage, exc)
+        return 1
 
     if run_failed or not closed or summary is None:
         return 1
@@ -434,7 +447,7 @@ async def _close_maintenance_service(service: "QueueService") -> "bool":
 
 def _emit_maintenance_summary(summary: "QueueMaintenanceSummary", as_json: "bool") -> "None":
     if as_json:
-        click.echo(json.dumps(summary.to_payload(), separators=(",", ":")))
+        click.echo(encode_json(summary.to_payload()).decode("utf-8"))
         return
     click.echo(f"outcome: {summary.outcome}")
     click.echo(f"acquired: {summary.acquired}")
@@ -502,16 +515,7 @@ async def _run_worker(
     )
     watchdog = ShutdownWatchdog(config.worker.hard_exit_timeout)
     stop = _CLIStopCoordinator(watchdog=watchdog)
-    loop = asyncio.get_running_loop()
-
-    def _register_signal_handler(sig: "signal.Signals") -> "None":
-        try:
-            loop.add_signal_handler(sig, partial(stop.request_stop, int(sig)))
-        except NotImplementedError:
-            signal.signal(sig, lambda handled, _frame: stop.request_stop(int(handled)))
-
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        _register_signal_handler(sig)
+    _install_stop_signal_handlers(asyncio.get_running_loop(), stop.request_stop, watchdog)
 
     def announce_ready() -> "None":
         click.echo("litestar queues worker started", err=True)
@@ -560,15 +564,15 @@ class _CLIStopCoordinator:
 
 
 async def _status_run(plugin: "QueuePlugin", queue_filter: "str | None", as_json: "bool") -> "int":
-    service = _open_service(plugin)
-    await service.open()
+    service = plugin.get_service()
     try:
+        await service.open()
         stats = await service.get_statistics(queue=queue_filter)
     except Exception as exc:
         click.echo(f"error: {exc}", err=True)
-        await service.close()
         return 1
-    await service.close()
+    finally:
+        await service.close()
 
     payload: "dict[str, int]" = {
         "pending": stats.pending,
@@ -582,7 +586,7 @@ async def _status_run(plugin: "QueuePlugin", queue_filter: "str | None", as_json
     }
 
     if as_json:
-        click.echo(json.dumps(payload, separators=(",", ":")))
+        click.echo(encode_json(payload).decode("utf-8"))
     else:
         click.echo(f"{'Status':<12}{'Count':>8}")
         click.echo(f"{'-' * 12}{'-' * 8:>8}")
@@ -608,7 +612,7 @@ async def _list_run(
     Forwards ``statuses or None`` so an omitted ``--status`` flag queries every
     status instead of hitting the empty-sequence fast path.
     """
-    service = _open_service(plugin)
+    service = plugin.get_service()
     try:
         await service.open()
         page = await service.list_tasks(
@@ -633,7 +637,7 @@ async def _list_run(
             "total": page.total,
             "has_more": page.has_more,
         }
-        click.echo(json.dumps(payload, separators=(",", ":")))
+        click.echo(encode_json(payload).decode("utf-8"))
     else:
         _emit_task_list_table(
             page.items, total=page.total, limit=page.limit, offset=page.offset, has_more=page.has_more
@@ -702,9 +706,9 @@ async def _scheduler_health_run(plugin: "QueuePlugin", minutes: "int") -> "int":
         return 3
 
     since = datetime.now(UTC) - timedelta(minutes=minutes)
-    service = _open_service(plugin)
-    await service.open()
+    service = plugin.get_service()
     try:
+        await service.open()
         records = await service.get_queue_backend().list_completed_by_task(canary, since=since, limit=1)
     finally:
         await service.close()
@@ -714,6 +718,62 @@ async def _scheduler_health_run(plugin: "QueuePlugin", minutes: "int") -> "int":
         return 0
     click.echo(f"stale: no {canary} completion within {minutes}m window since {since.isoformat()}", err=True)
     return 4
+
+
+def _install_stop_signal_handlers(
+    loop: "asyncio.AbstractEventLoop", on_stop: "Callable[[int], None]", watchdog: "ShutdownWatchdog"
+) -> "None":
+    fallback_signal_count = 0
+
+    def handle_signal(handled: "int", _frame: "object") -> "None":
+        nonlocal fallback_signal_count
+        fallback_signal_count += 1
+        if fallback_signal_count > FORCE_STOP_SIGNAL_COUNT:
+            watchdog.exit_now(int(handled))
+            return
+        with contextlib.suppress(RuntimeError):
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(on_stop, int(handled))
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, partial(on_stop, int(sig)))
+        except NotImplementedError:
+            signal.signal(sig, handle_signal)
+
+
+def _try_resolve_app_plugin(ctx: "click.Context") -> "tuple[Litestar, QueuePlugin] | None":
+    from litestar.cli._utils import LitestarCLIException, LitestarEnv
+
+    if not isinstance(ctx.obj, LitestarEnv) and not callable(ctx.obj):
+        return None
+    try:
+        env = _ensure_env(ctx)
+    except LitestarCLIException:
+        return None
+    if os.environ.get(CONFIG_FACTORY_ENV):
+        return None
+    return env.app, _resolve_plugin(env)
+
+
+async def _run_task_with_plugin(
+    plugin: "QueuePlugin", app: "Litestar", *, task_id: "str | None", task_modules: "str | None"
+) -> "int":
+    try:
+        async with plugin.open_worker_service(app) as service, service:
+            exit_code = await _run_task(
+                service=service,
+                task_id=task_id,
+                task_modules=task_modules,
+                env=os.environ,
+                force_reload_task_modules=False,
+            )
+    except QueueConfigurationError:
+        logging.getLogger(plugin.config.names.logger("consumer")).exception(
+            "External consumer process cannot attach to the configured queue backend"
+        )
+        return int(TaskExitCode.MISSING_CONFIG_FACTORY)
+    return int(exit_code)
 
 
 def _ensure_env(ctx: "click.Context") -> "LitestarEnv":
@@ -730,16 +790,3 @@ def _resolve_plugin(env: "LitestarEnv") -> "QueuePlugin":
             return plugin
     msg = "litestar-queues plugin not found on the loaded Litestar app."
     raise RuntimeError(msg)
-
-
-def _open_service(plugin: "QueuePlugin") -> "QueueService":
-    """Return a ``QueueService`` reusing the plugin's cached backend.
-
-    CLI subcommands run outside Litestar's lifespan, so the plugin's
-    ``_on_startup`` has not opened a service. We piggy-back on
-    ``plugin.get_service`` which constructs one bound to the plugin's
-    cached backend instance; that matters for the in-memory backend
-    (state lives on the backend) and also avoids opening a second
-    pool for Redis/SQLSpec-style backends.
-    """
-    return plugin.get_service()

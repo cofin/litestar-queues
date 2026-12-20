@@ -73,4 +73,4 @@ litestar --app my_app.main:app queues run
 litestar --app my_app.main:app queues run-consumer --backend rabbitmq --max-concurrency 16
 ```
 
-Consumers set AMQP `basic_qos(prefetch_count=concurrency)` to bound in-flight deliveries per process, verify the attempt generation against the storage backend, and send `basic_ack` once the attempt completes or `basic_nack(requeue=True)` if the attempt crashed before reaching a durable status transition.
+Each message carries `str(record.id).encode()` as the body, sets `message_id=str(record.id)` and `priority` clamped to `0`–`31`, and passes the attempt reference in `headers["litestar_queues_attempt"]`. Consumers set AMQP `basic_qos(prefetch_count=concurrency)` to limit in-flight deliveries, check the attempt reference against storage, and send `basic_ack` after completion or `basic_nack(requeue=True)` if an infrastructure error interrupts the attempt.

@@ -3,7 +3,7 @@
 from typing import TYPE_CHECKING, Any
 
 from litestar_queues.backends.ephemeral.codec import event_from_payload, event_to_payload
-from litestar_queues.events._log_records import event_log_record_from_event
+from litestar_queues.events._log_records import event_log_record_from_event, require_identical_event
 from litestar_queues.events.history import event_extra_filter_matches, validate_event_extra_filter
 from litestar_queues.events.query import (
     match_event_record,
@@ -12,6 +12,7 @@ from litestar_queues.events.query import (
     sort_event_records,
     summarize_event_records,
 )
+from litestar_queues.models import _ensure_utc_datetime
 
 if TYPE_CHECKING:
     import sqlite3
@@ -26,27 +27,6 @@ if TYPE_CHECKING:
 __all__ = ("EphemeralQueueEventLog",)
 
 
-def _where(query: "QueueEventQuery | None") -> "tuple[str, list[Any]]":
-    if query is None:
-        return "1 = 1", []
-    sql = "1 = 1"
-    values: "list[Any]" = []
-    for field in ("task_id", "task_name", "event_type", "level", "scope", "scope_key", "entity"):
-        val = getattr(query, field)
-        if val is not None:
-            sql += f" AND {field} = ?"
-            values.append(val)
-    actor = getattr(query, "actor", None)
-    if actor is not None:
-        sql += " AND actor = ?"
-        values.append(actor)
-    return sql, values
-
-
-def _iso(value: "datetime") -> "str":
-    return value.isoformat()
-
-
 class EphemeralQueueEventLog:
     """Bounded queue event history stored in the server-owned database."""
 
@@ -57,13 +37,25 @@ class EphemeralQueueEventLog:
         self._backend = backend
 
     async def publish_event(self, event: "QueueEvent") -> "None":
-        """Append an event record and prune the oldest rows beyond capacity."""
+        """Append an immutable event record and prune the oldest rows beyond capacity.
+
+        Raises:
+            QueueConfigurationError: If an existing row shares ``event.id``
+                with differing field values (excluding ``created_at``).
+        """
         record = event_log_record_from_event(event, extra_columns=self._config.extra_columns)
+        payload = event_to_payload(record)
         capacity = self._config.memory_capacity
 
         def operation(connection: "sqlite3.Connection") -> "None":
+            existing_row = connection.execute(
+                "SELECT payload FROM queue_event WHERE event_id = ?", (record.event_id,)
+            ).fetchone()
+            if existing_row is not None:
+                require_identical_event(event_from_payload(existing_row["payload"]), event_from_payload(payload))
+                return
             connection.execute(
-                "INSERT OR REPLACE INTO queue_event "
+                "INSERT INTO queue_event "
                 "(event_id, event_type, task_id, task_name, stage, level, scope, scope_key, actor, entity, "
                 "occurred_at, created_at, sequence, payload) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -76,12 +68,12 @@ class EphemeralQueueEventLog:
                     record.level,
                     record.scope,
                     record.scope_key,
-                    record.actor_id if record.actor_type is None else f"{record.actor_type}:{record.actor_id}",
+                    record.actor,
                     record.entity,
-                    _iso(record.occurred_at),
-                    _iso(record.created_at),
+                    _ensure_utc_datetime(record.occurred_at).isoformat(),
+                    _ensure_utc_datetime(record.created_at).isoformat(),
                     record.sequence,
-                    event_to_payload(record),
+                    payload,
                 ),
             )
             connection.execute(
@@ -151,8 +143,11 @@ class EphemeralQueueEventLog:
         where, values = _where(match)
 
         def operation(connection: "sqlite3.Connection") -> "int":
-            sql = f"SELECT event_id, payload FROM queue_event WHERE occurred_at < ? AND {where} ORDER BY occurred_at ASC, event_id ASC"  # noqa: S608
-            rows = connection.execute(sql, [_iso(before), *values]).fetchall()
+            sql = (
+                f"SELECT event_id, payload FROM queue_event WHERE occurred_at < ? AND {where} "  # noqa: S608
+                "ORDER BY occurred_at ASC, COALESCE(sequence, 0) ASC, event_id ASC"
+            )
+            rows = connection.execute(sql, [_ensure_utc_datetime(before).isoformat(), *values]).fetchall()
 
             doomed_ids: "list[str]" = []
             for row in rows:
@@ -173,3 +168,16 @@ class EphemeralQueueEventLog:
     async def clear(self) -> "None":
         """Remove every stored event record."""
         await self._backend._transaction(lambda connection: connection.execute("DELETE FROM queue_event"))  # noqa: SLF001
+
+
+def _where(query: "QueueEventQuery | None") -> "tuple[str, list[Any]]":
+    if query is None:
+        return "1 = 1", []
+    sql = "1 = 1"
+    values: "list[Any]" = []
+    for field in ("task_id", "task_name", "event_type", "level", "scope", "scope_key", "entity"):
+        val = getattr(query, field)
+        if val is not None:
+            sql += f" AND {field} = ?"
+            values.append(val)
+    return sql, values

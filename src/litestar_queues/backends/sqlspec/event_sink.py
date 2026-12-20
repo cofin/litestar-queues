@@ -2,10 +2,10 @@
 
 import asyncio
 import inspect
-from copy import deepcopy
 from typing import TYPE_CHECKING, Any, cast
 
 from litestar_queues.events.chunking import estimate_event_payload_bytes, split_event_batch_by_size
+from litestar_queues.events.sinks import _select_lifecycle_error
 from litestar_queues.exceptions import QueueConfigurationError
 
 if TYPE_CHECKING:
@@ -57,14 +57,26 @@ class SQLSpecQueueEventSink:
 
     async def close(self) -> "None":
         """Close only SQLSpec resources owned by this sink."""
+        errors: "list[BaseException]" = []
         if self._owns_channel and self._channel is not None:
-            await _invoke_channel_method(self._channel, "shutdown")
+            channel = self._channel
             self._channel = None
+            try:
+                await _invoke_channel_method(channel, "shutdown")
+            except BaseException as exc:  # noqa: BLE001 - re-raised via _select_lifecycle_error after pool close.
+                errors.append(exc)
         if self._owns_sqlspec and self._sqlspec is not None:
-            result = self._sqlspec.close_all_pools()
-            if inspect.isawaitable(result):
-                await result
+            manager = self._sqlspec
             self._sqlspec = None
+            try:
+                result = manager.close_all_pools()
+                if inspect.isawaitable(result):
+                    await result
+            except BaseException as exc:  # noqa: BLE001 - re-raised via _select_lifecycle_error after cleanup.
+                errors.append(exc)
+        error = _select_lifecycle_error(errors)
+        if error is not None:
+            raise error
 
     async def publish(self, event: "QueueEvent", *, channels: "Sequence[str]") -> "None":
         """Publish one event to each requested SQLSpec channel."""
@@ -118,14 +130,14 @@ class SQLSpecQueueEventSink:
         if len(registered_configs) > 1:
             msg = (
                 "SQLSpec event producer received a SQLSpec manager with multiple configs; "
-                "pass config to select the event database."
+                "pass sqlspec_config to select the event database."
             )
             raise QueueConfigurationError(msg)
         self._sqlspec_config = _default_event_config()
         return self._sqlspec_config
 
     def _apply_event_settings(self, sqlspec_config: "Any") -> "None":
-        extension_config = deepcopy(getattr(sqlspec_config, "extension_config", None) or {})
+        extension_config = dict(getattr(sqlspec_config, "extension_config", None) or {})
         event_settings = dict(extension_config.get(_EVENT_EXTENSION_NAME, {}))
         event_settings.update(self._settings)
         extension_config[_EVENT_EXTENSION_NAME] = event_settings

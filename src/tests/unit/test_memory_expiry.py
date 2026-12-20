@@ -54,6 +54,23 @@ async def test_memory_claim_many_preserves_expired_dispatch_reservation(monkeypa
     await assert_claim_many_preserves_expired_dispatch_reservation(InMemoryQueueBackend(), clock)
 
 
+async def test_memory_claim_many_preserves_overdue_finalized_execution_ref() -> "None":
+    backend = InMemoryQueueBackend()
+    overdue_with_ref = await backend.enqueue(
+        "tasks.finalized_overdue", execution_backend="cloudrun", expires_at=datetime.now(UTC) - timedelta(seconds=1)
+    )
+    overdue_plain = await backend.enqueue("tasks.plain_overdue", expires_at=datetime.now(UTC) - timedelta(seconds=1))
+    await backend.set_execution_ref(overdue_with_ref.id, "cloudrun", "operations/accepted")
+
+    claimed, expired = await backend.claim_many_with_expired(limit=5)
+    stored_ref = await backend.get_task(overdue_with_ref.id)
+
+    assert claimed == []
+    assert [record.id for record in expired] == [overdue_plain.id]
+    assert stored_ref is not None
+    assert stored_ref.status == "pending"
+
+
 async def test_memory_expire_overdue_transitions_once_and_respects_limit() -> "None":
     backend = InMemoryQueueBackend()
     past = datetime.now(UTC) - timedelta(seconds=1)

@@ -1,5 +1,6 @@
 """Advanced Alchemy backend configuration and notification-listener tests."""
 
+import asyncio
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -10,8 +11,18 @@ pytest.importorskip("advanced_alchemy")
 pytest.importorskip("sqlalchemy")
 
 from advanced_alchemy.extensions.litestar import SQLAlchemyAsyncConfig
+from advanced_alchemy.extensions.litestar.plugins.init.config.engine import EngineConfig
 
-from litestar_queues.backends.advanced_alchemy import QueueEventHistoryModel, QueueTaskModel
+from litestar_queues.backends.advanced_alchemy import (
+    QueueEventHistoryModel,
+    QueueTaskModel,
+    SQLAlchemyBackend,
+    SQLAlchemyBackendConfig,
+)
+from litestar_queues.backends.advanced_alchemy._notifications import (
+    _AsyncpgNotificationListener,
+    _PsycopgNotificationListener,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
@@ -395,3 +406,175 @@ def test_advanced_alchemy_oracle_jsonb_round_trips_without_double_encoding(
     decoded = result_processor(bound)
     assert decoded == value
     assert type(decoded) is type(value)
+
+
+@pytest.mark.anyio
+async def test_asyncpg_listener_closes_connection_when_add_listener_fails() -> "None":
+    connections: "list[_FakeAsyncpgConnection]" = []
+
+    class _FailingAddListenerConnection(_FakeAsyncpgConnection):
+        __slots__ = ()
+
+        async def add_listener(self, channel: "str", callback: "Callable[..., None]") -> "None":
+            msg = "add_listener failed"
+            raise _FakePumpError(msg)
+
+    class _FakeConnectListener(_AsyncpgNotificationListener):
+        async def _connect(self) -> "_FakeAsyncpgConnection":
+            connection = _FailingAddListenerConnection()
+            connections.append(connection)
+            return connection
+
+    listener = _FakeConnectListener(dsn="postgresql://ignored/db", channel="lq")
+    with pytest.raises(_FakePumpError, match="add_listener failed"):
+        await listener.start()
+
+    assert listener._connection is None
+    assert connections[0].closed is True
+
+
+@pytest.mark.parametrize("listener_kind", ["asyncpg", "psycopg"])
+@pytest.mark.anyio
+async def test_notification_listener_close_closes_connection_on_cancelled_unsubscribe(listener_kind: "str") -> "None":
+    if listener_kind == "asyncpg":
+
+        class _CancelledAsyncpgConnection(_FakeAsyncpgConnection):
+            __slots__ = ()
+
+            async def remove_listener(self, channel: "str", callback: "Callable[..., None]") -> "None":
+                raise asyncio.CancelledError
+
+        connection: "Any" = _CancelledAsyncpgConnection()
+        listener: "Any" = _AsyncpgNotificationListener(dsn="postgresql://ignored/db", channel="lq")
+    else:
+
+        class _CancelledPsycopgConnection(_FakePsycopgConnection):
+            __slots__ = ()
+
+            async def execute(self, statement: "Any") -> "None":
+                raise asyncio.CancelledError
+
+        connection = _CancelledPsycopgConnection()
+        listener = _PsycopgNotificationListener(conninfo="postgresql://ignored/db", channel="lq")
+
+    listener._connection = connection
+    with pytest.raises(asyncio.CancelledError):
+        await listener.close()
+
+    assert listener._connection is None
+    assert connection.closed is True
+
+
+@pytest.mark.anyio
+async def test_psycopg_listener_read_one_returns_false_when_notifies_empty() -> "None":
+    class _EmptyPsycopgConnection(_FakePsycopgConnection):
+        __slots__ = ()
+
+        async def notifies(
+            self, *, timeout: "float | None" = None, stop_after: "int | None" = None
+        ) -> "AsyncIterator[Any]":
+            for _ in ():
+                yield object()
+
+    listener = _PsycopgNotificationListener(conninfo="postgresql://ignored/db", channel="lq")
+    listener._connection = _EmptyPsycopgConnection()
+
+    assert await listener._read_one() is False
+
+
+def test_create_notification_listener_forwards_connect_args_and_backend_caches_driver() -> "None":
+    sqlalchemy_config = SQLAlchemyAsyncConfig(
+        connection_string="postgresql+asyncpg://user:secret@localhost/db",
+        engine_config=EngineConfig(connect_args={"ssl": "require"}),
+    )
+    backend = SQLAlchemyBackend(backend_config=SQLAlchemyBackendConfig(sqlalchemy_config=sqlalchemy_config))
+
+    listener = backend._create_notification_listener()
+    assert isinstance(listener, _AsyncpgNotificationListener)
+    assert listener._connect_args == {"ssl": "require"}
+    assert backend._driver_name() == "postgresql+asyncpg"
+    assert backend._driver_name_resolved is True
+    assert backend._driver_name() == "postgresql+asyncpg"
+
+
+def test_driver_name_resolves_from_engine_instance_without_connection_string() -> "None":
+    engine_source = SQLAlchemyAsyncConfig(connection_string="sqlite+aiosqlite:///:memory:")
+    engine = engine_source.get_engine()
+    sqlalchemy_config = SQLAlchemyAsyncConfig(engine_instance=engine)
+    backend = SQLAlchemyBackend(backend_config=SQLAlchemyBackendConfig(sqlalchemy_config=sqlalchemy_config))
+
+    assert backend._driver_name() == "sqlite+aiosqlite"
+    assert backend._driver_name_resolved is True
+
+
+def test_notification_listener_and_driver_name_for_engine_instance_and_empty_config() -> "None":
+    engine_source = SQLAlchemyAsyncConfig(connection_string="postgresql+asyncpg://user:secret@localhost/db")
+    engine = engine_source.get_engine()
+    engine_config = SQLAlchemyAsyncConfig(engine_instance=engine)
+    backend = SQLAlchemyBackend(backend_config=SQLAlchemyBackendConfig(sqlalchemy_config=engine_config))
+
+    listener = backend._create_notification_listener()
+    assert isinstance(listener, _AsyncpgNotificationListener)
+
+    empty_backend = SQLAlchemyBackend(backend_config=SQLAlchemyBackendConfig(sqlalchemy_config=SQLAlchemyAsyncConfig()))
+    assert empty_backend._driver_name() is None
+    assert empty_backend._driver_name_resolved is False
+
+
+@pytest.mark.parametrize(
+    ("listener_kind", "module_name", "connect_args", "expected_kwargs"),
+    [
+        (
+            "asyncpg",
+            "asyncpg",
+            {
+                "async_creator_fn": object(),
+                "prepared_statement_cache_size": 0,
+                "prepared_statement_name_func": object(),
+                "dsn": "postgresql://override",
+                "ssl": "require",
+            },
+            {"dsn": "postgresql://ignored/db", "ssl": "require"},
+        ),
+        (
+            "psycopg",
+            "psycopg",
+            {"async_creator_fn": object(), "conninfo": "postgresql://override", "connect_timeout": 5},
+            {"connect_timeout": 5, "autocommit": True},
+        ),
+    ],
+)
+@pytest.mark.anyio
+async def test_notification_listener_strips_sqlalchemy_only_connect_args(
+    monkeypatch: "pytest.MonkeyPatch",
+    listener_kind: "str",
+    module_name: "str",
+    connect_args: "dict[str, Any]",
+    expected_kwargs: "dict[str, Any]",
+) -> "None":
+    captured: "list[tuple[tuple[Any, ...], dict[str, Any]]]" = []
+
+    async def fake_connect(*args: "Any", **kwargs: "Any") -> "object":
+        captured.append((args, kwargs))
+        return object()
+
+    class _FakeAsyncConnection:
+        connect = staticmethod(fake_connect)
+
+    fake_module = type(
+        "FakeDriver", (), {"connect": staticmethod(fake_connect), "AsyncConnection": _FakeAsyncConnection}
+    )
+    monkeypatch.setattr(
+        "litestar_queues.backends.advanced_alchemy._notifications.import_module",
+        lambda name: fake_module if name == module_name else None,
+    )
+    listener: "Any" = (
+        _AsyncpgNotificationListener(dsn="postgresql://ignored/db", channel="lq", connect_args=connect_args)
+        if listener_kind == "asyncpg"
+        else _PsycopgNotificationListener(conninfo="postgresql://ignored/db", channel="lq", connect_args=connect_args)
+    )
+
+    await listener._connect()
+
+    expected_args = () if listener_kind == "asyncpg" else ("postgresql://ignored/db",)
+    assert captured == [(expected_args, expected_kwargs)]

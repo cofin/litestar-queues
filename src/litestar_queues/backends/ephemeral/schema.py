@@ -218,24 +218,29 @@ _STATEMENTS = (
 )
 
 
-def connect(path: "str | Path", *, create: "bool" = False) -> "sqlite3.Connection":
+def connect(
+    path: "str | Path", *, create: "bool" = False, busy_timeout_ms: "int | None" = None
+) -> "sqlite3.Connection":
     """Open one short-lived connection with the backend PRAGMAs applied.
 
     Unless ``create`` is set the database is opened read-write but never
     created, so a deleted file fails loudly instead of resurfacing as an empty
-    database.
+    database. ``PRAGMA journal_mode = WAL`` runs only when ``create`` is true
+    because WAL mode persists in the database header.
 
     Returns:
         A configured connection owned by the caller.
     """
+    timeout_ms = BUSY_TIMEOUT_MS if busy_timeout_ms is None else busy_timeout_ms
     uri = f"{Path(path).absolute().as_uri()}?mode={'rwc' if create else 'rw'}"
     with sqlite_errors():
-        connection = sqlite3.connect(uri, uri=True, timeout=BUSY_TIMEOUT_MS / 1000, isolation_level=None)
+        connection = sqlite3.connect(uri, uri=True, timeout=timeout_ms / 1000, isolation_level=None)
     connection.row_factory = sqlite3.Row
     try:
         with sqlite_errors():
-            connection.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
-            connection.execute("PRAGMA journal_mode = WAL")
+            connection.execute(f"PRAGMA busy_timeout = {timeout_ms}")
+            if create:
+                connection.execute("PRAGMA journal_mode = WAL")
             connection.execute("PRAGMA synchronous = NORMAL")
             connection.execute("PRAGMA foreign_keys = ON")
     except BaseException:
@@ -248,29 +253,31 @@ def initialize_database(path: "str | Path", *, nonce: "str") -> "None":
     """Create the schema and record the invocation nonce exactly once."""
     connection = connect(path, create=True)
     try:
-        connection.execute("BEGIN IMMEDIATE")
-
-        cur = connection.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='queue_runtime'"
-        ).fetchone()
-
-        if cur:
-            row = connection.execute("SELECT schema_version FROM queue_runtime WHERE singleton = 1").fetchone()
-            if row and row["schema_version"] != SCHEMA_VERSION:
-                tables = connection.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-                for table in tables:
-                    if table["name"] != "sqlite_sequence":
-                        connection.execute(f"DROP TABLE IF EXISTS {table['name']}")
-
-        for statement in _STATEMENTS:
-            connection.execute(statement)
-        connection.execute(
-            "INSERT OR REPLACE INTO queue_runtime (singleton, schema_version, invocation_nonce) VALUES (1, ?, ?)",
-            (SCHEMA_VERSION, nonce),
-        )
-        connection.execute("COMMIT")
+        with sqlite_errors():
+            connection.execute("BEGIN IMMEDIATE")
+            cur = connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='queue_runtime'"
+            ).fetchone()
+            if cur:
+                row = connection.execute("SELECT schema_version FROM queue_runtime WHERE singleton = 1").fetchone()
+                if row and row["schema_version"] != SCHEMA_VERSION:
+                    tables = connection.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                    for table in tables:
+                        table_name = str(table["name"])
+                        if table_name.startswith("sqlite_"):
+                            continue
+                        quoted_name = '"' + table_name.replace('"', '""') + '"'
+                        connection.execute(f"DROP TABLE IF EXISTS {quoted_name}")
+            for statement in _STATEMENTS:
+                connection.execute(statement)
+            connection.execute(
+                "INSERT OR REPLACE INTO queue_runtime (singleton, schema_version, invocation_nonce) VALUES (1, ?, ?)",
+                (SCHEMA_VERSION, nonce),
+            )
+            connection.execute("COMMIT")
     except BaseException:
-        connection.execute("ROLLBACK")
+        if connection.in_transaction:
+            connection.execute("ROLLBACK")
         raise
     finally:
         connection.close()

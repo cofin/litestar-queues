@@ -1,5 +1,7 @@
 """Advanced Alchemy queue persistence service."""
 
+import math
+from collections.abc import Mapping
 from dataclasses import fields, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, cast
@@ -24,6 +26,7 @@ from litestar_queues.backends.base import (
     EXTERNAL_DISPATCH_RESERVATION_PREFIX,
     STALE_HEARTBEAT_ERROR,
     STALE_REQUEUE_PRIORITY,
+    VALID_TASK_STATUSES,
     DispatchRepairCandidates,
     attempts_consumed,
     interruption_count,
@@ -33,8 +36,10 @@ from litestar_queues.backends.base import (
     stale_requeue_error,
     stale_requeue_priority,
 )
-from litestar_queues.events import QueueEventLogRecord
-from litestar_queues.events._log_records import optional_float
+from litestar_queues.events import QueueEventLogRecord, QueueEventStageSummary
+from litestar_queues.events._log_records import optional_float, require_identical_event
+from litestar_queues.events.history import BUILTIN_EVENT_EXTRA_FILTERS, event_extra_filter_matches
+from litestar_queues.events.query import EVENT_LEVEL_RANKS, require_unpaginated_query
 from litestar_queues.exceptions import QueueConfigurationError
 from litestar_queues.models import (
     HeartbeatTouchResult,
@@ -46,7 +51,7 @@ from litestar_queues.models import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Sequence
 
     from litestar_queues.backends.advanced_alchemy.mixins import (
         QueueEventHistoryModelMixin,
@@ -54,7 +59,7 @@ if TYPE_CHECKING:
         QueueTaskReservationModelMixin,
     )
     from litestar_queues.config import StaleRequeuePriority
-    from litestar_queues.events import QueueEventQuery, QueueEventStageSummary
+    from litestar_queues.events import QueueEventQuery
     from litestar_queues.models import HeartbeatTouch, TaskRequest
 
 __all__ = ("QueueEventLogService", "QueueTaskReservationService", "QueueTaskService")
@@ -65,7 +70,13 @@ _SKIP_LOCKED_CLAIM_DIALECTS = frozenset({"oracle", "postgresql"})
 _NATIVE_KEYED_ENQUEUE_DIALECTS = frozenset({"mariadb", "mysql", "oracle", "postgresql"})
 _ORACLE_CLAIM_CANDIDATE_LIMIT = 10
 _CAS_CLAIM_BATCH_SIZE = 10
+_QUERY_CHUNK_SIZE = 500
+_KEYED_ENQUEUE_MAX_ATTEMPTS = 3
 _MICROSECOND_PRECISION = 6
+_JSON_SCALAR_TYPES = frozenset({bool, int, float, str})
+_RESERVATION_LIKE_PATTERN = (
+    f"{EXTERNAL_DISPATCH_RESERVATION_PREFIX.replace('!', '!!').replace('%', '!%').replace('_', '!_')}%"
+)
 
 
 class QueueEventLogService(SQLAlchemyAsyncRepositoryService[Any]):
@@ -83,25 +94,29 @@ class QueueEventLogService(SQLAlchemyAsyncRepositoryService[Any]):
     async def add_records(self, records: "Sequence[QueueEventLogRecord]") -> "None":
         """Add missing immutable events within the caller-owned transaction."""
         incoming: dict[str, QueueEventLogRecord] = {}
+        pending_models: dict[str, Any] = {}
         for record in records:
-            canonical = self.record_from_model(self.model_from_record(record))
+            model = self.model_from_record(record)
+            canonical = self.record_from_model(model)
             previous = incoming.get(record.event_id)
             if previous is not None:
                 normalized = await self._comparison_records((previous, canonical))
-                _require_identical_history(*normalized)
+                require_identical_event(*normalized, include_fields=True)
             else:
                 incoming[record.event_id] = canonical
-        missing = dict(incoming)
+                pending_models[record.event_id] = model
         event_ids = tuple(incoming)
-        for start in range(0, len(event_ids), 500):
-            statement = select(self.model_type).where(self.model_type.event_id.in_(event_ids[start : start + 500]))
+        for start in range(0, len(event_ids), _QUERY_CHUNK_SIZE):
+            statement = select(self.model_type).where(
+                self.model_type.event_id.in_(event_ids[start : start + _QUERY_CHUNK_SIZE])
+            )
             models = (await self.repository.session.execute(statement)).scalars().all()
             stored = [self.record_from_model(model) for model in models]
             compared = await self._comparison_records([incoming[record.event_id] for record in stored])
             for original, candidate in zip(stored, compared, strict=True):
-                _require_identical_history(original, candidate)
-                missing.pop(original.event_id)
-        self.repository.session.add_all([self.model_from_record(record) for record in missing.values()])
+                require_identical_event(original, candidate, include_fields=True)
+                pending_models.pop(original.event_id)
+        self.repository.session.add_all(list(pending_models.values()))
 
     async def _comparison_records(self, records: "Sequence[QueueEventLogRecord]") -> "list[QueueEventLogRecord]":
         session = self.repository.session
@@ -170,26 +185,48 @@ class QueueEventLogService(SQLAlchemyAsyncRepositoryService[Any]):
             criteria.append(model.entity == query.entity)
         return criteria
 
-    async def query_events(self, query: "QueueEventQuery") -> "tuple[int, list[QueueEventLogRecord]]":
+    async def query_events(
+        self, query: "QueueEventQuery", *, extra: "Mapping[str, str] | None" = None
+    ) -> "tuple[int, list[QueueEventLogRecord]]":
         """Query persisted queue events matching ``query`` and return total plus page rows."""
         model_type = self.model_type
         criteria = self._criteria(query)
+        detail_extra: dict[str, str] = {}
+        if extra:
+            for key, value in extra.items():
+                if key in BUILTIN_EVENT_EXTRA_FILTERS:
+                    criteria.append(getattr(model_type, key) == value)
+                else:
+                    detail_extra[key] = value
         statement = select(model_type).where(*criteria)
+        sequence_order = func.coalesce(model_type.sequence, 0)
 
         if query.order == "asc":
             statement = statement.order_by(
-                model_type.occurred_at.asc(), model_type.sequence.asc(), model_type.event_id.asc()
+                model_type.occurred_at.asc(), sequence_order.asc(), model_type.event_id.asc()
             )
         else:
             statement = statement.order_by(
-                model_type.occurred_at.desc(), model_type.sequence.desc(), model_type.event_id.desc()
+                model_type.occurred_at.desc(), sequence_order.desc(), model_type.event_id.desc()
             )
+
+        if detail_extra:
+            models = await self.get_many(statement=statement)
+            filtered = [
+                record
+                for model in models
+                if event_extra_filter_matches(record := self.record_from_model(model), detail_extra)
+            ]
+            total = len(filtered)
+            window = filtered[query.offset :]
+            page = window[: query.limit] if query.limit is not None else window
+            return total, page
 
         if query.offset:
             statement = statement.offset(query.offset)
 
-        if query.limit:
-            statement = statement.limit(query.limit + 1)
+        if query.limit is not None:
+            statement = statement.limit(query.limit)
 
         models = await self.get_many(statement=statement)
         records = [self.record_from_model(model) for model in models]
@@ -199,12 +236,7 @@ class QueueEventLogService(SQLAlchemyAsyncRepositoryService[Any]):
 
     async def summarize_stages(self, query: "QueueEventQuery | None" = None) -> "list[QueueEventStageSummary]":
         """Aggregate persisted event records by execution stage."""
-        from litestar_queues.events import QueueEventStageSummary
-        from litestar_queues.exceptions import QueueConfigurationError
-
-        if query and (query.limit is not None or query.offset > 0):
-            msg = "Pagination is not supported for stage summaries."
-            raise QueueConfigurationError(msg)
+        require_unpaginated_query(query)
 
         model_type = self.model_type
         criteria = self._criteria(query) if query else []
@@ -225,27 +257,64 @@ class QueueEventLogService(SQLAlchemyAsyncRepositoryService[Any]):
         if not agg_results:
             return []
 
+        level_rank_expr = case(
+            (or_(model_type.level.is_(None), model_type.level == ""), 0),
+            *((func.lower(model_type.level) == name, rank) for name, rank in EVENT_LEVEL_RANKS.items()),
+            else_=1,
+        )
+        worst_ranked_subquery = (
+            select(
+                model_type.stage.label("stage"),
+                model_type.level.label("level"),
+                func
+                .row_number()
+                .over(
+                    partition_by=model_type.stage,
+                    order_by=(
+                        level_rank_expr.desc(),
+                        model_type.occurred_at.desc(),
+                        func.coalesce(model_type.sequence, 0).desc(),
+                        model_type.event_id.desc(),
+                    ),
+                )
+                .label("row_num"),
+            )
+            .where(*criteria)
+            .subquery()
+        )
+        worst_stmt = select(worst_ranked_subquery.c.stage, worst_ranked_subquery.c.level).where(
+            worst_ranked_subquery.c.row_num == 1
+        )
+        worst_by_stage = {row.stage: row.level for row in (await self.repository.session.execute(worst_stmt)).all()}
+
+        ranked_subquery = (
+            select(
+                model_type.stage.label("stage"),
+                model_type.sequence.label("sequence"),
+                model_type.message.label("message"),
+                func
+                .row_number()
+                .over(
+                    partition_by=model_type.stage,
+                    order_by=(
+                        model_type.occurred_at.desc(),
+                        func.coalesce(model_type.sequence, 0).desc(),
+                        model_type.event_id.desc(),
+                    ),
+                )
+                .label("row_num"),
+            )
+            .where(*criteria)
+            .subquery()
+        )
+        newest_stmt = select(ranked_subquery.c.stage, ranked_subquery.c.sequence, ranked_subquery.c.message).where(
+            ranked_subquery.c.row_num == 1
+        )
+        newest_by_stage = {row.stage: row for row in (await self.repository.session.execute(newest_stmt)).all()}
+
         summaries = []
         for row in agg_results:
-            stage_criteria = list(criteria)
-            stage_criteria.append(model_type.stage == row.stage)
-
-            newest_stmt = (
-                select(model_type)
-                .where(*stage_criteria)
-                .order_by(model_type.occurred_at.desc(), model_type.sequence.desc(), model_type.event_id.desc())
-                .limit(1)
-            )
-            newest_row = (await self.repository.session.execute(newest_stmt)).scalars().first()
-
-            levels_stmt = select(model_type.level).where(*stage_criteria, model_type.level.is_not(None)).distinct()
-            levels = (await self.repository.session.execute(levels_stmt)).scalars().all()
-
-            level_ranks = {"debug": 10, "info": 20, "warning": 30, "error": 40, "critical": 50}
-            worst_level = None
-            if levels:
-                worst_level = max(levels, key=lambda lvl: level_ranks.get(str(lvl).lower(), 0))
-
+            newest_row = newest_by_stage.get(row.stage)
             summaries.append(
                 QueueEventStageSummary(
                     stage=row.stage,
@@ -253,11 +322,11 @@ class QueueEventLogService(SQLAlchemyAsyncRepositoryService[Any]):
                     total_duration_ms=row.total_duration_ms or 0.0,
                     first_event_at=_coerce_datetime(row.first_event_at) if row.first_event_at else None,
                     last_event_at=_coerce_datetime(row.last_event_at) if row.last_event_at else None,
-                    latest_sequence=int(newest_row.sequence)
-                    if newest_row and newest_row.sequence is not None
-                    else None,
-                    latest_message=newest_row.message if newest_row else None,
-                    worst_level=worst_level,
+                    latest_sequence=(
+                        int(newest_row.sequence) if newest_row is not None and newest_row.sequence is not None else None
+                    ),
+                    latest_message=newest_row.message if newest_row is not None else None,
+                    worst_level=worst_by_stage.get(row.stage),
                 )
             )
 
@@ -289,14 +358,15 @@ class QueueEventLogService(SQLAlchemyAsyncRepositoryService[Any]):
         if exclude:
             for ex in exclude:
                 ex_criteria = self._criteria(ex)
-                if ex_criteria:
-                    criteria.append(case((and_(*ex_criteria), 1), else_=0) == 0)
+                if not ex_criteria:
+                    return 0
+                criteria.append(case((and_(*ex_criteria), 1), else_=0) == 0)
 
         if limit is not None:
             bounded_query = (
                 select(model_type.event_id)
                 .where(*criteria)
-                .order_by(model_type.occurred_at, model_type.sequence, model_type.event_id)
+                .order_by(model_type.occurred_at, func.coalesce(model_type.sequence, 0), model_type.event_id)
                 .limit(limit)
             )
             raw_result = await self.repository.session.execute(bounded_query)
@@ -353,28 +423,28 @@ class QueueEventLogService(SQLAlchemyAsyncRepositoryService[Any]):
         Returns:
             Backend-neutral event-history record.
         """
-        detail = _deserialize_json(model.detail_json)
-        if not isinstance(detail, dict):
-            detail = {}
-        extra = dict(detail.pop("__extra__", None) or {})
+        raw_detail = _deserialize_json(model.detail_json)
+        detail = dict(raw_detail) if isinstance(raw_detail, dict) else {}
+        raw_extra = detail.pop("__extra__", None)
+        extra = {str(key): str(value) for key, value in raw_extra.items()} if isinstance(raw_extra, Mapping) else {}
         return QueueEventLogRecord(
             event_id=str(model.event_id),
             event_type=str(model.event_type),
-            task_id=cast("str | None", model.task_id),
-            task_name=cast("str | None", model.task_name),
-            queue=cast("str | None", model.queue),
-            worker_id=cast("str | None", model.worker_id),
-            execution_backend=cast("str | None", model.execution_backend),
-            execution_profile=cast("str | None", model.execution_profile),
-            actor_type=cast("str | None", model.actor_type),
-            actor_id=cast("str | None", model.actor_id),
-            stage=cast("str | None", model.stage),
-            scope=cast("str | None", model.scope),
-            scope_key=cast("str | None", model.scope_key),
-            actor=cast("str | None", model.actor),
-            entity=cast("str | None", model.entity),
-            level=cast("str | None", model.level),
-            message=cast("str | None", model.message),
+            task_id=model.task_id,
+            task_name=model.task_name,
+            queue=model.queue,
+            worker_id=model.worker_id,
+            execution_backend=model.execution_backend,
+            execution_profile=model.execution_profile,
+            actor_type=model.actor_type,
+            actor_id=model.actor_id,
+            stage=model.stage,
+            scope=model.scope,
+            scope_key=model.scope_key,
+            actor=model.actor,
+            entity=model.entity,
+            level=model.level,
+            message=model.message,
             detail=detail,
             progress_current=optional_float(model.progress_current),
             progress_total=optional_float(model.progress_total),
@@ -503,29 +573,74 @@ class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
             Queue task records in input order.
         """
         records: "list[QueuedTaskRecord]" = []
+        unkeyed_models: "list[Any]" = []
         for request in requests:
-            records.append(
-                await self.enqueue(
-                    request.task_name,
-                    args=request.args,
-                    kwargs=dict(request.kwargs or {}),
-                    queue=request.queue,
-                    priority=request.priority,
-                    max_retries=request.max_retries,
-                    scheduled_at=request.scheduled_at,
-                    expires_at=request.expires_at,
-                    key=request.key,
-                    execution_backend=request.execution_backend,
-                    execution_profile=request.execution_profile,
-                    metadata=dict(request.metadata or {}),
+            if request.key is not None:
+                records.append(
+                    await self.enqueue(
+                        request.task_name,
+                        args=request.args,
+                        kwargs=dict(request.kwargs or {}),
+                        queue=request.queue,
+                        priority=request.priority,
+                        max_retries=request.max_retries,
+                        scheduled_at=request.scheduled_at,
+                        expires_at=request.expires_at,
+                        key=request.key,
+                        execution_backend=request.execution_backend,
+                        execution_profile=request.execution_profile,
+                        metadata=dict(request.metadata or {}),
+                    )
                 )
+                continue
+            now = _utc_now()
+            record = QueuedTaskRecord(
+                task_name=request.task_name,
+                args=request.args,
+                kwargs=dict(request.kwargs or {}),
+                queue=request.queue,
+                execution_backend=request.execution_backend,
+                execution_profile=request.execution_profile,
+                status="scheduled" if request.scheduled_at is not None and request.scheduled_at > now else "pending",
+                priority=request.priority,
+                max_retries=request.max_retries,
+                scheduled_at=request.scheduled_at,
+                expires_at=request.expires_at,
+                key=None,
+                metadata=dict(request.metadata or {}),
+                created_at=now,
+                queued_at=now,
             )
+            records.append(record)
+            unkeyed_models.append(self.model_from_record(record))
+        if unkeyed_models:
+            self.repository.session.add_all(unkeyed_models)
+            await self.repository.session.flush()
         return records
 
     async def get_task(self, task_id: "UUID") -> "QueuedTaskRecord | None":
         """Return a queued task record by ID."""
         model = await self._select_task(task_id)
         return self.record_from_model(model) if model is not None else None
+
+    async def get_tasks(self, task_ids: "Sequence[UUID]") -> "list[QueuedTaskRecord]":
+        """Return existing queued task records matching ``task_ids`` in input order."""
+        if not task_ids:
+            return []
+        unique_ids = list(dict.fromkeys(task_ids))
+        model_type = self.model_type
+        by_id: dict[UUID, QueuedTaskRecord] = {}
+        for start in range(0, len(unique_ids), _QUERY_CHUNK_SIZE):
+            chunk = unique_ids[start : start + _QUERY_CHUNK_SIZE]
+            models = (
+                (await self.repository.session.execute(select(model_type).where(model_type.id.in_(chunk))))
+                .scalars()
+                .all()
+            )
+            for model in models:
+                record = self.record_from_model(model)
+                by_id[record.id] = record
+        return [by_id[task_id] for task_id in task_ids if task_id in by_id]
 
     async def get_task_by_key(self, key: "str") -> "QueuedTaskRecord | None":
         """Return a queued task record by deduplication key."""
@@ -637,7 +752,7 @@ class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
             or_(model_type.expires_at.is_(None), model_type.expires_at > now, model_type.execution_ref.is_not(None)),
             or_(
                 model_type.execution_ref.is_(None),
-                model_type.execution_ref.not_like(f"{EXTERNAL_DISPATCH_RESERVATION_PREFIX}%"),
+                model_type.execution_ref.not_like(_RESERVATION_LIKE_PATTERN, escape="!"),
             ),
         ]
         if expected_retry_count is not None:
@@ -650,16 +765,21 @@ class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
             .values(_update_values(model_type, {"status": "running", "started_at": now, "heartbeat_at": now}, now=now))
         )
         if result.rowcount != 1:
+            if expected_execution_ref is not None:
+                return None, None
             ownership_token = f"__litestar_queues_expiry__:{uuid4()}"
+            expire_criteria = [
+                model_type.id == task_id,
+                model_type.status.in_(_DUE_STATUSES),
+                model_type.execution_ref.is_(None),
+                model_type.expires_at.is_not(None),
+                model_type.expires_at <= now,
+            ]
+            if expected_retry_count is not None:
+                expire_criteria.append(model_type.retry_count == expected_retry_count)
             expire_result = await self.repository.session.execute(
                 update(model_type)
-                .where(
-                    model_type.id == task_id,
-                    model_type.status.in_(_DUE_STATUSES),
-                    model_type.execution_ref.is_(None),
-                    model_type.expires_at.is_not(None),
-                    model_type.expires_at <= now,
-                )
+                .where(*expire_criteria)
                 .values(
                     _update_values(
                         model_type,
@@ -750,7 +870,10 @@ class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
         if limit <= 0:
             return [], []
         expired = await self.expire_overdue()
-        claimed: "list[QueuedTaskRecord]" = []
+        if _supports_batch_claim(self._dialect_name()):
+            claimed = await self._claim_many_skip_locked(limit=limit, queue=queue, execution_backend=execution_backend)
+            return claimed, expired
+        claimed = []
         seen: "set[UUID]" = set()
         while len(claimed) < limit:
             pending_limit = max(_CAS_CLAIM_BATCH_SIZE, limit - len(claimed))
@@ -769,7 +892,6 @@ class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
                         break
             if len(pending) < pending_limit:
                 break
-        expired.extend(await self.expire_overdue())
         unique_expired = {record.id: record for record in expired}
         return claimed, list(unique_expired.values())
 
@@ -793,7 +915,9 @@ class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
                 locked = (await self.repository.session.execute(lock_statement)).scalars().first()
                 if locked is None:
                     continue
-                return await self.claim_task(UUID(str(locked.id)))
+                claimed = await self.claim_task(UUID(str(locked.id)))
+                if claimed is not None:
+                    return claimed
             return None
 
         statement = _build_claim_candidate_statement(
@@ -826,7 +950,7 @@ class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
                 or_(model_type.expires_at.is_(None), model_type.expires_at > now),
                 or_(
                     model_type.execution_ref.is_(None),
-                    model_type.execution_ref.not_like(f"{EXTERNAL_DISPATCH_RESERVATION_PREFIX}%"),
+                    model_type.execution_ref.not_like(_RESERVATION_LIKE_PATTERN, escape="!"),
                 ),
             )
             .values(_update_values(model_type, {"status": "running", "started_at": now, "heartbeat_at": now}, now=now))
@@ -864,39 +988,53 @@ class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
         if not task_ids:
             return []
         ownership_token = f"__litestar_queues_expiry__:{uuid4()}"
-        update_result = await self.repository.session.execute(
-            update(model_type)
-            .where(
-                model_type.id.in_(task_ids),
-                model_type.status.in_(_DUE_STATUSES),
-                model_type.execution_ref.is_(None),
-                model_type.expires_at <= now,
-            )
-            .values(status="expired", completed_at=now, heartbeat_at=None, execution_ref=ownership_token)
-            .execution_options(synchronize_session=False)
+        models: "list[Any]" = []
+        expire_values = _update_values(
+            model_type,
+            {"status": "expired", "completed_at": now, "heartbeat_at": None, "execution_ref": ownership_token},
+            now=now,
         )
-        if getattr(update_result, "rowcount", None) == 0:
-            return []
-        models = (
-            (
-                await self.repository.session.execute(
-                    select(model_type).where(
-                        model_type.id.in_(task_ids),
-                        model_type.status == "expired",
-                        model_type.execution_ref == ownership_token,
-                    )
-                )
-            )
-            .scalars()
-            .all()
-        )
-        if models:
-            await self.repository.session.execute(
+        for start in range(0, len(task_ids), _QUERY_CHUNK_SIZE):
+            chunk = task_ids[start : start + _QUERY_CHUNK_SIZE]
+            update_result = await self.repository.session.execute(
                 update(model_type)
-                .where(model_type.id.in_([model.id for model in models]), model_type.execution_ref == ownership_token)
-                .values(execution_ref=None)
+                .where(
+                    model_type.id.in_(chunk),
+                    model_type.status.in_(_DUE_STATUSES),
+                    model_type.execution_ref.is_(None),
+                    model_type.expires_at <= now,
+                )
+                .values(expire_values)
                 .execution_options(synchronize_session=False)
             )
+            if getattr(update_result, "rowcount", None) == 0:
+                continue
+            chunk_models = (
+                (
+                    await self.repository.session.execute(
+                        select(model_type)
+                        .where(
+                            model_type.id.in_(chunk),
+                            model_type.status == "expired",
+                            model_type.execution_ref == ownership_token,
+                        )
+                        .execution_options(populate_existing=True)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            if chunk_models:
+                await self.repository.session.execute(
+                    update(model_type)
+                    .where(
+                        model_type.id.in_([model.id for model in chunk_models]),
+                        model_type.execution_ref == ownership_token,
+                    )
+                    .values(execution_ref=None)
+                    .execution_options(synchronize_session=False)
+                )
+                models.extend(chunk_models)
         by_id = {model.id: self.record_from_model(model) for model in models}
         expired = [by_id[task_id] for task_id in task_ids if task_id in by_id]
         for record in expired:
@@ -906,33 +1044,24 @@ class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
     async def complete_task(
         self, task_id: "UUID", *, result: "Any" = None, expected_retry_count: "int | None" = None
     ) -> "QueuedTaskRecord | None":
-        """Transition a running task attempt to ``completed``."""
+        """Transition a task attempt to ``completed``."""
         now = _utc_now()
         model_type = self.model_type
         criteria = [model_type.id == task_id]
         if expected_retry_count is not None:
             criteria.extend((model_type.status == "running", model_type.retry_count == expected_retry_count))
-        update_result = await self.repository.session.execute(
-            update(model_type)
-            .where(*criteria)
-            .values(
-                _update_values(
-                    model_type,
-                    {
-                        "status": "completed",
-                        "completed_at": now,
-                        "heartbeat_at": now,
-                        "result_json": _serialize_json(result),
-                        "error": None,
-                    },
-                    now=now,
-                )
-            )
+        return await self._update_and_fetch(
+            task_id,
+            criteria=criteria,
+            values={
+                "status": "completed",
+                "completed_at": now,
+                "heartbeat_at": None,
+                "result_json": _serialize_json(result),
+                "error": None,
+            },
+            now=now,
         )
-        if update_result.rowcount != 1:
-            return None
-        model = await self._select_task(task_id)
-        return self.record_from_model(model) if model is not None else None
 
     async def fail_task(
         self,
@@ -948,52 +1077,30 @@ class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
         model = await self._select_task(task_id)
         if model is None:
             return None
-        if expected_retry_count is not None and (
-            str(model.status) != "running" or int(model.retry_count) != expected_retry_count
-        ):
-            return None
         if str(model.status) != "running":
+            return None
+        if expected_retry_count is not None and int(model.retry_count) != expected_retry_count:
             return None
         model_type = self.model_type
         retry_fence = expected_retry_count if expected_retry_count is not None else int(model.retry_count)
         criteria = [model_type.id == task_id, model_type.status == "running", model_type.retry_count == retry_fence]
         if retry and attempts_consumed(self.record_from_model(model)) < int(model.max_retries):
             now = queued_at or _utc_now()
-            update_result = await self.repository.session.execute(
-                update(model_type)
-                .where(*criteria)
-                .values(
-                    _update_values(
-                        model_type,
-                        {
-                            "status": "scheduled" if retry_at is not None else "pending",
-                            "queued_at": now,
-                            "scheduled_at": retry_at,
-                            "started_at": None,
-                            "heartbeat_at": None,
-                            "retry_count": int(model.retry_count) + 1,
-                            "error": error,
-                        },
-                    )
-                )
-            )
+            values: "dict[str, Any]" = {
+                "status": "scheduled" if retry_at is not None and retry_at > now else "pending",
+                "queued_at": now,
+                "scheduled_at": retry_at,
+                "started_at": None,
+                "heartbeat_at": None,
+                "retry_count": retry_fence + 1,
+                "error": error,
+            }
+            update_now: "datetime | None" = None
         else:
             now = _utc_now()
-            update_result = await self.repository.session.execute(
-                update(model_type)
-                .where(*criteria)
-                .values(
-                    _update_values(
-                        model_type,
-                        {"status": "failed", "completed_at": now, "heartbeat_at": now, "error": error},
-                        now=now,
-                    )
-                )
-            )
-        if update_result.rowcount != 1:
-            return None
-        updated = await self._select_task(task_id)
-        return self.record_from_model(updated) if updated is not None else None
+            values = {"status": "failed", "completed_at": now, "heartbeat_at": None, "error": error}
+            update_now = now
+        return await self._update_and_fetch(task_id, criteria=criteria, values=values, now=update_now)
 
     async def assign_worker(
         self, task_id: "UUID", *, worker_id: "str", expected_retry_count: "int"
@@ -1004,19 +1111,17 @@ class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
             The owned record, or ``None`` when the fence was lost.
         """
         model_type = self.model_type
-        result = await self.repository.session.execute(
-            update(model_type)
-            .where(
-                model_type.id == task_id, model_type.status == "running", model_type.retry_count == expected_retry_count
-            )
-            .values(_update_values(model_type, {"worker_id": worker_id}))
-            .execution_options(synchronize_session=False)
+        return await self._update_and_fetch(
+            task_id,
+            criteria=(
+                model_type.id == task_id,
+                model_type.status == "running",
+                model_type.retry_count == expected_retry_count,
+            ),
+            values={"worker_id": worker_id},
+            synchronize_session=False,
+            expire_all=True,
         )
-        if int(result.rowcount or 0) != 1:
-            return None
-        self.repository.session.expire_all()
-        model = await self._select_task(task_id)
-        return self.record_from_model(model) if model is not None else None
 
     async def interrupt_task(
         self, task_id: "UUID", *, expected_retry_count: "int", worker_id: "str", queued_at: "datetime"
@@ -1030,41 +1135,33 @@ class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
         current = await self._select_task(task_id)
         if current is None:
             return None
-        metadata = _deserialize_json(current.metadata_json)
+        raw_metadata = _deserialize_json(current.metadata_json)
+        metadata = dict(raw_metadata) if isinstance(raw_metadata, dict) else {}
         record = self.record_from_model(current)
         metadata["interruptions"] = interruption_count(record) + 1
-        result = await self.repository.session.execute(
-            update(model_type)
-            .where(
+        return await self._update_and_fetch(
+            task_id,
+            criteria=(
                 model_type.id == task_id,
                 model_type.status == "running",
                 model_type.retry_count == expected_retry_count,
                 model_type.worker_id == worker_id,
-            )
-            .values(
-                _update_values(
-                    model_type,
-                    {
-                        "status": "pending",
-                        "queued_at": queued_at,
-                        "scheduled_at": None,
-                        "started_at": None,
-                        "heartbeat_at": None,
-                        "completed_at": None,
-                        "execution_ref": None,
-                        "worker_id": None,
-                        "retry_count": int(current.retry_count) + 1,
-                        "metadata_json": _serialize_json(metadata),
-                    },
-                )
-            )
-            .execution_options(synchronize_session=False)
+            ),
+            values={
+                "status": "pending",
+                "queued_at": queued_at,
+                "scheduled_at": None,
+                "started_at": None,
+                "heartbeat_at": None,
+                "completed_at": None,
+                "execution_ref": None,
+                "worker_id": None,
+                "retry_count": expected_retry_count + 1,
+                "metadata_json": _serialize_json(metadata),
+            },
+            synchronize_session=False,
+            expire_all=True,
         )
-        if int(result.rowcount or 0) != 1:
-            return None
-        self.repository.session.expire_all()
-        model = await self._select_task(task_id)
-        return self.record_from_model(model) if model is not None else None
 
     async def cancel_task(
         self, task_id: "UUID", *, include_running: "bool" = False, expected_retry_count: "int | None" = None
@@ -1102,6 +1199,18 @@ class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
             criteria.append(model_type.task_name == task_name)
         if queue is not None:
             criteria.append(model_type.queue == queue)
+        if kwargs is None and metadata is None:
+            now = _utc_now()
+            result = await self.repository.session.execute(
+                update(model_type)
+                .where(*criteria)
+                .values(
+                    _update_values(
+                        model_type, {"status": "cancelled", "completed_at": now, "heartbeat_at": None}, now=now
+                    )
+                )
+            )
+            return int(result.rowcount or 0)
         models = (await self.repository.session.execute(select(model_type).where(*criteria))).scalars().all()
         cancelled = 0
         for model in models:
@@ -1127,6 +1236,17 @@ class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
         dialect_name = self._dialect_name()
         for expected_retry_count, grouped_touches in groups.items():
             task_ids = set(grouped_touches)
+            has_metadata_patch = any(touch.metadata_patch for touch in grouped_touches.values())
+            if not has_metadata_patch:
+                await self._touch_heartbeat_rows(
+                    task_ids,
+                    values={"heartbeat_at": now},
+                    expected_retry_count=expected_retry_count,
+                    now=now,
+                    result=result,
+                )
+                continue
+
             criteria = [model_type.id.in_(task_ids), model_type.status == "running"]
             if expected_retry_count is not None:
                 criteria.append(model_type.retry_count == expected_retry_count)
@@ -1137,9 +1257,7 @@ class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
             if not touched_task_ids:
                 continue
 
-            if dialect_name == "oracle" and any(
-                grouped_touches[task_id].metadata_patch for task_id in touched_task_ids
-            ):
+            if dialect_name == "oracle":
                 await self._touch_oracle_heartbeats(
                     grouped_touches=grouped_touches,
                     models_by_id=models_by_id,
@@ -1165,20 +1283,9 @@ class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
             if metadata_cases:
                 values["metadata_json"] = case(*metadata_cases, else_=metadata_column)
 
-            update_criteria = [model_type.id.in_(touched_task_ids), model_type.status == "running"]
-            if expected_retry_count is not None:
-                update_criteria.append(model_type.retry_count == expected_retry_count)
-            execution_result = await self.repository.session.execute(
-                update(model_type)
-                .where(*update_criteria)
-                .values(_update_values(model_type, values, now=now))
-                .execution_options(synchronize_session=False)
+            await self._touch_heartbeat_rows(
+                touched_task_ids, values=values, expected_retry_count=expected_retry_count, now=now, result=result
             )
-            rowcount = int(execution_result.rowcount or 0)
-            if rowcount == len(touched_task_ids) or rowcount < 0:
-                result.touched_task_ids.update(touched_task_ids)
-            else:
-                result.missed_task_ids.update(touched_task_ids)
         return result
 
     async def _touch_oracle_heartbeats(
@@ -1231,6 +1338,19 @@ class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
         update_criteria = [model_type.id.in_(task_ids), model_type.status == "running"]
         if expected_retry_count is not None:
             update_criteria.append(model_type.retry_count == expected_retry_count)
+        dialect = self.repository.session.get_bind().dialect
+        if bool(getattr(dialect, "update_returning", False)):
+            execution_result = await self.repository.session.execute(
+                update(model_type)
+                .where(*update_criteria)
+                .values(_update_values(model_type, values, now=now))
+                .returning(model_type.id)
+                .execution_options(synchronize_session=False)
+            )
+            returned_ids = {UUID(str(row_id)) for row_id in execution_result.scalars().all()}
+            result.touched_task_ids.update(returned_ids)
+            result.missed_task_ids.update(task_ids - returned_ids)
+            return
         execution_result = await self.repository.session.execute(
             update(model_type)
             .where(*update_criteria)
@@ -1238,10 +1358,18 @@ class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
             .execution_options(synchronize_session=False)
         )
         rowcount = int(execution_result.rowcount or 0)
-        if rowcount == len(task_ids) or rowcount < 0:
+        if rowcount == len(task_ids):
             result.touched_task_ids.update(task_ids)
-        else:
+        elif rowcount == 0:
             result.missed_task_ids.update(task_ids)
+        else:
+            surviving_stmt = select(model_type.id).where(*update_criteria).execution_options(populate_existing=True)
+            if self._dialect_name() in {"mysql", "mariadb"}:
+                surviving_stmt = surviving_stmt.with_for_update(read=True)
+            surviving = (await self.repository.session.execute(surviving_stmt)).scalars().all()
+            surviving_ids = {UUID(str(row_id)) for row_id in surviving}
+            result.touched_task_ids.update(surviving_ids)
+            result.missed_task_ids.update(task_ids - surviving_ids)
 
     async def null_heartbeats(self, task_ids: "list[UUID]", *, expected_retry_count: "int | None" = None) -> "None":
         """Clear ``heartbeat_at`` for the given task IDs."""
@@ -1280,8 +1408,8 @@ class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
         models = (await self.repository.session.execute(statement)).scalars().all()
         result = StaleTaskRecoveryResult()
         for model in models:
-            metadata = _deserialize_json(model.metadata_json)
-            requeue_on_stale = metadata.get("requeue_on_stale", True) is not False
+            record = self.record_from_model(model)
+            requeue_on_stale = record.metadata.get("requeue_on_stale", True) is not False
             update_criteria = [
                 model_type.id == model.id,
                 model_type.status == "running",
@@ -1289,8 +1417,8 @@ class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
             ]
             if use_heartbeat_cutoff:
                 update_criteria.append(stale_heartbeat)
-            if requeue_on_stale and attempts_consumed(self.record_from_model(model)) < int(model.max_retries):
-                queued_at, retry_at = retry_schedule(self.record_from_model(model))
+            if requeue_on_stale and attempts_consumed(record) < int(model.max_retries):
+                queued_at, retry_at = retry_schedule(record)
                 update_result = await self.repository.session.execute(
                     update(model_type)
                     .where(*update_criteria)
@@ -1313,7 +1441,7 @@ class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
                 )
                 if update_result.rowcount == 1:
                     result.requeued += 1
-                    result.requeued_task_ids.append(UUID(str(model.id)))
+                    result.requeued_task_ids.append(record.id)
                 else:
                     result.skipped += 1
             else:
@@ -1327,7 +1455,7 @@ class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
                             {
                                 "status": "failed",
                                 "completed_at": now,
-                                "heartbeat_at": now,
+                                "heartbeat_at": None,
                                 "error": STALE_HEARTBEAT_ERROR,
                             },
                             now=now,
@@ -1337,11 +1465,10 @@ class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
                 )
                 if update_result.rowcount == 1:
                     result.failed += 1
-                    task_id = UUID(str(model.id))
-                    result.failed_task_ids.append(task_id)
+                    result.failed_task_ids.append(record.id)
                     if not requeue_on_stale:
                         result.handler_needed += 1
-                        result.handler_needed_task_ids.append(task_id)
+                        result.handler_needed_task_ids.append(record.id)
                 else:
                     result.skipped += 1
         return result
@@ -1351,24 +1478,15 @@ class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
     ) -> "QueuedTaskRecord | None":
         """Record an external execution reference on a queued task."""
         model_type = self.model_type
-        result = await self.repository.session.execute(
-            update(model_type)
-            .where(model_type.id == task_id)
-            .values(
-                _update_values(
-                    model_type,
-                    {
-                        "execution_backend": execution_backend,
-                        "execution_profile": execution_profile,
-                        "execution_ref": execution_ref,
-                    },
-                )
-            )
+        return await self._update_and_fetch(
+            task_id,
+            criteria=(model_type.id == task_id,),
+            values={
+                "execution_backend": execution_backend,
+                "execution_profile": execution_profile,
+                "execution_ref": execution_ref,
+            },
         )
-        if result.rowcount != 1:
-            return None
-        model = await self._select_task(task_id)
-        return self.record_from_model(model) if model is not None else None
 
     async def list_dispatch_repair_candidates(
         self, execution_backend: "str", *, limit: "int"
@@ -1445,23 +1563,20 @@ class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
             if expected_execution_ref is None
             else model_type.execution_ref == expected_execution_ref
         )
-        result = await self.repository.session.execute(
-            update(model_type)
-            .where(
+        return await self._update_and_fetch(
+            task_id,
+            criteria=(
                 model_type.id == task_id,
                 model_type.execution_backend == execution_backend,
                 model_type.retry_count == expected_retry_count,
                 reference_matches,
                 model_type.status.in_(_DUE_STATUSES),
                 or_(model_type.expires_at.is_(None), model_type.expires_at > now),
-            )
-            .values(_update_values(model_type, {"execution_ref": execution_ref}, now=now))
-            .execution_options(synchronize_session=False)
+            ),
+            values={"execution_ref": execution_ref},
+            now=now,
+            synchronize_session=False,
         )
-        if result.rowcount != 1:
-            return None
-        model = await self._select_task(task_id)
-        return self.record_from_model(model) if model is not None else None
 
     async def reserve_external_dispatch(
         self,
@@ -1484,93 +1599,67 @@ class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
         ]
         if expected_retry_count is not None:
             criteria.append(model_type.retry_count == expected_retry_count)
-        result = await self.repository.session.execute(
-            update(model_type)
-            .where(*criteria)
-            .values(
-                _update_values(
-                    model_type,
-                    {
-                        "execution_backend": execution_backend,
-                        "execution_profile": execution_profile,
-                        "execution_ref": reservation_ref,
-                    },
-                    now=now,
-                )
-            )
-            .execution_options(synchronize_session=False)
+        return await self._update_and_fetch(
+            task_id,
+            criteria=criteria,
+            values={
+                "execution_backend": execution_backend,
+                "execution_profile": execution_profile,
+                "execution_ref": reservation_ref,
+            },
+            now=now,
+            synchronize_session=False,
         )
-        if result.rowcount != 1:
-            return None
-        model = await self._select_task(task_id)
-        return self.record_from_model(model) if model is not None else None
 
     async def clear_execution_ref(
         self, task_id: "UUID", expected_retry_count: "int", expected_execution_ref: "str"
     ) -> "QueuedTaskRecord | None":
         """Clear a fenced ``execution_ref`` on a pending or scheduled task."""
         model_type = self.model_type
-        result = await self.repository.session.execute(
-            update(model_type)
-            .where(
+        return await self._update_and_fetch(
+            task_id,
+            criteria=(
                 model_type.id == task_id,
                 model_type.status.in_(_DUE_STATUSES),
                 model_type.retry_count == expected_retry_count,
                 model_type.execution_ref == expected_execution_ref,
-            )
-            .values(_update_values(model_type, {"execution_ref": None}))
-            .execution_options(synchronize_session=False)
+            ),
+            values={"execution_ref": None},
+            synchronize_session=False,
         )
-        if result.rowcount != 1:
-            return None
-        model = await self._select_task(task_id)
-        return self.record_from_model(model) if model is not None else None
 
     async def replace_execution_ref(
         self, task_id: "UUID", expected_retry_count: "int", expected_execution_ref: "str", execution_ref: "str"
     ) -> "QueuedTaskRecord | None":
         """Replace a fenced ``execution_ref`` on a pending or scheduled task."""
         model_type = self.model_type
-        result = await self.repository.session.execute(
-            update(model_type)
-            .where(
+        return await self._update_and_fetch(
+            task_id,
+            criteria=(
                 model_type.id == task_id,
                 model_type.status.in_(_DUE_STATUSES),
                 model_type.retry_count == expected_retry_count,
                 model_type.execution_ref == expected_execution_ref,
-            )
-            .values(_update_values(model_type, {"execution_ref": execution_ref}))
-            .execution_options(synchronize_session=False)
+            ),
+            values={"execution_ref": execution_ref},
+            synchronize_session=False,
         )
-        if result.rowcount != 1:
-            return None
-        model = await self._select_task(task_id)
-        return self.record_from_model(model) if model is not None else None
 
     async def release_external_dispatch(
         self, task_id: "UUID", reservation_ref: "str", execution_backend: "str", *, execution_profile: "str | None"
     ) -> "QueuedTaskRecord | None":
         """Release a provisional external-dispatch reservation back to the queue."""
         model_type = self.model_type
-        result = await self.repository.session.execute(
-            update(model_type)
-            .where(model_type.id == task_id, model_type.execution_ref == reservation_ref)
-            .values(
-                _update_values(
-                    model_type,
-                    {
-                        "execution_backend": execution_backend,
-                        "execution_profile": execution_profile,
-                        "execution_ref": None,
-                    },
-                )
-            )
-            .execution_options(synchronize_session=False)
+        return await self._update_and_fetch(
+            task_id,
+            criteria=(model_type.id == task_id, model_type.execution_ref == reservation_ref),
+            values={
+                "execution_backend": execution_backend,
+                "execution_profile": execution_profile,
+                "execution_ref": None,
+            },
+            synchronize_session=False,
         )
-        if result.rowcount != 1:
-            return None
-        model = await self._select_task(task_id)
-        return self.record_from_model(model) if model is not None else None
 
     async def finalize_external_dispatch(
         self,
@@ -1583,53 +1672,35 @@ class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
     ) -> "QueuedTaskRecord | None":
         """Commit the concrete provider ``execution_ref`` for a dispatch reservation."""
         model_type = self.model_type
-        result = await self.repository.session.execute(
-            update(model_type)
-            .where(
+        return await self._update_and_fetch(
+            task_id,
+            criteria=(
                 model_type.id == task_id,
                 model_type.execution_ref == reservation_ref,
                 model_type.status.in_(_DUE_STATUSES),
-            )
-            .values(
-                _update_values(
-                    model_type,
-                    {
-                        "execution_backend": execution_backend,
-                        "execution_profile": execution_profile,
-                        "execution_ref": execution_ref,
-                    },
-                )
-            )
-            .execution_options(synchronize_session=False)
+            ),
+            values={
+                "execution_backend": execution_backend,
+                "execution_profile": execution_profile,
+                "execution_ref": execution_ref,
+            },
+            synchronize_session=False,
         )
-        if result.rowcount != 1:
-            return None
-        model = await self._select_task(task_id)
-        return self.record_from_model(model) if model is not None else None
 
     async def set_execution_backend(
         self, task_id: "UUID", execution_backend: "str", *, execution_profile: "str | None"
     ) -> "QueuedTaskRecord | None":
         """Update a task's execution backend and clear its ``execution_ref``."""
         model_type = self.model_type
-        result = await self.repository.session.execute(
-            update(model_type)
-            .where(model_type.id == task_id)
-            .values(
-                _update_values(
-                    model_type,
-                    {
-                        "execution_backend": execution_backend,
-                        "execution_profile": execution_profile,
-                        "execution_ref": None,
-                    },
-                )
-            )
+        return await self._update_and_fetch(
+            task_id,
+            criteria=(model_type.id == task_id,),
+            values={
+                "execution_backend": execution_backend,
+                "execution_profile": execution_profile,
+                "execution_ref": None,
+            },
         )
-        if result.rowcount != 1:
-            return None
-        model = await self._select_task(task_id)
-        return self.record_from_model(model) if model is not None else None
 
     async def list_running_external(self, *, limit: "int | None" = None) -> "list[QueuedTaskRecord]":
         """Return non-terminal tasks carrying an external ``execution_ref``."""
@@ -1662,7 +1733,11 @@ class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
     ) -> "list[QueuedTaskRecord]":
         """Return recent completed records for ``task_name`` ordered newest first."""
         model_type = self.model_type
-        criteria = [model_type.task_name == task_name, model_type.status == "completed"]
+        criteria = [
+            model_type.task_name == task_name,
+            model_type.status == "completed",
+            model_type.completed_at.is_not(None),
+        ]
         if since is not None:
             criteria.append(model_type.completed_at >= since)
         statement = select(model_type).where(and_(*criteria)).order_by(desc(model_type.completed_at)).limit(limit)
@@ -1766,11 +1841,35 @@ class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
             metadata=metadata,
         )
 
+    async def _update_and_fetch(
+        self,
+        task_id: "UUID",
+        *,
+        criteria: "Sequence[Any]",
+        values: "dict[str, Any]",
+        now: "datetime | None" = None,
+        synchronize_session: "bool | None" = None,
+        expire_all: "bool" = False,
+    ) -> "QueuedTaskRecord | None":
+        statement = update(self.model_type).where(*criteria).values(_update_values(self.model_type, values, now=now))
+        if synchronize_session is not None:
+            statement = statement.execution_options(synchronize_session=synchronize_session)
+        update_result = await self.repository.session.execute(statement)
+        if int(update_result.rowcount or 0) != 1:
+            return None
+        if expire_all:
+            self.repository.session.expire_all()
+        model = await self._select_task(task_id)
+        return self.record_from_model(model) if model is not None else None
+
     async def _select_task(self, task_id: "UUID") -> "Any | None":
         return await self.repository.get_one_or_none(id=task_id)
 
-    async def _select_task_by_key(self, key: "str") -> "Any | None":
-        return await self.repository.get_one_or_none(task_key=key)
+    async def _select_task_by_key(self, key: "str", *, with_for_update: "bool" = False) -> "Any | None":
+        if not with_for_update:
+            return await self.repository.get_one_or_none(task_key=key)
+        statement = select(self.model_type).where(self.model_type.task_key == key).with_for_update()
+        return (await self.repository.session.execute(statement)).scalar_one_or_none()
 
     async def _insert_task_record(self, record: "QueuedTaskRecord", *, key: "str | None") -> "QueuedTaskRecord":
         model = self.model_from_record(record)
@@ -1783,17 +1882,19 @@ class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
                 dialect_name=dialect_name,
                 key_column=_mapped_column(self.model_type, "task_key").name,
             )
-            if params:
-                await self.repository.session.execute(statement, params)
-            else:
-                await self.repository.session.execute(statement)
-            inserted = await self._select_task(record.id)
-            if inserted is not None:
-                return self.record_from_model(inserted)
-            existing = await self._select_task_by_key(key)
-            if existing is not None:
-                return self.record_from_model(existing)
-            return record
+            for _attempt in range(_KEYED_ENQUEUE_MAX_ATTEMPTS):
+                if params:
+                    await self.repository.session.execute(statement, params)
+                else:
+                    await self.repository.session.execute(statement)
+                inserted = await self._select_task(record.id)
+                if inserted is not None:
+                    return self.record_from_model(inserted)
+                existing = await self._select_task_by_key(key, with_for_update=dialect_name in {"mysql", "mariadb"})
+                if existing is not None:
+                    return self.record_from_model(existing)
+            msg = f"Keyed task enqueue for {key!r} did not persist or resolve an existing record."
+            raise RuntimeError(msg)
 
         await self.repository.add(model, auto_commit=False, auto_refresh=False)
         return record
@@ -1839,8 +1940,7 @@ def _build_claim_candidate_statement(
         or_(model_type.scheduled_at.is_(None), model_type.scheduled_at <= now),
         or_(model_type.expires_at.is_(None), model_type.expires_at > now),
         or_(
-            model_type.execution_ref.is_(None),
-            model_type.execution_ref.not_like(f"{EXTERNAL_DISPATCH_RESERVATION_PREFIX}%"),
+            model_type.execution_ref.is_(None), model_type.execution_ref.not_like(_RESERVATION_LIKE_PATTERN, escape="!")
         ),
     ]
     if queue is not None:
@@ -1926,23 +2026,23 @@ def _model_insert_values(model: "Any", model_type: "type[Any]") -> "dict[str, An
     return values
 
 
-def _require_identical_history(stored: "QueueEventLogRecord", incoming: "QueueEventLogRecord") -> "None":
-    conflicts = [
-        field.name
-        for field in fields(stored)
-        if field.name != "created_at" and getattr(stored, field.name) != getattr(incoming, field.name)
-    ]
-    if conflicts:
-        message = f"Conflicting immutable queue event history record for event ID {incoming.event_id!r}: {', '.join(conflicts)}."
-        raise QueueConfigurationError(message)
-
-
 def _utc_now() -> "datetime":
     return datetime.now(UTC)
 
 
 def _serialize_json(value: "Any") -> "Any":
-    return _decode_json(str(_encode_json(value)))
+    if value is None:
+        return value
+    value_type = type(value)
+    if value_type is float:
+        return value if math.isfinite(value) else _decode_json(_encode_json(value))
+    if value_type in _JSON_SCALAR_TYPES:
+        return value
+    if value_type is list and not value:
+        return []
+    if value_type is dict and not value:
+        return {}
+    return _decode_json(_encode_json(value))
 
 
 def _deserialize_json(value: "Any") -> "Any":
@@ -1968,7 +2068,7 @@ def _coerce_datetime(value: "Any") -> "datetime | None":
 
 def _coerce_status(value: "Any") -> "TaskStatus":
     status = str(value)
-    if status not in {"cancelled", "completed", "expired", "failed", "pending", "running", "scheduled"}:
+    if status not in VALID_TASK_STATUSES:
         msg = f"Unknown queued task status from Advanced Alchemy queue backend: {status!r}"
         raise ValueError(msg)
     return cast("TaskStatus", status)

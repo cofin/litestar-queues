@@ -13,7 +13,6 @@ from google.api_core.client_options import ClientOptions
 from google.api_core.exceptions import GoogleAPICallError
 from google.auth.credentials import AnonymousCredentials
 from google.auth.exceptions import DefaultCredentialsError
-from google.cloud import spanner
 from sqlspec.adapters.spanner import SpannerSyncConfig, spanner_json
 
 from litestar_queues.backends.sqlspec import SQLSpecBackendConfig, SQLSpecQueueBackend
@@ -134,24 +133,7 @@ def _spanner_env_connection_config() -> "dict[str, object]":
         "project": os.environ["SPANNER_PROJECT"],
         "instance_id": os.environ["SPANNER_INSTANCE"],
         "database_id": os.environ["SPANNER_DATABASE"],
-        "disable_builtin_metrics": True,
     }
-
-
-def _builtin_metrics_kwargs() -> "dict[str, Any]":
-    """Return the metrics opt-out only when the installed client still accepts it.
-
-    ``google-cloud-spanner`` removed ``disable_builtin_metrics`` in 3.59; against
-    the emulator the client no longer emits them, so the flag is simply dropped
-    on newer versions instead of pinning the dependency backwards.
-
-    Returns:
-        The keyword arguments to splat into ``spanner.Client``.
-    """
-    from inspect import signature
-
-    accepted = signature(spanner.Client.__init__).parameters
-    return {"disable_builtin_metrics": True} if "disable_builtin_metrics" in accepted else {}
 
 
 def _spanner_emulator_connection_config(spanner_service: "SpannerService") -> "dict[str, object]":
@@ -161,7 +143,6 @@ def _spanner_emulator_connection_config(spanner_service: "SpannerService") -> "d
         "database_id": spanner_service.database_name,
         "credentials": AnonymousCredentials(),  # type: ignore[no-untyped-call]
         "client_options": ClientOptions(api_endpoint=spanner_service.endpoint),
-        **_builtin_metrics_kwargs(),
     }
 
 

@@ -1,6 +1,6 @@
 # Advanced Alchemy Storage Backend
 
-The Advanced Alchemy backend ([`SQLAlchemyBackend`](../reference/backends.md#litestar_queues.backends.advanced_alchemy.SQLAlchemyBackend), configured via [`SQLAlchemyBackendConfig`](../reference/backends.md#litestar_queues.backends.advanced_alchemy.SQLAlchemyBackendConfig)) integrates task queues directly with SQLAlchemy 2.0+ async sessions and Alembic migration workflows.
+The Advanced Alchemy backend ([`SQLAlchemyBackend`](../reference/backends.md#litestar_queues.backends.advanced_alchemy.SQLAlchemyBackend), configured via [`SQLAlchemyBackendConfig`](../reference/backends.md#litestar_queues.backends.advanced_alchemy.SQLAlchemyBackendConfig)) integrates task queues with SQLAlchemy 2.0+ async sessions (`advanced-alchemy>=1.13.0rc1`, `sqlalchemy>=2.0.41`) and Alembic migrations.
 
 ## Runnable Example
 
@@ -19,11 +19,13 @@ Out of the box, `SQLAlchemyBackendConfig` uses four package-provided ORM models 
 | `QueueMaintenanceModel` | `queue_maintenance` | `QueueMaintenanceModelMixin` | Distributed maintenance lease coordination rows |
 | `QueueTaskReservationModel` | `queue_task_reservation` | `QueueTaskReservationModelMixin` | Permanent `unique_until="forever"` identity reservations |
 
-When your application defines its own declarative base or schema conventions, compose the four mixins (`QueueTaskModelMixin`, `QueueEventHistoryModelMixin`, `QueueMaintenanceModelMixin`, `QueueTaskReservationModelMixin`) into your own model classes and pass them to `SQLAlchemyBackendConfig`. Setting any optional model class (`event_history_model_class`, `maintenance_model_class`, or `task_reservation_model_class`) to `None` disables that table when the corresponding feature is not used.
+When your application defines its own declarative base or schema conventions, compose all four mixins into your own model classes and pass them to `SQLAlchemyBackendConfig`. All four model class fields (`model_class`, `event_history_model_class`, `maintenance_model_class`, and `task_reservation_model_class`) are required; passing `None` raises `QueueConfigurationError`.
+
+`QueueTaskModelMixin.dispatch_checked_at` and `QueueMaintenanceModelMixin.expires_at` use Advanced Alchemy's `DateTimeUTC(fsp=6)`. Both columns compile to `DATETIME(6)` on MySQL and MariaDB, `TIMESTAMP WITH TIME ZONE` on PostgreSQL and Oracle, and `DATETIME` on SQLite. Existing MySQL, MariaDB, and Oracle deployments that need sub-second maintenance lease expiry should alter `queue_maintenance.expires_at` to match.
 
 ## PostgreSQL Push Worker Wakeups
 
-When running on PostgreSQL with `postgresql+asyncpg` or `postgresql+psycopg`, enable `worker_wakeups=True` on `SQLAlchemyBackendConfig` to use native PostgreSQL `LISTEN` / `NOTIFY` for low-latency worker wakeups, running-task cancellation control hints, and `TaskResult.wait()` completion notifications:
+`worker_wakeups` defaults to `False` on `SQLAlchemyBackendConfig`. When running on PostgreSQL with `postgresql+asyncpg` or `postgresql+psycopg`, set `worker_wakeups=True` to use native PostgreSQL `LISTEN` / `NOTIFY` for worker wakeups:
 
 ```python
 from advanced_alchemy.config.asyncio import SQLAlchemyAsyncConfig
@@ -39,6 +41,8 @@ backend_config = SQLAlchemyBackendConfig(
     wakeup_channel="billing_queue_wakeups",
 )
 ```
+
+These notifications cover worker wakeups only (`postgres-listen-notify`); `TaskResult.wait()` and running-task cancellation continue to poll. If `sqlalchemy_config.connection_string` is omitted, `SQLAlchemyBackend` derives the listener URL from `sqlalchemy_config.engine_instance.url`. Before opening the dedicated listener connection, it strips SQLAlchemy-only `connect_args` such as `async_creator_fn`, `prepared_statement_cache_size`, and `prepared_statement_name_func` (plus `dsn` on `asyncpg` and `conninfo` on `psycopg`).
 
 Non-PostgreSQL SQLAlchemy drivers automatically fall back to adaptive interval polling.
 

@@ -137,7 +137,9 @@ async def test_enqueue_many_deduplicates_active_keys(
 
 async def test_enqueue_many_replaces_terminal_keys(sqlspec_backend: "SQLSpecQueueBackend", bulk_tier: "str") -> "None":
     first = await sqlspec_backend.enqueue("tasks.sync", key="sync:term", kwargs={"v": 1})
-    await sqlspec_backend.complete_task(first.id, result={"ok": True})
+    claimed = await sqlspec_backend.claim_task(first.id)
+    assert claimed is not None
+    await sqlspec_backend.complete_task(claimed.id, result={"ok": True})
 
     (replacement,) = await sqlspec_backend.enqueue_many([
         TaskRequest(task_name="tasks.sync", key="sync:term", kwargs={"v": 2})

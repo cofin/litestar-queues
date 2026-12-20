@@ -1,4 +1,6 @@
+import asyncio
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from typing import Any
 from uuid import uuid4
 
@@ -6,6 +8,8 @@ import pytest
 
 from litestar_queues import HeartbeatTouch, InMemoryQueueBackend
 from litestar_queues.backends import BaseQueueBackend
+from litestar_queues.backends import base as base_backend_module
+from litestar_queues.backends._notification_wait import PendingNativeRead
 from litestar_queues.backends.base import (
     VALID_TASK_STATUSES,
     ThreadedHeartbeater,
@@ -250,3 +254,160 @@ def test_base_backend_open_threaded_heartbeater_raises_configuration_error() -> 
 
 def test_threaded_heartbeater_protocol_is_runtime_checkable() -> "None":
     assert isinstance(InMemoryQueueBackend().open_threaded_heartbeater(), ThreadedHeartbeater)
+
+
+@pytest.mark.parametrize(
+    "value", [float("nan"), float("inf"), float("-inf"), Decimal("NaN"), Decimal("Infinity"), Decimal("-Infinity")]
+)
+def test_interruption_count_returns_zero_for_non_finite_values(value: "float | Decimal") -> "None":
+    assert interruption_count(QueuedTaskRecord("tasks.a", metadata={"interruptions": value})) == 0
+
+
+def test_attempts_consumed_clamps_at_zero() -> "None":
+    record = QueuedTaskRecord("tasks.a", retry_count=1, metadata={"interruptions": 4})
+
+    assert attempts_consumed(record) == 0
+
+
+def test_retry_schedule_clamps_overflow_when_max_delay_is_set() -> "None":
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    record = QueuedTaskRecord(
+        "tasks.a",
+        retry_count=2000,
+        metadata={"retry_backoff": {"initial_delay": 1.0, "multiplier": 2.0, "max_delay": 30.0}},
+    )
+
+    queued_at, retry_at = retry_schedule(record, now=now)
+
+    assert queued_at == now
+    assert retry_at == now + timedelta(seconds=30.0)
+
+
+def test_retry_schedule_reraises_overflow_without_max_delay() -> "None":
+    record = QueuedTaskRecord(
+        "tasks.a", retry_count=2000, metadata={"retry_backoff": {"initial_delay": 1.0, "multiplier": 2.0}}
+    )
+
+    with pytest.raises(OverflowError):
+        retry_schedule(record, now=datetime(2026, 1, 1, tzinfo=UTC))
+
+
+def test_retry_schedule_zero_initial_delay_and_large_int_multiplier() -> "None":
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    zero = QueuedTaskRecord(
+        "tasks.a",
+        retry_count=1000,
+        metadata={"retry_backoff": {"initial_delay": 0.0, "multiplier": 10.0, "max_delay": 30.0}},
+    )
+    assert retry_schedule(zero, now=now) == (now, None)
+
+    large_int_capped = QueuedTaskRecord(
+        "tasks.a",
+        retry_count=1,
+        metadata={"retry_backoff": {"initial_delay": 1.0, "multiplier": 2**10000, "max_delay": 30.0}},
+    )
+    assert retry_schedule(large_int_capped, now=now) == (now, now + timedelta(seconds=30.0))
+
+    large_int_uncapped = QueuedTaskRecord(
+        "tasks.a", retry_count=1, metadata={"retry_backoff": {"initial_delay": 1.0, "multiplier": 2**10000}}
+    )
+    with pytest.raises(OverflowError):
+        retry_schedule(large_int_uncapped, now=now)
+
+
+def test_retry_schedule_applies_additive_jitter_and_respects_max_delay(monkeypatch: "pytest.MonkeyPatch") -> "None":
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    calls: "list[tuple[float, float]]" = []
+
+    def fake_uniform(low: "float", high: "float") -> "float":
+        calls.append((low, high))
+        return 4.0
+
+    monkeypatch.setattr(base_backend_module._RANDOM, "uniform", fake_uniform)
+    uncapped = QueuedTaskRecord(
+        "tasks.a", retry_count=0, metadata={"retry_backoff": {"initial_delay": 2.0, "multiplier": 1.0, "jitter": 5.0}}
+    )
+    capped = QueuedTaskRecord(
+        "tasks.a",
+        retry_count=0,
+        metadata={"retry_backoff": {"initial_delay": 2.0, "multiplier": 1.0, "max_delay": 5.0, "jitter": 5.0}},
+    )
+
+    _, uncapped_retry_at = retry_schedule(uncapped, now=now)
+    _, capped_retry_at = retry_schedule(capped, now=now)
+
+    assert calls == [(0.0, 5.0), (0.0, 5.0)]
+    assert uncapped_retry_at == now + timedelta(seconds=6.0)
+    assert capped_retry_at == now + timedelta(seconds=5.0)
+
+
+@pytest.mark.parametrize("jitter", [0.0, -1.0, float("nan"), float("inf"), "bad", True])
+def test_retry_schedule_skips_random_for_inactive_jitter(monkeypatch: "pytest.MonkeyPatch", jitter: "object") -> "None":
+    def fail_uniform(_low: "float", _high: "float") -> "float":
+        msg = "uniform should not be called"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(base_backend_module._RANDOM, "uniform", fail_uniform)
+    record = QueuedTaskRecord(
+        "tasks.a",
+        retry_count=0,
+        metadata={"retry_backoff": {"initial_delay": 2.0, "multiplier": 1.0, "jitter": jitter}},
+    )
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+
+    _, retry_at = retry_schedule(record, now=now)
+
+    assert retry_at == now + timedelta(seconds=2.0)
+
+
+@pytest.mark.parametrize(("kwargs", "expected"), [({}, False), ({"k": None}, True), ({"k": "v"}, False)])
+def test_record_matches_filters_distinguishes_missing_key_from_none(
+    kwargs: "dict[str, Any]", expected: "bool"
+) -> "None":
+    record = QueuedTaskRecord(task_name="tasks.a", kwargs=kwargs)
+
+    assert record_matches_filters(record, kwargs={"k": None}) is expected
+
+
+def test_base_backend_observability_hooks_are_no_ops() -> "None":
+    backend = BaseQueueBackend()
+    backend._set_package_observability_enabled(True)
+    backend._set_sqlcommenter_enabled(True)
+    assert backend.config is None
+
+
+async def test_pending_native_read_does_not_clear_newer_task_after_aclose() -> "None":
+    pending = PendingNativeRead()
+    release_first = asyncio.Event()
+    release_second = asyncio.Event()
+    first_started = asyncio.Event()
+
+    async def first_wait() -> "str":
+        first_started.set()
+        await release_first.wait()
+        return "first"
+
+    async def second_wait() -> "str":
+        await release_second.wait()
+        return "second"
+
+    first_race = asyncio.create_task(pending.race(first_wait, timeout=1.0))
+    await first_started.wait()
+    first_task = pending._task
+    assert first_task is not None
+    await pending.aclose()
+    second_race = asyncio.create_task(pending.race(second_wait, timeout=1.0))
+    await asyncio.sleep(0)
+    second_task = pending._task
+    assert second_task is not None
+    assert second_task is not first_task
+
+    completed_first = await first_race
+    assert completed_first is first_task
+    assert pending._task is second_task
+
+    release_second.set()
+    completed_second = await second_race
+    assert completed_second is second_task
+    assert completed_second.result() == "second"
+    assert pending._task is None

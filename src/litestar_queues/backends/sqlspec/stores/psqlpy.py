@@ -20,7 +20,8 @@ class PsqlpyQueueStore(PostgresQueueStore):
     ) -> "None":
         super().__init__(
             config,
-            native_json_columns=native_json_columns or frozenset({"args_json", "kwargs_json", "metadata_json"}),
+            native_json_columns=(native_json_columns or frozenset())
+            | frozenset({"args_json", "kwargs_json", "metadata_json"}),
             **kwargs,
         )
 

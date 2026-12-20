@@ -186,10 +186,20 @@ class QueueEvent(msgspec.Struct, rename="camel", kw_only=True):
 
         Raises:
             TypeError: If the decoded JSON value is not an object.
+            msgspec.DecodeError: If the input is not valid JSON.
+            msgspec.ValidationError: If the decoded JSON object does not match the event schema.
         """
-        payload = bytes(data) if isinstance(data, bytearray) else data
-        decoded = msgspec.json.decode(payload)
-        if not isinstance(decoded, dict):
-            msg = "Queue event JSON must decode to an object"
-            raise TypeError(msg)
-        return cls.from_dict(cast("dict[str, Any]", decoded))
+        try:
+            return msgspec.json.decode(data, type=cls)
+        except msgspec.ValidationError as exc:
+            message = str(exc)
+            if message.startswith("Expected `object`") and " at " not in message:
+                msg = "Queue event JSON must decode to an object"
+                raise TypeError(msg) from exc
+            raise
+
+
+def _progress_percent(current: "float | None", total: "float | None", percent: "float | None") -> "float | None":
+    if percent is None and current is not None and total:
+        return float(current) / float(total) * 100
+    return percent

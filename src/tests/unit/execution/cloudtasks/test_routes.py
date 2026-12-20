@@ -16,6 +16,8 @@ authenticate or parse, because that is a deployment fault an operator has to
 see rather than a queue outcome.
 """
 
+import threading
+import time
 from contextlib import AsyncExitStack
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -27,7 +29,12 @@ from litestar import Litestar
 from litestar.exceptions import NotAuthorizedException
 from litestar.testing import AsyncTestClient
 
-from litestar_queues import QueueConfig, QueueMaintenanceConfig, QueuePlugin, WorkerConfig, task
+from litestar_queues import QueueConfig, QueueMaintenanceConfig, QueuePlugin, QueueService, WorkerConfig, task
+from litestar_queues.consumer import TaskExitCode
+from litestar_queues.execution.cloudrun import CloudRunExecutionConfig
+from litestar_queues.execution.cloudtasks import oidc as cloudtasks_oidc
+from litestar_queues.execution.cloudtasks import routes as routes_module
+from tests.unit.execution.cloudtasks._fakes import FakeCloudTasksClient
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterator
@@ -35,10 +42,9 @@ if TYPE_CHECKING:
     from litestar.connection import ASGIConnection
     from litestar.handlers.base import BaseRouteHandler
 
-    from litestar_queues import QueueService
     from litestar_queues.execution.cloudtasks import CloudTasksExecutionConfig
     from litestar_queues.models import QueuedTaskRecord
-    from tests.unit.execution.cloudtasks._fakes import CreateCall, FakeCloudTasksClient
+    from tests.unit.execution.cloudtasks._fakes import CreateCall
 
 pytestmark = pytest.mark.anyio
 
@@ -1099,4 +1105,328 @@ async def test_cloudrun_wakeup_transient_dispatch_failure_returns_503_and_retrie
         assert (
             after_second.execution_ref
             == "projects/example-project/locations/us-central1/jobs/worker-job/executions/exec-retry"
+        )
+
+
+@pytest.mark.parametrize("scheme", ["bearer", "BEARER", "BeArEr"])
+async def test_verify_oidc_accepts_case_insensitive_bearer_scheme(
+    delivery: "Callable[..., Any]", monkeypatch: "pytest.MonkeyPatch", scheme: "str"
+) -> "None":
+    monkeypatch.setattr(
+        cloudtasks_oidc,
+        "_verify_google_id_token",
+        lambda _token, audience: {
+            "email": "queues@example-project.iam.gserviceaccount.com",
+            "email_verified": True,
+            "aud": audience,
+        },
+    )
+    live = await delivery(trust_platform_auth=False, verify_oidc=True, guards=())
+    record = await live.service.enqueue(succeeds)
+
+    response = await live.deliver(record.id, headers={"Authorization": f"{scheme} signed-jwt"})
+
+    assert response.status_code == HTTP_NO_CONTENT
+
+
+@pytest.mark.parametrize("email_verified", ["false", "true", 1, None, False])
+async def test_verify_oidc_requires_boolean_true_email_verified(
+    delivery: "Callable[..., Any]", monkeypatch: "pytest.MonkeyPatch", email_verified: "object"
+) -> "None":
+    monkeypatch.setattr(
+        cloudtasks_oidc,
+        "_verify_google_id_token",
+        lambda _token, audience: {
+            "email": "queues@example-project.iam.gserviceaccount.com",
+            "email_verified": email_verified,
+            "aud": audience,
+        },
+    )
+    live = await delivery(trust_platform_auth=False, verify_oidc=True, guards=())
+    record = await live.service.enqueue(succeeds)
+
+    response = await live.deliver(record.id, headers={"Authorization": "Bearer signed-jwt"})
+
+    assert response.status_code == HTTP_UNAUTHORIZED
+
+
+async def test_verify_oidc_logs_missing_google_auth_dependency(
+    delivery: "Callable[..., Any]", monkeypatch: "pytest.MonkeyPatch", caplog: "pytest.LogCaptureFixture"
+) -> "None":
+    def missing_auth(token: "str", audience: "str | None") -> "dict[str, Any]":
+        del token, audience
+        msg = "No module named 'google.auth'"
+        raise ImportError(msg)
+
+    monkeypatch.setattr(cloudtasks_oidc, "_verify_google_id_token", missing_auth)
+    live = await delivery(trust_platform_auth=False, verify_oidc=True, guards=())
+    record = await live.service.enqueue(succeeds)
+
+    with caplog.at_level("ERROR", logger="litestar_queues.execution.cloudtasks.oidc"):
+        response = await live.deliver(record.id, headers={"Authorization": "Bearer signed-jwt"})
+
+    assert response.status_code == HTTP_UNAUTHORIZED
+    assert "google-auth" in caplog.text
+
+
+def test_oidc_certificate_cache_reuses_request_and_honors_max_age(monkeypatch: "pytest.MonkeyPatch") -> "None":
+    google_requests = pytest.importorskip("google.auth.transport.requests")
+    google_id_token = pytest.importorskip("google.oauth2.id_token")
+
+    created_requests = 0
+    fetch_calls = 0
+    clock = 100.0
+
+    class _FakeTransport:
+        def __call__(self, *_args: "Any", **_kwargs: "Any") -> "SimpleNamespace":
+            nonlocal fetch_calls
+            fetch_calls += 1
+            return SimpleNamespace(
+                status=200, headers={"Cache-Control": "public, max-age=60"}, data=f"{fetch_calls}".encode()
+            )
+
+    def fake_request_factory() -> "_FakeTransport":
+        nonlocal created_requests
+        created_requests += 1
+        return _FakeTransport()
+
+    def fake_verify(_token: "str", request: "Any", audience: "str | None" = None) -> "dict[str, Any]":
+        del audience
+        request("https://www.googleapis.com/oauth2/v1/certs", method="GET")
+        return {"email": "sa@example.iam.gserviceaccount.com", "email_verified": True}
+
+    cache = cloudtasks_oidc._CertificateCache()
+    monkeypatch.setattr(cloudtasks_oidc, "_CERTIFICATE_CACHE", cache)
+    monkeypatch.setattr(time, "monotonic", lambda: clock)
+    monkeypatch.setattr(google_requests, "Request", fake_request_factory)
+    monkeypatch.setattr(google_id_token, "verify_oauth2_token", fake_verify)
+
+    assert cloudtasks_oidc._verify_google_id_token("tok-1", "https://aud.example")["email_verified"] is True
+    assert cloudtasks_oidc._verify_google_id_token("tok-2", "https://aud.example")["email_verified"] is True
+    assert created_requests == 1
+    assert fetch_calls == 1
+
+    clock += 61.0
+    assert cloudtasks_oidc._verify_google_id_token("tok-3", "https://aud.example")["email_verified"] is True
+    assert fetch_calls == 2
+
+    cache.invalidate(cache._generation - 1)
+    assert cloudtasks_oidc._verify_google_id_token("tok-4", "https://aud.example")["email_verified"] is True
+    assert fetch_calls == 2
+
+
+def test_oidc_certificate_cache_deduplicates_concurrent_rotation(monkeypatch: "pytest.MonkeyPatch") -> "None":
+    google_requests = pytest.importorskip("google.auth.transport.requests")
+    google_id_token = pytest.importorskip("google.oauth2.id_token")
+
+    fetch_calls = 0
+    barrier = threading.Barrier(3)
+    errors: "list[BaseException]" = []
+
+    class _FakeTransport:
+        def __call__(self, *_args: "Any", **_kwargs: "Any") -> "SimpleNamespace":
+            nonlocal fetch_calls
+            fetch_calls += 1
+            return SimpleNamespace(
+                status=200, headers={"Cache-Control": "public, max-age=60"}, data=f"{fetch_calls}".encode()
+            )
+
+    def fake_verify(token: "str", request: "Any", audience: "str | None" = None) -> "dict[str, Any]":
+        del audience
+        response = request("https://www.googleapis.com/oauth2/v1/certs", method="GET")
+        if token == "concurrent" and response.data == b"1":
+            barrier.wait(timeout=2.0)
+            msg = "rotated signing key"
+            raise ValueError(msg)
+        return {"email": "sa@example.iam.gserviceaccount.com", "email_verified": True}
+
+    cache = cloudtasks_oidc._CertificateCache()
+    monkeypatch.setattr(cloudtasks_oidc, "_CERTIFICATE_CACHE", cache)
+    monkeypatch.setattr(google_requests, "Request", _FakeTransport)
+    monkeypatch.setattr(google_id_token, "verify_oauth2_token", fake_verify)
+
+    assert cloudtasks_oidc._verify_google_id_token("prime", "https://aud.example")["email_verified"] is True
+    assert fetch_calls == 1
+
+    def worker() -> "None":
+        try:
+            assert (
+                cloudtasks_oidc._verify_google_id_token("concurrent", "https://aud.example")["email_verified"] is True
+            )
+        except BaseException as exc:  # noqa: BLE001 - capture worker thread failure
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(3)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5.0)
+    assert errors == []
+    assert fetch_calls == 2
+
+
+@pytest.mark.parametrize(
+    ("header_value", "expected"),
+    [
+        ("public, max-age=120", 120.0),
+        ("max-age=99999", 3600.0),
+        ("no-store, max-age=120", 0.0),
+        ("no-cache", 0.0),
+        ("", 300.0),
+    ],
+)
+def test_parse_cert_cache_ttl(header_value: "str", expected: "float") -> "None":
+    headers = {"Cache-Control": header_value} if header_value else {}
+    assert cloudtasks_oidc._parse_cert_cache_ttl(headers) == expected
+
+
+async def test_claim_lost_lookup_failure_returns_503_and_logs(
+    delivery: "Callable[..., Any]", monkeypatch: "pytest.MonkeyPatch", caplog: "pytest.LogCaptureFixture"
+) -> "None":
+    live = await delivery()
+    record = await live.service.enqueue(succeeds)
+
+    async def fake_consume(_service: "QueueService", _task_id: "UUID") -> "TaskExitCode":
+        return TaskExitCode.CLAIM_LOST
+
+    async def fail_lookup(self: "QueueService", task_id: "UUID") -> "QueuedTaskRecord | None":
+        del self, task_id
+        msg = "lookup unavailable"
+        raise ConnectionError(msg)
+
+    monkeypatch.setattr(routes_module, "consume_one", fake_consume)
+    monkeypatch.setattr(QueueService, "get_task", fail_lookup)
+
+    with caplog.at_level("ERROR"):
+        response = await live.deliver(record.id)
+
+    assert response.status_code == HTTP_UNAVAILABLE
+    assert "could not verify task state after losing claim" in caplog.text
+
+
+async def test_route_skips_wakeup_lookup_when_cloudrun_deferred_scheduler_is_disabled(
+    shared_store: "str",
+    cloud_tasks_config: "Callable[..., CloudTasksExecutionConfig]",
+    monkeypatch: "pytest.MonkeyPatch",
+) -> "None":
+    cloudrun_cfg = CloudRunExecutionConfig(project_id="example-project", job_name="worker-job", deferred_scheduler=None)
+    plugin = QueuePlugin(
+        QueueConfig(
+            queue_backend=shared_store,
+            execution_backend=cloud_tasks_config(),
+            execution_backends=(cloudrun_cfg,),
+            worker=WorkerConfig(placement="external"),
+            maintenance=QueueMaintenanceConfig(),
+        )
+    )
+    app = Litestar(plugins=[plugin])
+    async with AsyncExitStack() as stack:
+        http = await stack.enter_async_context(AsyncTestClient(app=app))
+        service = plugin.get_service()
+        storage = service.get_queue_backend()
+        record = await storage.enqueue(SUCCEEDS, execution_backend="cloudtasks")
+        get_task_calls = 0
+        original_get_task = storage.get_task
+
+        async def counting_get_task(task_id: "UUID") -> "QueuedTaskRecord | None":
+            nonlocal get_task_calls
+            get_task_calls += 1
+            return await original_get_task(task_id)
+
+        monkeypatch.setattr(storage, "get_task", counting_get_task)
+        response = await http.post(cloud_tasks_config().route_path, json={"version": 1, "task_id": str(record.id)})
+
+    assert response.status_code == HTTP_NO_CONTENT
+    assert get_task_calls == 1
+
+
+async def test_cloudrun_wakeup_guards_expired_future_and_stale_reservation(
+    shared_store: "str", cloud_tasks_config: "Callable[..., CloudTasksExecutionConfig]"
+) -> "None":
+    class _FakeOperation:
+        def __init__(self, ref: "str") -> "None":
+            self.metadata = {"name": ref}
+
+    class _FakeJobsClient:
+        def __init__(self) -> "None":
+            self.requests: "list[dict[str, Any]]" = []
+
+        async def run_job(self, *, request: "dict[str, Any]") -> "_FakeOperation":
+            self.requests.append(request)
+            return _FakeOperation(
+                "projects/example-project/locations/us-central1/jobs/worker-job/executions/exec-recovered"
+            )
+
+    jobs_client = _FakeJobsClient()
+    tasks_client = FakeCloudTasksClient()
+    async with AsyncExitStack() as stack:
+        live = await _open_cloudrun_wakeup_delivery(
+            stack, shared_store, cloud_tasks_config(), jobs_client, tasks_client
+        )
+        storage = live.service.get_queue_backend()
+
+        expired = await storage.enqueue(
+            SUCCEEDS,
+            execution_backend="cloudrun",
+            expires_at=datetime.now(UTC) - timedelta(seconds=5),
+            scheduled_at=datetime.now(UTC) - timedelta(seconds=10),
+        )
+        expired_wakeup_ref = f"{cloud_tasks_config().queue_path}/tasks/lq-{expired.id.hex}-r0-expired"
+        await storage.reserve_scheduled_execution_ref(
+            expired.id, "cloudrun", expired_wakeup_ref, expected_retry_count=0, expected_execution_ref=None
+        )
+        expired_response = await live.deliver(expired.id)
+        assert expired_response.status_code == HTTP_NO_CONTENT
+        assert jobs_client.requests == []
+        expired_record = await live.record(expired.id)
+        assert expired_record is not None
+        assert expired_record.execution_ref is None
+
+        expired_live_run = await storage.enqueue(
+            SUCCEEDS,
+            execution_backend="cloudrun",
+            expires_at=datetime.now(UTC) - timedelta(seconds=5),
+            scheduled_at=datetime.now(UTC) - timedelta(seconds=10),
+        )
+        live_run_ref = "projects/example-project/locations/us-central1/jobs/worker-job/executions/exec-live"
+        await storage.set_execution_ref(expired_live_run.id, "cloudrun", live_run_ref)
+        expired_live_response = await live.deliver(expired_live_run.id)
+        assert expired_live_response.status_code == HTTP_NO_CONTENT
+        expired_live_record = await live.record(expired_live_run.id)
+        assert expired_live_record is not None
+        assert expired_live_record.execution_ref == live_run_ref
+
+        future_with_wakeup = await storage.enqueue(
+            SUCCEEDS, execution_backend="cloudrun", scheduled_at=datetime.now(UTC) + timedelta(minutes=10)
+        )
+        wakeup_ref = f"{cloud_tasks_config().queue_path}/tasks/lq-{future_with_wakeup.id.hex}-r0-early"
+        await storage.reserve_scheduled_execution_ref(
+            future_with_wakeup.id, "cloudrun", wakeup_ref, expected_retry_count=0, expected_execution_ref=None
+        )
+        early_response = await live.deliver(future_with_wakeup.id)
+        assert early_response.status_code == HTTP_UNAVAILABLE
+        early_record = await live.record(future_with_wakeup.id)
+        assert early_record is not None
+        assert early_record.execution_ref == wakeup_ref
+        assert jobs_client.requests == []
+
+        future_no_ref = await storage.enqueue(
+            SUCCEEDS, execution_backend="cloudrun", scheduled_at=datetime.now(UTC) + timedelta(minutes=10)
+        )
+        future_response = await live.deliver(future_no_ref.id)
+        assert future_response.status_code == HTTP_NO_CONTENT
+        assert jobs_client.requests == []
+
+        stale = await storage.enqueue(
+            SUCCEEDS, execution_backend="cloudrun", scheduled_at=datetime.now(UTC) - timedelta(seconds=5)
+        )
+        await storage.reserve_external_dispatch(stale.id, "cloudrun", "__litestar_queues_dispatching__:0:stale")
+        stale_response = await live.deliver(stale.id)
+        assert stale_response.status_code == HTTP_NO_CONTENT
+        assert len(jobs_client.requests) == 1
+        stored = await live.record(stale.id)
+        assert stored is not None
+        assert (
+            stored.execution_ref
+            == "projects/example-project/locations/us-central1/jobs/worker-job/executions/exec-recovered"
         )

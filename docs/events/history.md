@@ -37,13 +37,15 @@ Retrieve the active `QueueEventLog` via `queue_service.get_event_log()` and call
 | `event_type` | `str \| None` | Event type equality filter (for example `"task.progress"` or `"task.failed"`) |
 | `scope` | `str \| None` | Event scope filter (`"task"`, `"queue"`, `"worker"`, `"global"`, `"custom"`) |
 | `scope_key` | `str \| None` | Adopter scope key equality filter (for example `"tenant:acme"`) |
-| `entity` | `str \| None` | Canonical entity key (`"<type>:<id>"` or `QueueEventEntityRef`) |
+| `entity` | `str \| QueueEventEntityRef \| None` | Canonical entity key (`"<type>:<id>"`) or `QueueEventEntityRef` |
 | `level` | `str \| None` | Severity level filter (`"debug"`, `"info"`, `"warning"`, `"error"`, `"critical"`) |
-| `order` | `Literal["asc", "desc"]` | Sort direction by stable `(occurred_at, sequence, created_at, event_id)` order key |
-| `limit` | `int \| None` | Page size (`None` returns all matching rows) |
+| `order` | `Literal["asc", "desc"]` | Sort direction by `(occurred_at, COALESCE(sequence, 0), event_id)` |
+| `limit` | `int \| None` | Page size (`None` returns all rows with `limit=total`) |
 | `offset` | `int` | Zero-based row offset (`0` default) |
 
-In addition to `QueueEventQuery` fields, pass `extra={"actor_id": "...", "actor_type": "..."}` (or any custom `EventHistoryExtraColumn` name) to `query_events()` to filter by actor attribution or adopter-defined columns. `query_events()` returns an `OffsetPagination[QueueEventLogRecord]` with `.items`, `.total`, `.limit`, and `.offset`.
+In addition to `QueueEventQuery` fields, pass `extra={"actor_id": "...", "actor_type": "..."}` (or any custom `EventHistoryExtraColumn` name) to `query_events()` to filter by actor attribution or adopter-defined columns. Each `QueueEventLogRecord` populates `actor` as `"{type}:{id}"` alongside `actor_type` and `actor_id`. `query_events()` returns an `OffsetPagination[QueueEventLogRecord]` with `.items`, `.total`, `.limit`, and `.offset`.
+
+Event history records are immutable per `event_id` across all backends. Re-publishing the same `event_id` with identical fields (ignoring `created_at`) is a no-op; differing fields raise `QueueConfigurationError`. SQL backends order ties with `COALESCE(sequence, 0)` so null sequences sort consistently with Python.
 
 ## Per-Stage Aggregation (`summarize_stages`)
 
@@ -76,4 +78,4 @@ maintenance = QueueMaintenanceConfig(
 )
 ```
 
-Rules are evaluated in tuple order; the first rule whose `match` query matches a record governs its retention window (`max_age` in seconds). Records matching no rule are retained indefinitely.
+Rules are evaluated in tuple order; the first rule whose `match` query matches a record governs its retention window (`max_age` in seconds). Records matching no rule are retained indefinitely. Calling `cleanup_events()` with an empty `QueueEventQuery()` in `exclude` deletes nothing and returns `0`.

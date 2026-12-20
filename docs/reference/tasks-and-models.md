@@ -26,6 +26,13 @@ API reference for task registration, recurring schedule configuration, dependenc
 
 ::: litestar_queues.task.FinalFailureHandler
 
+::: litestar_queues.task.StaleFailureHandler
+
+::: litestar_queues.config.TaskDependencyGroup
+    options:
+      inherited_members: false
+      show_source: false
+
 ::: litestar_queues.config.TaskDependencyProvider
     options:
       inherited_members: false
@@ -35,6 +42,8 @@ API reference for task registration, recurring schedule configuration, dependenc
       inherited_members: false
 
 ::: litestar_queues.task.get_task_registry
+
+::: litestar_queues.task.clear_task_registry
 
 ::: litestar_queues.task.get_scheduled_tasks
 

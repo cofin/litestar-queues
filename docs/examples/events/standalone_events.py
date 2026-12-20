@@ -47,7 +47,7 @@ async def main() -> None:
         execution_profile=None,
         attempt=1,
         event_publisher=publisher,
-        actor=QueueEventActor(type="user", id="cody"),
+        actor=QueueEventActor(type="user", id="alex"),
     )
 
     with bind_beat_sink(beat_sink), bind_task_context(context):
@@ -56,9 +56,9 @@ async def main() -> None:
 
     assert beat_sink.beats["standalone-1"] == "reading-schema"
     assert len(sink.events) == 1
-    assert sink.events[0].actor == QueueEventActor(type="user", id="cody")
+    assert sink.events[0].actor == QueueEventActor(type="user", id="alex")
 
     async with create_event_producer(config) as producer:
-        await producer.channel("deployments").publish("release.completed", message="v0.14.0 deployed")
+        await producer.channel("deployments").publish("release.completed", message="release deployed")
 
     assert any(event.type == "release.completed" for event in sink.events)

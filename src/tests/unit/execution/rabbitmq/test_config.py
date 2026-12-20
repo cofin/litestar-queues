@@ -1,7 +1,9 @@
 import pytest
 
+from litestar_queues import QueueConfig
 from litestar_queues.exceptions import QueueConfigurationError
 from litestar_queues.execution.rabbitmq import RabbitMQExecutionConfig
+from litestar_queues.execution.rabbitmq.config import _execution_config_from_queue_config
 
 
 @pytest.mark.parametrize(
@@ -32,3 +34,15 @@ def test_rabbitmq_config_defaults() -> "None":
     assert config.delayed_retry_max_ms == 30_000
     assert config.consumer_timeout_ms is None
     assert "rabbit.example" not in repr(config)
+
+
+def test_rabbitmq_config_resolves_from_execution_backends_mapping() -> "None":
+    execution_config = RabbitMQExecutionConfig(amqp_url="amqps://rabbit.example/vhost")
+    queue_config = QueueConfig(
+        namespace="demo", execution_backend="local", execution_backends={"rabbitmq": execution_config}
+    )
+
+    resolved = _execution_config_from_queue_config(queue_config)
+
+    assert resolved.queue_name == "demo-rabbitmq"
+    assert resolved.amqp_url == execution_config.amqp_url

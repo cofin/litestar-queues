@@ -581,6 +581,7 @@ async def test_worker_periodic_reconcile_skips_calls_inside_cadence_window() -> 
     async with QueueService(
         QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory", execution_backend="local"),
         queue_backend=backend,
+        execution_backend=_DispatchRecordingExecutionBackend(),
     ) as service:
         worker = Worker(service, WorkerConfig(batch_size=7, reconcile_interval=3600.0))
 
@@ -597,6 +598,7 @@ async def test_worker_periodic_reconcile_does_not_take_the_fleet_lock_inside_cad
     async with QueueService(
         QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory", execution_backend="local"),
         queue_backend=backend,
+        execution_backend=_DispatchRecordingExecutionBackend(),
     ) as service:
         worker = Worker(service, WorkerConfig(reconcile_interval=3600.0))
 
@@ -612,6 +614,7 @@ async def test_worker_periodic_reconcile_uses_backend_fleet_lock() -> "None":
     async with QueueService(
         QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory", execution_backend="local"),
         queue_backend=backend,
+        execution_backend=_DispatchRecordingExecutionBackend(),
     ) as service:
         first = Worker(service, WorkerConfig(reconcile_interval=0.000001, id="worker-1"))
         second = Worker(service, WorkerConfig(reconcile_interval=0.000001, id="worker-2"))
@@ -621,6 +624,20 @@ async def test_worker_periodic_reconcile_uses_backend_fleet_lock() -> "None":
 
     assert backend.lock_calls == ["external_reconcile", "external_reconcile"]
     assert backend.list_running_external_calls == 1
+
+
+async def test_worker_periodic_reconcile_skips_lock_for_local_only_backends() -> "None":
+    backend = _LockingCountingInMemoryQueueBackend()
+    async with QueueService(
+        QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory", execution_backend="local"),
+        queue_backend=backend,
+    ) as service:
+        worker = Worker(service, WorkerConfig(reconcile_interval=0.000001))
+
+        await worker._maybe_reconcile_external()
+
+    assert backend.lock_calls == []
+    assert backend.list_running_external_calls == 0
 
 
 async def test_worker_reconcile_external_skips_unknown_backend_names(caplog: "pytest.LogCaptureFixture") -> "None":
@@ -836,6 +853,47 @@ async def test_worker_start_stop_manages_tick() -> "None":
 
 def test_no_per_task_heartbeat_coroutine() -> "None":
     assert not hasattr(Worker, "_heartbeat")
+
+
+async def test_worker_wait_for_work_cancels_and_awaits_children_on_outer_cancellation() -> "None":
+    cancelled: "list[str]" = []
+    wakeup_entered = asyncio.Event()
+    control_entered = asyncio.Event()
+
+    class _BlockingWaitBackend(InMemoryQueueBackend):
+        async def wait_for_wakeups(self, timeout: "float | None" = None) -> "bool":
+            del timeout
+            wakeup_entered.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.append("wakeup")
+                raise
+            return False
+
+        async def wait_for_worker_control(self, *, worker_id: "str", timeout: "float | None" = None) -> "bool":
+            del worker_id, timeout
+            control_entered.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.append("control")
+                raise
+            return False
+
+    backend = _BlockingWaitBackend()
+    async with QueueService(
+        QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory", execution_backend="local"),
+        queue_backend=backend,
+    ) as service:
+        worker = Worker(service, WorkerConfig(poll_interval=30, poll_backoff_max=None))
+        waiter = asyncio.create_task(worker._wait_for_work())
+        await asyncio.wait_for(asyncio.gather(wakeup_entered.wait(), control_entered.wait()), timeout=1.0)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+
+    assert set(cancelled) == {"wakeup", "control"}
 
 
 async def test_run_once_starts_heartbeat_tick_for_standalone_execution() -> "None":

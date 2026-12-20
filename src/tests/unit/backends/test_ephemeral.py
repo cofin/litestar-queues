@@ -8,6 +8,8 @@ import sys
 import threading
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
+from decimal import Decimal
+from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
@@ -15,7 +17,7 @@ from uuid import UUID, uuid4
 import pytest
 
 from litestar_queues import QueueConfig, WorkerConfig
-from litestar_queues.backends.base import ThreadedHeartbeater
+from litestar_queues.backends.base import EXTERNAL_DISPATCH_RESERVATION_PREFIX, ThreadedHeartbeater
 from litestar_queues.backends.ephemeral import NONCE_ENV_VAR, EphemeralQueueBackend
 from litestar_queues.backends.ephemeral import backend as ephemeral_backend_module
 from litestar_queues.backends.ephemeral.codec import MAGIC, encode_payload, record_from_payload, record_to_payload
@@ -1352,3 +1354,262 @@ async def test_ephemeral_threaded_heartbeater_empty_touch_does_not_open_connecti
 
     assert result.touched_task_ids == set()
     assert result.missed_task_ids == set()
+
+
+async def test_claim_many_enforces_queue_limits_without_recursing(backend: "EphemeralQueueBackend") -> "None":
+    await backend.enqueue_many([
+        TaskRequest(task_name="tasks.zero", queue="blocked", priority=200),
+        *(TaskRequest(task_name=f"tasks.email.{index}", queue="email", priority=100 - index) for index in range(70)),
+        TaskRequest(task_name="tasks.reports.1", queue="reports", priority=1),
+        TaskRequest(task_name="tasks.other.1", queue="other", priority=0),
+    ])
+
+    claimed, expired = await backend.claim_many_with_expired(
+        limit=3, queue_limits={"blocked": 0, "email": 1, "reports": 1}
+    )
+
+    assert expired == []
+    assert [record.task_name for record in claimed] == ["tasks.email.0", "tasks.reports.1", "tasks.other.1"]
+    assert all(record.status == "running" for record in claimed)
+
+
+async def test_requeue_stale_running_records_requeued_task_ids_and_respects_limit(
+    backend: "EphemeralQueueBackend",
+) -> "None":
+    first = await backend.enqueue("tasks.stale.1", max_retries=1)
+    second = await backend.enqueue("tasks.stale.2", max_retries=1)
+    await backend.claim_task(first.id)
+    await backend.claim_task(second.id)
+    await backend.null_heartbeats([first.id, second.id])
+
+    result = await backend.requeue_stale_running(stale_after=timedelta(seconds=1), limit=1)
+
+    expected_first = min(first.id, second.id, key=str)
+    assert result.requeued == 1
+    assert result.requeued_task_ids == [expected_first]
+
+
+async def test_ephemeral_filtering_scans_past_reserved_rows_and_preserves_overdue_ref(
+    backend: "EphemeralQueueBackend",
+) -> "None":
+    reserved = await backend.enqueue(
+        "tasks.reserved", priority=100, execution_backend="cloudrun", expires_at=datetime.now(UTC) + timedelta(hours=1)
+    )
+    await backend.reserve_external_dispatch(reserved.id, "cloudrun", f"{EXTERNAL_DISPATCH_RESERVATION_PREFIX}1")
+    eligible = await backend.enqueue("tasks.eligible", priority=1)
+    overdue_with_ref = await backend.enqueue(
+        "tasks.overdue_ref", execution_backend="cloudrun", expires_at=datetime.now(UTC) - timedelta(seconds=10)
+    )
+    await backend.set_execution_ref(overdue_with_ref.id, "cloudrun", "operations/accepted")
+    overdue_plain = await backend.enqueue("tasks.overdue_plain", expires_at=datetime.now(UTC) - timedelta(seconds=1))
+
+    pending = await backend.list_pending(limit=1)
+    claimed, expired = await backend.claim_many_with_expired(limit=1)
+    stored_ref = await backend.get_task(overdue_with_ref.id)
+
+    assert [record.id for record in pending] == [eligible.id]
+    assert [record.id for record in claimed] == [eligible.id]
+    assert [record.id for record in expired] == [overdue_plain.id]
+    assert stored_ref is not None
+    assert stored_ref.status == "pending"
+
+
+async def test_expire_overdue_scans_past_rows_with_execution_ref(backend: "EphemeralQueueBackend") -> "None":
+    with_ref = await backend.enqueue(
+        "tasks.ref", execution_backend="cloudrun", expires_at=datetime.now(UTC) - timedelta(seconds=10)
+    )
+    await backend.set_execution_ref(with_ref.id, "cloudrun", "operations/accepted")
+    plain = await backend.enqueue("tasks.plain", expires_at=datetime.now(UTC) - timedelta(seconds=1))
+
+    expired = await backend.expire_overdue(limit=1)
+
+    assert [record.id for record in expired] == [plain.id]
+
+
+async def test_get_tasks_chunks_queries_and_preserves_order(
+    backend: "EphemeralQueueBackend", monkeypatch: "pytest.MonkeyPatch"
+) -> "None":
+    records = await backend.enqueue_many([TaskRequest(task_name=f"tasks.chunk.{index}") for index in range(505)])
+    missing_id = uuid4()
+    requested = [records[504].id, missing_id, records[0].id, records[504].id]
+    connections = 0
+    original_connect = connect
+
+    def counting_connect(*args: "object", **kwargs: "object") -> "sqlite3.Connection":
+        nonlocal connections
+        connections += 1
+        return original_connect(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(ephemeral_backend_module, "connect", counting_connect)
+
+    fetched = await backend.get_tasks(requested)
+
+    assert connections == 1
+    assert [record.id for record in fetched] == [records[504].id, records[0].id, records[504].id]
+    assert len(await backend.get_tasks([record.id for record in records])) == 505
+
+
+async def test_enqueue_skips_wakeup_notification_for_duplicate_key(
+    backend: "EphemeralQueueBackend", monkeypatch: "pytest.MonkeyPatch"
+) -> "None":
+    notified: "list[UUID]" = []
+
+    async def record_notify(self: "EphemeralQueueBackend", record: "QueuedTaskRecord") -> "None":
+        notified.append(record.id)
+
+    monkeypatch.setattr(EphemeralQueueBackend, "notify_new_task", record_notify)
+
+    first = await backend.enqueue("tasks.dedup", key="same")
+    second = await backend.enqueue("tasks.dedup", key="same")
+
+    assert second.id == first.id
+    assert notified == [first.id]
+
+
+async def test_wait_for_wakeups_wakes_immediately_on_same_process_notify(backend: "EphemeralQueueBackend") -> "None":
+    waiter = asyncio.ensure_future(backend.wait_for_wakeups(timeout=5.0))
+    await asyncio.sleep(0.01)
+    await backend.notify_new_task(QueuedTaskRecord(task_name="tasks.wake"))
+
+    assert await asyncio.wait_for(waiter, timeout=0.5) is True
+
+
+async def test_event_log_normalizes_timezone_and_enforces_immutability(backend: "EphemeralQueueBackend") -> "None":
+    log = _event_log(backend, EventHistoryConfig(memory_capacity=2))
+    utc_time = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
+    offset_time = datetime(2026, 1, 1, 14, 0, 0, tzinfo=timezone(timedelta(hours=2)))
+    await log.publish_event(
+        QueueEvent(id="evt-1", type="task.log", scope="task", sequence=1, message="same", occurred_at=utc_time)
+    )
+    await log.publish_event(
+        QueueEvent(id="evt-2", type="task.log", scope="task", sequence=2, message="other", occurred_at=offset_time)
+    )
+    await log.publish_event(
+        QueueEvent(id="evt-1", type="task.log", scope="task", sequence=1, message="same", occurred_at=offset_time)
+    )
+
+    with pytest.raises(QueueConfigurationError, match="Conflicting immutable queue event history record"):
+        await log.publish_event(
+            QueueEvent(id="evt-1", type="task.log", scope="task", sequence=1, message="mutated", occurred_at=utc_time)
+        )
+
+    deleted = await log.cleanup_events(before=utc_time + timedelta(seconds=1), limit=1)
+    remaining = (await log.query_events()).items
+    assert deleted == 1
+    assert [record.event_id for record in remaining] == ["evt-2"]
+
+
+class _SampleState(StrEnum):
+    READY = "ready"
+
+
+async def test_event_log_stores_actor_and_deduplicates_rich_json_payloads(backend: "EphemeralQueueBackend") -> "None":
+    log = _event_log(backend, EventHistoryConfig())
+    occurred = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
+    rich_payload = {
+        "ref_id": UUID("00000000-0000-4000-8000-000000000099"),
+        "at": occurred,
+        "amount": Decimal("12.50"),
+        "pair": ("a", "b"),
+        "state": _SampleState.READY,
+    }
+    first = QueueEvent(
+        id="evt-rich",
+        type="task.log",
+        scope="task",
+        actor=QueueEventActor(type="user", id="u-1"),
+        payload=rich_payload,
+        occurred_at=occurred,
+    )
+    await log.publish_event(first)
+    await log.publish_event(first)
+
+    with pytest.raises(QueueConfigurationError, match="Conflicting immutable queue event history record"):
+        await log.publish_event(
+            QueueEvent(
+                id="evt-rich",
+                type="task.log",
+                scope="task",
+                actor=QueueEventActor(type="user", id="u-1"),
+                payload={**rich_payload, "amount": Decimal("99.00")},
+                occurred_at=occurred,
+            )
+        )
+
+    await log.publish_event(
+        QueueEvent(
+            id="evt-actor-none-id",
+            type="task.log",
+            scope="task",
+            actor=QueueEventActor(type="user", id=None),
+            occurred_at=occurred,
+        )
+    )
+
+    with sqlite3.connect(backend.path) as conn:
+        rows = dict(conn.execute("SELECT event_id, actor FROM queue_event").fetchall())
+    assert rows["evt-rich"] == "user:u-1"
+    assert rows["evt-actor-none-id"] is None
+
+
+@pytest.mark.parametrize("limit", [0, -1])
+async def test_requeue_stale_running_non_positive_limit_returns_empty(
+    backend: "EphemeralQueueBackend", limit: "int"
+) -> "None":
+    record = await backend.enqueue("tasks.stale.non_positive", max_retries=1)
+    assert await backend.claim_task(record.id) is not None
+
+    recovered = await backend.requeue_stale_running(stale_after=timedelta(seconds=-1), limit=limit)
+
+    assert recovered.requeued == 0
+    assert recovered.failed == 0
+    assert recovered.requeued_task_ids == []
+    assert recovered.failed_task_ids == []
+
+
+def test_initialize_database_quotes_table_names_and_skips_sqlite_internals(tmp_path: "Path") -> "None":
+    path = tmp_path / "rebuild.sqlite3"
+    conn = connect(path, create=True)
+    try:
+        conn.execute("CREATE TABLE queue_runtime (singleton INTEGER, schema_version INTEGER, invocation_nonce TEXT)")
+        conn.execute("INSERT INTO queue_runtime VALUES (1, 1, 'old')")
+        conn.execute('CREATE TABLE "weird-""table" (id INTEGER PRIMARY KEY AUTOINCREMENT)')
+        conn.execute('INSERT INTO "weird-""table" DEFAULT VALUES')
+    finally:
+        conn.close()
+
+    initialize_database(path, nonce="rebuilt")
+
+    rebuilt = connect(path, create=False)
+    try:
+        tables = {
+            str(row["name"])
+            for row in rebuilt.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+        }
+    finally:
+        rebuilt.close()
+    assert 'weird-"table' not in tables
+    assert "queue_task" in tables
+
+
+def test_ephemeral_server_context_cleans_up_directory_if_open_fails(
+    monkeypatch: "pytest.MonkeyPatch", tmp_path: "Path"
+) -> "None":
+    created_dir = tmp_path / "ephemeral-open-fail"
+    created_dir.mkdir()
+
+    def fake_mkdtemp(*_args: "object", **_kwargs: "object") -> "str":
+        return str(created_dir)
+
+    monkeypatch.setattr("litestar_queues.backends.ephemeral.server.tempfile.mkdtemp", fake_mkdtemp)
+
+    def fail_open(*_args: "object", **_kwargs: "object") -> "int":
+        msg = "disk full"
+        raise OSError(msg)
+
+    monkeypatch.setattr("litestar_queues.backends.ephemeral.server.os.open", fail_open)
+
+    with pytest.raises(OSError, match="disk full"), EphemeralServerContext(nonce="fail-open"):
+        pass
+
+    assert not created_dir.exists()

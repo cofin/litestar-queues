@@ -1,11 +1,16 @@
 import asyncio
+import sys
 import threading
 import warnings
+import zoneinfo
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from importlib import import_module
 from typing import Any, cast
 from uuid import UUID, uuid4
 
+import msgspec
 import pytest
 
 from litestar_queues import (
@@ -23,9 +28,10 @@ from litestar_queues import (
     get_task_registry,
     task,
 )
-from litestar_queues.events import NoopQueueEventSink, QueueEventPublisher
-from litestar_queues.exceptions import QueueWarning
-from litestar_queues.task import clear_task_registry
+from litestar_queues.events import NoopQueueEventSink, QueueEventActor, QueueEventPublisher
+from litestar_queues.exceptions import QueueConfigurationError, QueueWarning
+from litestar_queues.models import TaskRequest, TaskReservation
+from litestar_queues.task import clear_task_registry, load_task_modules, set_default_service
 
 pytestmark = pytest.mark.anyio
 
@@ -94,7 +100,7 @@ async def test_task_result_wait_returns_for_expired_record() -> "None":
     record = QueuedTaskRecord(task_name="tasks.expired_result", status="expired")
     result = TaskResult(record.id, record.task_name, service=cast("QueueService", _MissingTaskService()), record=record)
 
-    assert await result.wait(poll_interval=0) is result
+    assert await result.wait(poll_interval=0.01) is result
 
 
 async def test_task_using_returns_configured_copy_without_mutating_original() -> "None":
@@ -161,7 +167,7 @@ async def test_task_result_wait_raises_when_record_disappears() -> "None":
     result = TaskResult(uuid4(), "tasks.missing", service=cast("QueueService", _MissingTaskService()))
 
     with pytest.raises(RuntimeError, match="no longer exists"):
-        await asyncio.wait_for(result.wait(poll_interval=0), timeout=1.0)
+        await asyncio.wait_for(result.wait(poll_interval=0.01), timeout=1.0)
 
 
 async def test_task_result_wait_pushes_to_completion_events_backend_when_supported(
@@ -570,3 +576,420 @@ def test_schedule_config_resident_only_metadata_and_copy() -> "None":
 def test_schedule_config_rejects_non_bool_resident_only(invalid_value: "object") -> "None":
     with pytest.raises(TypeError, match="resident_only"):
         ScheduleConfig(task_name="tasks.invalid_resident", interval=10, resident_only=cast("bool", invalid_value))
+
+
+@pytest.mark.parametrize("tz_name", ["UTC", "Etc/UTC"])
+def test_get_timezone_returns_utc_singleton_for_canonical_utc_names(tz_name: "str") -> "None":
+    task_module = import_module("litestar_queues.task")
+
+    assert task_module._get_timezone(tz_name) is UTC
+
+
+@pytest.mark.parametrize("tz_name", ["utc", "Z"])
+def test_get_timezone_does_not_fast_path_noncanonical_utc_names(
+    monkeypatch: "pytest.MonkeyPatch", tz_name: "str"
+) -> "None":
+    task_module = import_module("litestar_queues.task")
+
+    def strict_zone(name: "str") -> "Any":
+        if name == "UTC":
+            return UTC
+        raise zoneinfo.ZoneInfoNotFoundError(name)
+
+    monkeypatch.setattr(zoneinfo, "ZoneInfo", strict_zone)
+
+    with pytest.raises(ValueError, match="Invalid timezone"):
+        task_module._get_timezone(tz_name)
+
+
+def test_get_timezone_reports_missing_tzdata_database(monkeypatch: "pytest.MonkeyPatch") -> "None":
+    task_module = import_module("litestar_queues.task")
+
+    def missing_zone(name: "str") -> "None":
+        raise zoneinfo.ZoneInfoNotFoundError(name)
+
+    monkeypatch.setattr(zoneinfo, "ZoneInfo", missing_zone)
+    monkeypatch.setattr(zoneinfo, "available_timezones", set)
+
+    with pytest.raises(ValueError, match="tzdata"):
+        task_module._get_timezone("America/New_York")
+
+
+@pytest.mark.parametrize(
+    ("cron", "expected_month", "expected_weekday"),
+    [("0 0 * JUL *", 7, None), ("0 0 * JUN-JUL *", 6, None), ("0 0 * * WED", None, 2), ("0 0 * * MON-WED", None, 0)],
+)
+def test_schedule_config_accepts_month_and_weekday_names_containing_l_or_w(
+    cron: "str", expected_month: "int | None", expected_weekday: "int | None"
+) -> "None":
+    schedule = ScheduleConfig(task_name="tasks.names", cron=cron)
+
+    next_run = schedule.get_next_run(datetime(2026, 1, 1, 0, 0, tzinfo=UTC))
+    assert next_run.tzinfo is UTC
+    if expected_month is not None:
+        assert next_run.month == expected_month
+    if expected_weekday is not None:
+        assert next_run.weekday() == expected_weekday
+
+
+@pytest.mark.parametrize("cron", ["0 0 * * 5L", "0 0 * * FRIL", "0 0 LW * *"])
+def test_schedule_config_rejects_day_of_week_l_and_day_of_month_lw(cron: "str") -> "None":
+    with pytest.raises(ValueError, match="Unsupported cron syntax"):
+        ScheduleConfig(task_name="tasks.bad_modifier", cron=cron)
+
+
+@pytest.mark.parametrize(
+    ("after", "expected"),
+    [
+        (datetime(2026, 11, 1, 5, 45, tzinfo=UTC), datetime(2026, 11, 1, 6, 0, tzinfo=UTC)),
+        (datetime(2026, 11, 1, 6, 30, tzinfo=UTC), datetime(2026, 11, 1, 6, 45, tzinfo=UTC)),
+        (datetime(2026, 11, 1, 5, 30, tzinfo=UTC), datetime(2026, 11, 1, 5, 45, tzinfo=UTC)),
+    ],
+)
+def test_schedule_config_handles_dst_fall_back_in_utc(after: "datetime", expected: "datetime") -> "None":
+    schedule = ScheduleConfig(task_name="tasks.dst_fallback", cron="*/15 * * * *", timezone="America/New_York")
+
+    assert schedule.get_next_run(after) == expected
+
+
+def test_schedule_config_copy_for_task_reuses_self_and_parsed_cron(monkeypatch: "pytest.MonkeyPatch") -> "None":
+    schedule = ScheduleConfig(task_name="tasks.cron", cron="*/15 9-17 * JUL MON-WED")
+    assert schedule.copy_for_task("tasks.cron") is schedule
+
+    def fail_parse(self: "ScheduleConfig") -> "None":
+        msg = "should not re-parse cron"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(ScheduleConfig, "_parse_cron", fail_parse)
+    copied = schedule.copy_for_task("tasks.cron_copy")
+
+    assert copied is not schedule
+    assert copied.task_name == "tasks.cron_copy"
+    assert copied._parsed_cron is schedule._parsed_cron
+
+
+def test_reregistering_task_without_schedule_clears_stale_schedule() -> "None":
+    @task("tasks.rescheduled", interval=30)
+    async def first() -> "None":
+        return None
+
+    assert "tasks.rescheduled" in get_scheduled_tasks()
+
+    @task("tasks.rescheduled")
+    async def second() -> "None":
+        return None
+
+    assert get_task_registry()["tasks.rescheduled"] is second
+    assert "tasks.rescheduled" not in get_scheduled_tasks()
+
+
+def test_task_keyword_name_and_conflict_validation() -> "None":
+    @task(name="tasks.keyword_name")
+    async def fn() -> "str":
+        return "ok"
+
+    assert fn.name == "tasks.keyword_name"
+    assert get_task_registry()["tasks.keyword_name"] is fn
+
+    with pytest.raises(ValueError, match="Cannot pass both"):
+        task("tasks.pos_name", name="tasks.kw_name")
+
+
+def test_task_derives_safe_names_and_copies_wrapper_metadata() -> "None":
+    def base(a: "int", b: "int") -> "int":
+        """Add two integers."""
+        return a + b
+
+    class CallableObject:
+        """Callable doc."""
+
+        def __call__(self, value: "str") -> "str":
+            return value
+
+    partial_task = task(partial(base, 1))
+    instance_task = task(CallableObject())
+
+    assert partial_task.name == "base"
+    assert partial_task.__name__ == "base"
+    assert partial_task.__qualname__ == "base"
+    assert partial_task.__wrapped__ is partial_task.function
+    assert instance_task.name == "CallableObject"
+    assert instance_task.__name__ == "CallableObject"
+    assert instance_task.__doc__ == "Callable doc."
+
+
+def test_is_async_callable_returns_false_for_class_with_async_dunder_call() -> "None":
+    task_module = import_module("litestar_queues.task")
+
+    class AsyncCallableClass:
+        async def __call__(self) -> "str":
+            return "nope"
+
+    assert task_module._is_async_callable(AsyncCallableClass) is False
+    assert task_module._is_async_callable(AsyncCallableClass()) is True
+
+
+def test_accepts_task_context_ignores_positional_only_parameter() -> "None":
+    @task("tasks.pos_only_ctx")
+    async def handler(_task_context: "object", /, value: "int") -> "int":
+        return value
+
+    assert handler._accepts_task_context() is False
+
+
+def test_retry_backoff_jitter_overflow_and_validation(monkeypatch: "pytest.MonkeyPatch") -> "None":
+    class FixedRandom:
+        def uniform(self, _lower: "float", upper: "float") -> "float":
+            return upper
+
+    task_module = import_module("litestar_queues.task")
+    monkeypatch.setattr(task_module, "_RANDOM", FixedRandom())
+
+    no_jitter = RetryBackoff(initial_delay=2.0, multiplier=2.0, max_delay=10.0)
+    assert "jitter" not in no_jitter.as_metadata()
+
+    with_jitter = RetryBackoff(initial_delay=2.0, multiplier=10.0, max_delay=5.0, jitter=4.0)
+    assert with_jitter.as_metadata()["jitter"] == 4.0
+    assert with_jitter.delay_for(0) == 5.0
+    assert with_jitter.delay_for(1000) == 5.0
+
+    unbounded_jitter = RetryBackoff(initial_delay=1.0, multiplier=2.0, jitter=0.5)
+    assert unbounded_jitter.delay_for(1) == 2.5
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"initial_delay": True},
+        {"initial_delay": float("nan")},
+        {"initial_delay": float("inf")},
+        {"initial_delay": 1.0, "multiplier": False},
+        {"initial_delay": 1.0, "multiplier": float("inf")},
+        {"initial_delay": 1.0, "max_delay": True},
+        {"initial_delay": 1.0, "max_delay": float("inf")},
+        {"initial_delay": 1.0, "jitter": -0.1},
+        {"initial_delay": 1.0, "jitter": True},
+        {"initial_delay": 1.0, "jitter": float("nan")},
+    ],
+)
+def test_retry_backoff_rejects_bool_non_finite_and_negative_jitter(kwargs: "dict[str, Any]") -> "None":
+    with pytest.raises(ValueError, match="RetryBackoff"):
+        RetryBackoff(**kwargs)
+
+
+async def test_task_new_attributes_preserved_by_using_and_service_enqueue() -> "None":
+    actor = QueueEventActor(type="user", id="u-1")
+    scheduled_at = datetime.now(UTC) - timedelta(seconds=1)
+    expires_at = datetime.now(UTC) + timedelta(hours=1)
+
+    async with QueueService(
+        QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory", execution_backend="immediate")
+    ) as service:
+
+        @task(
+            "tasks.full_opts",
+            actor=actor,
+            scheduled_at=scheduled_at,
+            expires_at=expires_at,
+            metadata={"tenant": "acme"},
+            service=service,
+            non_retryable=(ValueError,),
+            decode_arguments=False,
+        )
+        async def full_opts(value: "int") -> "int":
+            return value + 1
+
+        copied = full_opts.using(priority=5, metadata={"request": "r-1"})
+
+        assert copied.actor is actor
+        assert copied.scheduled_at == scheduled_at
+        assert copied.expires_at == expires_at
+        assert copied.metadata() == {"tenant": "acme", "request": "r-1"}
+        assert copied.metadata({"override": 1})["tenant"] == "acme"
+        assert copied.service is service
+        assert copied.non_retryable == (ValueError,)
+        assert copied.decode_arguments is False
+
+        result = await copied.enqueue(41)
+        assert result.result == 42
+
+        by_run_after = full_opts.using(run_after=15, expires_in=30)
+        assert by_run_after.scheduled_at is None
+        assert by_run_after.run_after == timedelta(seconds=15)
+        assert by_run_after.expires_at is None
+        assert by_run_after.expires_in == timedelta(seconds=30)
+
+        with pytest.raises(ValueError, match="both scheduled_at and run_after"):
+            full_opts.using(scheduled_at=scheduled_at, run_after=5)
+        with pytest.raises(ValueError, match="both expires_in and expires_at"):
+            full_opts.using(expires_at=expires_at, expires_in=5)
+        with pytest.raises(QueueConfigurationError, match="bool"):
+            task("tasks.bool_timeout", timeout=cast("float", True))(lambda: None)
+        with pytest.raises(ValueError, match="RetryBackoff"):
+            task("tasks.bool_backoff", retry_backoff=cast("float", True))(lambda: None)
+
+
+def test_task_rejects_invalid_non_retryable_entries() -> "None":
+    with pytest.raises(TypeError, match="Exception subclasses"):
+
+        @task("tasks.bad_non_retryable", non_retryable=cast("tuple[type[Exception], ...]", (BaseException,)))
+        async def bad() -> "None":
+            return None
+
+
+async def test_task_result_helpers_is_terminal_result_as_and_cancel() -> "None":
+    class Payload(msgspec.Struct):
+        count: int
+
+    pending = QueuedTaskRecord(task_name="tasks.pending", status="pending")
+    completed = QueuedTaskRecord(task_name="tasks.done", status="completed", result={"count": 7})
+
+    assert TaskResult(pending.id, pending.task_name, record=pending).is_terminal is False
+    done_result: "TaskResult[dict[str, int]]" = TaskResult(completed.id, completed.task_name, record=completed)
+    assert done_result.is_terminal is True
+    assert done_result.result_as(Payload) == Payload(count=7)
+
+    with pytest.raises(RuntimeError, match="QueueService"):
+        await TaskResult(pending.id, pending.task_name, record=pending).cancel()
+
+    async with QueueService(
+        QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory", execution_backend="local")
+    ) as service:
+
+        @task("tasks.cancellable")
+        async def cancellable() -> "str":
+            return "ok"
+
+        enqueued = await service.enqueue(cancellable)
+        assert await enqueued.cancel() is True
+        assert enqueued.status == "cancelled"
+        assert enqueued.is_terminal is True
+
+
+@pytest.mark.parametrize("bad_interval", [True, False, 0, -0.5, float("inf"), float("nan"), "fast", None])
+async def test_task_result_wait_rejects_invalid_poll_interval(bad_interval: "Any") -> "None":
+    record = QueuedTaskRecord(task_name="tasks.bad_poll", status="completed")
+    result = TaskResult(record.id, record.task_name, record=record)
+
+    with pytest.raises(ValueError, match="poll_interval"):
+        await result.wait(poll_interval=bad_interval)
+
+
+async def test_task_result_wait_uses_longer_timeout_for_durable_push_backend() -> "None":
+    recorded_timeouts: "list[float | None]" = []
+
+    class DurableSpyBackend:
+        @property
+        def capabilities(self) -> "QueueBackendCapabilities":
+            return QueueBackendCapabilities(supports_completion_events=True, wakeups_durable=True)
+
+        async def wait_for_completion(self, task_id: "UUID", *, timeout: "float | None" = None) -> "bool":
+            del task_id
+            recorded_timeouts.append(timeout)
+            return True
+
+    running = QueuedTaskRecord(task_name="tasks.durable_spy", status="running")
+    completed = QueuedTaskRecord(id=running.id, task_name="tasks.durable_spy", status="completed")
+    service = _ScriptedTaskService(cast("_CompletionSpyBackend", DurableSpyBackend()), [running, completed])
+    result = TaskResult(running.id, "tasks.durable_spy", service=cast("QueueService", service), record=running)
+
+    await result.wait(poll_interval=0.01)
+
+    assert recorded_timeouts == [5.0]
+
+
+def test_models_normalize_naive_timestamps_to_utc() -> "None":
+    naive = datetime(2026, 5, 3, 12, 0, tzinfo=UTC).replace(tzinfo=None)
+    record = QueuedTaskRecord(task_name="tasks.ts", started_at=naive, completed_at=naive, heartbeat_at=naive)
+    reservation = TaskReservation(key="k", task_id=record.id, task_name="tasks.ts", created_at=naive)
+    request = TaskRequest(task_name="tasks.ts", scheduled_at=naive, expires_at=naive)
+
+    assert record.started_at is not None and record.started_at.tzinfo is UTC
+    assert record.completed_at is not None and record.completed_at.tzinfo is UTC
+    assert record.heartbeat_at is not None and record.heartbeat_at.tzinfo is UTC
+    assert reservation.created_at.tzinfo is UTC
+    assert request.scheduled_at is not None and request.scheduled_at.tzinfo is UTC
+    assert request.expires_at is not None and request.expires_at.tzinfo is UTC
+
+
+async def test_task_enqueue_routes_payload_params_before_enqueue_options() -> "None":
+    @task("routing.takes_key")
+    async def takes_key(key: "str", description: "str") -> "dict[str, str]":
+        return {"key": key, "description": description}
+
+    @task("routing.takes_task")
+    async def takes_task(task: "str") -> "str":
+        return task
+
+    @task("routing.pos_only")
+    async def pos_only(key: "str", /) -> "str":
+        return key
+
+    @task("routing.var_kw")
+    async def var_kw(key: "str", **kwargs: "Any") -> "dict[str, Any]":
+        kwargs.pop("_task_context", None)
+        return {"key": key, **kwargs}
+
+    async with QueueService(
+        QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory", execution_backend="immediate")
+    ) as service:
+        set_default_service(service)
+        key_res = await takes_key.enqueue(key="payload-key", description="payload-desc", queue="custom-q")
+        task_res = await takes_task.enqueue(task="payload-task")
+        pos_res = await pos_only.enqueue("pos-val", key="dedup-key")
+        var_res = await var_kw.enqueue(key="kw-key", queue="kw-q", extra="ok")
+        using_res = await takes_key.using(key="dedup-via-using").enqueue(key="payload-k2", description="d2")
+
+    assert key_res.result == {"key": "payload-key", "description": "payload-desc"}
+    assert key_res.record is not None and key_res.record.queue == "custom-q"
+    assert key_res.record.key is None
+    assert task_res.result == "payload-task"
+    assert pos_res.result == "pos-val"
+    assert pos_res.record is not None and pos_res.record.key == "dedup-key"
+    assert var_res.result == {"key": "kw-key", "extra": "ok"}
+    assert var_res.record is not None and var_res.record.queue == "kw-q"
+    assert using_res.result == {"key": "payload-k2", "description": "d2"}
+    assert using_res.record is not None and using_res.record.key == "dedup-via-using"
+
+
+async def test_task_enqueue_prefers_bound_service_over_default_service() -> "None":
+    @task("routing.service_precedence")
+    async def sample() -> "str":
+        return "ok"
+
+    async with (
+        QueueService(
+            QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory", execution_backend="local")
+        ) as default_service,
+        QueueService(
+            QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory", execution_backend="local")
+        ) as bound_service,
+    ):
+        set_default_service(default_service)
+        result = await sample.using(service=bound_service).enqueue()
+        assert await bound_service.get_task(result.id) is not None
+        assert await default_service.get_task(result.id) is None
+
+
+def test_load_task_modules_accepts_arbitrary_sequence(tmp_path: "Any", monkeypatch: "pytest.MonkeyPatch") -> "None":
+    module_name = "seq_loaded_task_mod"
+    (tmp_path / f"{module_name}.py").write_text(
+        "from litestar_queues import task\n\n@task('seq.loaded')\nasync def loaded() -> str:\n    return 'ok'\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    class _ModuleSeq(Sequence[str]):
+        def __init__(self, items: "list[str]") -> "None":
+            self._items = items
+
+        def __getitem__(self, index: "Any") -> "Any":
+            return self._items[index]
+
+        def __len__(self) -> "int":
+            return len(self._items)
+
+    try:
+        assert load_task_modules(_ModuleSeq([module_name])) == 1
+        assert "seq.loaded" in get_task_registry()
+    finally:
+        sys.modules.pop(module_name, None)

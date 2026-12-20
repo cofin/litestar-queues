@@ -55,7 +55,7 @@ def reconcile_stores_sync(
         delegation consistent in one place without committing runner transactions.
     """
     if validate_adapter:
-        _validate_reconcile_adapter(config)
+        _validate_reconcile_adapter(config, queue_settings=_config_queue_settings(config))
     for store in stores:
         store.prepare_schema_sync(driver)
         ddl = store.create_table_statement()
@@ -78,7 +78,7 @@ async def reconcile_stores_async(
         convergence run on the active runner driver without committing.
     """
     if validate_adapter:
-        _validate_reconcile_adapter(config)
+        _validate_reconcile_adapter(config, queue_settings=_config_queue_settings(config))
     for store in stores:
         await store.prepare_schema_async(driver)
         ddl = store.create_table_statement()
@@ -153,7 +153,8 @@ async def reconcile_events_queue_async(driver: "Any", events_store: "Any", backe
 def reconcile(context: "MigrationContext") -> "Awaitable[None] | None":
     """Reconcile all enabled queue tables on ``context.driver`` without committing."""
     config, driver, validated = _validate_context(context)
-    _validate_reconcile_adapter(config)
+    queue_settings = _merged_queue_settings(validated, config)
+    _validate_reconcile_adapter(config, queue_settings=queue_settings)
     stores = _resolve_stores(validated, config)
     if _is_async_driver(validated):
         return reconcile_stores_async(driver, stores, config=config)
@@ -164,10 +165,18 @@ def reconcile(context: "MigrationContext") -> "Awaitable[None] | None":
 def downgrade(context: "MigrationContext") -> "Awaitable[None] | None":
     """Drop all enabled queue tables in reverse order on ``context.driver``."""
     config, driver, validated = _validate_context(context)
-    _validate_reconcile_adapter(config)
+    queue_settings = _merged_queue_settings(validated, config)
+    _validate_reconcile_adapter(config, queue_settings=queue_settings)
     stores = _resolve_stores(validated, config)
     if _is_async_driver(validated):
-        return _downgrade_async(driver, stores)
+
+        async def _run_downgrade() -> "None":
+            for store in reversed(stores):
+                for statement in store.drop_statements():
+                    if statement.strip():
+                        await driver.execute_script(statement)
+
+        return _run_downgrade()
     _downgrade_sync(driver, stores)
     return None
 
@@ -190,7 +199,29 @@ def _validate_context(context: "MigrationContext | None") -> "tuple[Any, Any, Mi
     return config, driver, context
 
 
-def _explicit_queue_store_class(config: "Any") -> "type[SQLSpecQueueStore] | None":
+def _config_queue_settings(config: "Any") -> "Mapping[str, Any] | None":
+    extension_config = getattr(config, "extension_config", None)
+    if not isinstance(extension_config, Mapping):
+        return None
+    raw_settings = extension_config.get(QUEUE_EXTENSION_NAME)
+    return raw_settings if isinstance(raw_settings, Mapping) else None
+
+
+def _merged_queue_settings(context: "MigrationContext", config: "Any") -> "dict[str, Any]":
+    config_ext = getattr(config, "extension_config", None) or {}
+    return {
+        **dict(config_ext.get(QUEUE_EXTENSION_NAME, {}) or {}),
+        **dict(getattr(context, "extension_config", None) or {}),
+    }
+
+
+def _explicit_queue_store_class(
+    config: "Any", queue_settings: "Mapping[str, Any] | None" = None
+) -> "type[SQLSpecQueueStore] | None":
+    if queue_settings is not None:
+        settings_store = queue_settings.get("queue_store_class")
+        if isinstance(settings_store, type) and issubclass(settings_store, SQLSpecQueueStore):
+            return settings_store
     if config is None:
         return None
     explicit_store = getattr(config, "queue_store_class", None)
@@ -201,13 +232,13 @@ def _explicit_queue_store_class(config: "Any") -> "type[SQLSpecQueueStore] | Non
     return None
 
 
-def _validate_reconcile_adapter(config: "Any") -> "None":
+def _validate_reconcile_adapter(config: "Any", *, queue_settings: "Mapping[str, Any] | None" = None) -> "None":
     if config is not None:
         try:
             validate_queue_sqlspec_config(config)
         except QueueConfigurationError as exc:
             raise MigrationError(str(exc)) from exc
-    if _explicit_queue_store_class(config) is not None:
+    if _explicit_queue_store_class(config, queue_settings) is not None:
         return
     adapter = _adapter_name(config)
     if adapter in _UNSUPPORTED_RECONCILE_ADAPTERS:
@@ -225,11 +256,7 @@ def _validate_reconcile_adapter(config: "Any") -> "None":
 
 def _resolve_stores(context: "MigrationContext", config: "Any") -> "list[SQLSpecQueueStore]":
     try:
-        config_ext = getattr(config, "extension_config", None) or {}
-        queue_settings: dict[str, Any] = {
-            **dict(config_ext.get(QUEUE_EXTENSION_NAME, {}) or {}),
-            **dict(getattr(context, "extension_config", None) or {}),
-        }
+        queue_settings = _merged_queue_settings(context, config)
         raw_queue_table = queue_settings.get("queue_table_name", DEFAULT_TABLE_NAME)
         queue_table_name = validate_table_name(str(DEFAULT_TABLE_NAME if raw_queue_table is None else raw_queue_table))
         stores: list[SQLSpecQueueStore] = [
@@ -239,6 +266,8 @@ def _resolve_stores(context: "MigrationContext", config: "Any") -> "list[SQLSpec
                 column_map=queue_settings.get("column_map"),
                 manage_schema=True,
                 terminal_ttl=queue_settings.get("terminal_ttl"),
+                native_uuid_id=queue_settings.get("native_uuid_id", False),
+                queue_store_class=queue_settings.get("queue_store_class"),
             )
         ]
         if bool(queue_settings.get("event_history_enabled")):
@@ -264,6 +293,7 @@ def _resolve_stores(context: "MigrationContext", config: "Any") -> "list[SQLSpec
                     queue_table_name=queue_table_name,
                     maintenance_table_name=maintenance_table_name,
                     manage_schema=True,
+                    queue_store_class=queue_settings.get("queue_store_class"),
                 )
             )
         configured_reservation = queue_settings.get("task_reservation_table_name")
@@ -422,10 +452,3 @@ def _downgrade_sync(driver: "Any", stores: "Sequence[SQLSpecQueueStore]") -> "No
         for statement in store.drop_statements():
             if statement.strip():
                 driver.execute_script(statement)
-
-
-async def _downgrade_async(driver: "Any", stores: "Sequence[SQLSpecQueueStore]") -> "None":
-    for store in reversed(stores):
-        for statement in store.drop_statements():
-            if statement.strip():
-                await driver.execute_script(statement)

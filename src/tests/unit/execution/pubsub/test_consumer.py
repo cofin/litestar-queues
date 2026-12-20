@@ -129,3 +129,108 @@ async def test_cancelled_delivery_is_nacked(monkeypatch: "pytest.MonkeyPatch") -
     nack = await _next_control_request(requests)
     assert list(nack.modify_deadline_ack_ids) == [delivery.ack_id]
     assert list(nack.modify_deadline_seconds) == [0]
+
+
+async def test_delivery_metric_includes_pubsub_backend_label() -> "None":
+    recorded: "list[tuple[str, dict[str, str]]]" = []
+
+    class RecordingRuntime:
+        def record_counter(self, name: "str", *, attributes: "dict[str, str]") -> "None":
+            recorded.append((name, attributes))
+
+    execution_config = PubSubExecutionConfig(project_id="project", topic_id="tasks", subscription_id="workers")
+    backend = PubSubExecutionBackend(execution_config=execution_config)
+    service = SimpleNamespace(observability_runtime=RecordingRuntime())
+
+    backend._record_delivery_metric(service, "acked")  # type: ignore[arg-type]
+
+    assert recorded == [
+        ("litestar_queues.execution.delivery", {"queue.execution.backend": "pubsub", "queue.delivery.outcome": "acked"})
+    ]
+
+
+@pytest.mark.parametrize("stream_error", [None, RuntimeError("stream broke")])
+async def test_run_consumer_closes_request_stream_on_exit(stream_error: "Exception | None") -> "None":
+    captured: "list[_StreamingPullRequests]" = []
+
+    class FakeResponses:
+        def __aiter__(self) -> "FakeResponses":
+            return self
+
+        async def __anext__(self) -> "Any":
+            if stream_error is not None:
+                raise stream_error
+            raise StopAsyncIteration
+
+    class FakeSubscriber:
+        async def streaming_pull(self, *, requests: "Any") -> "FakeResponses":
+            captured.append(requests)
+            return FakeResponses()
+
+    execution_config = PubSubExecutionConfig(project_id="project", topic_id="tasks", subscription_id="workers")
+    backend = PubSubExecutionBackend(execution_config=execution_config, subscriber=FakeSubscriber())
+    if stream_error is None:
+        await backend.run_consumer(SimpleNamespace(), max_concurrency=1, drain_timeout=0)  # type: ignore[arg-type]
+    else:
+        with pytest.raises(RuntimeError, match="stream broke"):
+            await backend.run_consumer(SimpleNamespace(), max_concurrency=1, drain_timeout=0)  # type: ignore[arg-type]
+
+    assert len(captured) == 1
+    assert captured[0]._queue.get_nowait() is None
+
+
+async def test_drain_tasks_handles_second_cancellation(caplog: "pytest.LogCaptureFixture") -> "None":
+    execution_config = PubSubExecutionConfig(project_id="project", topic_id="tasks", subscription_id="workers")
+    backend = PubSubExecutionBackend(execution_config=execution_config)
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def worker() -> "None":
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    task = asyncio.create_task(worker())
+    await started.wait()
+    drain_task = asyncio.create_task(backend._drain_tasks({task}, 5.0))
+    await asyncio.sleep(0)
+    drain_task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await drain_task
+    assert cancelled.is_set()
+
+    async def boom() -> "None":
+        msg = "consumer boom"
+        raise RuntimeError(msg)
+
+    failing = asyncio.create_task(boom())
+    running: "set[asyncio.Task[None]]" = {failing}
+    await asyncio.gather(failing, return_exceptions=True)
+    with caplog.at_level("ERROR"):
+        backend._consumer_task_done(running, failing)
+
+    assert running == set()
+    assert "pubsub delivery processing failed" in caplog.text
+
+
+async def test_run_consumer_closes_request_stream_when_streaming_pull_raises() -> "None":
+    captured: "list[_StreamingPullRequests]" = []
+
+    class FailingSubscriber:
+        async def streaming_pull(self, *, requests: "_StreamingPullRequests") -> "Any":
+            captured.append(requests)
+            msg = "pull setup failed"
+            raise RuntimeError(msg)
+
+    execution_config = PubSubExecutionConfig(project_id="project", topic_id="tasks", subscription_id="workers")
+    backend = PubSubExecutionBackend(execution_config=execution_config, subscriber=FailingSubscriber())  # type: ignore[arg-type]
+
+    with pytest.raises(RuntimeError, match="pull setup failed"):
+        await backend.run_consumer(SimpleNamespace(), max_concurrency=1, drain_timeout=0)  # type: ignore[arg-type]
+
+    assert len(captured) == 1
+    assert captured[0]._queue.get_nowait() is None

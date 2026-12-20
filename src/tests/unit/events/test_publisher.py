@@ -72,7 +72,7 @@ async def test_publisher_isolates_the_entire_accepted_envelope() -> "None":
 @pytest.mark.parametrize("strict", [False, True])
 async def test_publisher_copy_failure_rejects_before_live_admission(strict: "bool") -> "None":
     class Uncopyable:
-        def __deepcopy__(self, memo: "dict") -> "None":
+        def __deepcopy__(self, memo: "dict[int, object]") -> "None":
             message = "cannot snapshot event"
             raise ValueError(message)
 
@@ -209,6 +209,27 @@ async def test_terminal_direct_publish_also_flushes() -> "None":
     await publisher.publish(QueueEvent(type="task.stale_failed", scope="task", task_id="task-a"))
 
     assert [event.type for event in sink.events] == ["task.progress", "task.stale_failed"]
+
+
+async def test_task_expired_is_terminal_and_lifecycle() -> "None":
+    sink = InMemoryQueueEventSink()
+    publisher = QueueEventPublisher(sink, buffer_config=EventBufferConfig(batch_size=10), publish_global_lifecycle=True)
+
+    await publisher.publish(QueueEvent(type="task.progress", scope="task", task_id="task-a"))
+    await publisher.publish(QueueEvent(type="task.expired", scope="task", task_id="task-a"))
+
+    assert [event.type for event in sink.events] == ["task.progress", "task.expired"]
+    assert [event.type for event in sink.events_for(QueueChannels.global_channel())] == ["task.expired"]
+
+
+async def test_noop_sink_without_history_skips_deepcopy() -> "None":
+    class Uncopyable:
+        def __deepcopy__(self, memo: "dict[int, object]") -> "None":
+            msg = "should not deepcopy"
+            raise AssertionError(msg)
+
+    publisher = QueueEventPublisher(NoopQueueEventSink(), buffer_config=EventBufferConfig(batch_size=10))
+    await publisher.publish(QueueEvent(type="task.log", scope="task", payload={"value": Uncopyable()}))
 
 
 async def test_strict_event_log_failure_prevents_buffering() -> "None":

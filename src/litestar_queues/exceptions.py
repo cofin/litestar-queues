@@ -1,6 +1,6 @@
 """Exceptions, warnings, and failure control-flow helpers for litestar-queues."""
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NoReturn
 
 if TYPE_CHECKING:
     from uuid import UUID
@@ -108,7 +108,7 @@ class JobCancelledError(QueueError):
     """Raised by a task to cooperatively mark itself cancelled."""
 
 
-def non_retryable(message: "str") -> "None":
+def non_retryable(message: "str") -> "NoReturn":
     """Raise a non-retryable task failure.
 
     Raises:
@@ -117,7 +117,7 @@ def non_retryable(message: "str") -> "None":
     raise NonRetryableError(message)
 
 
-def job_cancelled(message: "str" = "Task cancelled") -> "None":
+def job_cancelled(message: "str" = "Task cancelled") -> "NoReturn":
     """Raise a cooperative task cancellation.
 
     Raises:

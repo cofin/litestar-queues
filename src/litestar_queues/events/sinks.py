@@ -53,6 +53,17 @@ def _select_lifecycle_error(errors: "Sequence[BaseException]") -> "BaseException
     return errors[0] if errors else None
 
 
+def _raise_lifecycle_errors(errors: "Sequence[BaseException]", log: "logging.Logger", message: "str") -> "None":
+    """Log secondary lifecycle failures and raise the highest-priority error."""
+    selected = _select_lifecycle_error(errors)
+    if selected is None:
+        return
+    for secondary in errors:
+        if secondary is not selected:
+            log.warning(message, exc_info=(type(secondary), secondary, secondary.__traceback__))
+    raise selected
+
+
 class QueueEventSink(Protocol):
     """Transport boundary for queue event delivery."""
 

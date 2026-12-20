@@ -3,10 +3,19 @@ from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from functools import partial
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Annotated, Any, Literal, NewType, cast
+from typing import TYPE_CHECKING, Annotated, Any, ForwardRef, Literal, NewType, cast
 
 import pytest
-from dishka import AsyncContainer, FromComponent, FromDishka, Provider, Scope, make_async_container, provide
+from dishka import (
+    AsyncContainer,
+    FromComponent,
+    FromDishka,
+    Provider,
+    Scope,
+    from_context,
+    make_async_container,
+    provide,
+)
 from dishka.integrations.litestar import inject, setup_dishka
 from litestar import Litestar, get
 from litestar.datastructures import State
@@ -22,11 +31,10 @@ from litestar_queues.integrations.dishka import (
     get_current_app_container,
     get_current_task_container,
 )
+from litestar_queues.models import QueuedTaskRecord
 from litestar_queues.worker import Worker
 
 if TYPE_CHECKING:
-    from litestar_queues.models import QueuedTaskRecord
-
     _Payload = str
 
 pytestmark = pytest.mark.anyio
@@ -701,3 +709,82 @@ async def test_dishka_bind_app_state_preserves_explicit_and_factory_containers()
     finally:
         await explicit.close()
         await auto.close()
+
+
+async def test_dishka_explicit_bind_of_same_container_clears_auto_bound_marker() -> None:
+    container = make_async_container(_Resources())
+    provider = DishkaTaskDependencyProvider()
+    try:
+        assert provider.bind_app_state(State({"dishka_container": container})) is True
+        provider.bind(container)
+        provider.unbind_app_state()
+        assert provider._bound_container is container
+        assert provider._auto_bound_container is None
+    finally:
+        await container.close()
+
+
+async def test_dishka_deferred_unbind_runs_when_last_service_closes() -> None:
+    container = make_async_container(_Resources())
+    provider = DishkaTaskDependencyProvider()
+    try:
+        assert provider.bind_app_state(State({"dishka_container": container})) is True
+        provider.open()
+        provider.unbind_app_state()
+        assert provider._bound_container is container
+        assert provider._pending_unbind is True
+
+        await provider.close()
+        assert cast("Any", provider)._bound_container is None
+        assert cast("Any", provider)._auto_bound_container is None
+        assert cast("Any", provider)._pending_unbind is False
+    finally:
+        await container.close()
+
+
+def test_dishka_annotated_metadata_string_is_not_a_forward_ref() -> None:
+    assert DishkaTaskDependencyProvider._contains_forward_ref(Annotated[int, "metadata"]) is False
+    assert DishkaTaskDependencyProvider._contains_forward_ref(Annotated[ForwardRef("MissingType"), "metadata"]) is True
+
+
+async def test_dishka_rebind_same_container_clears_pending_unbind() -> None:
+    container = make_async_container(_Resources())
+    provider = DishkaTaskDependencyProvider()
+    try:
+        state = State({"dishka_container": container})
+        assert provider.bind_app_state(state) is True
+        provider.open()
+        provider.unbind_app_state()
+        assert provider._pending_unbind is True
+
+        assert provider.bind_app_state(state) is True
+        assert cast("Any", provider)._pending_unbind is False
+        await provider.close()
+        assert provider._bound_container is container
+    finally:
+        await container.close()
+
+
+async def test_dishka_passes_record_and_context_in_attempt_container_context() -> None:
+    class _ContextProvider(Provider):
+        record = from_context(provides=QueuedTaskRecord, scope=Scope.REQUEST)
+        exec_context = from_context(provides=TaskExecutionContext, scope=Scope.REQUEST)
+
+    @task("dishka.context-injection")
+    async def run(
+        *, record: FromDishka[QueuedTaskRecord], exec_context: FromDishka[TaskExecutionContext]
+    ) -> tuple[str, str]:
+        return (str(record.id), exec_context.task_id)
+
+    config = QueueConfig(
+        queue_backend="memory",
+        execution_backend="immediate",
+        worker=WorkerConfig(placement="external"),
+        task_dependency_provider=DishkaTaskDependencyProvider(
+            container_factory=lambda: make_async_container(_ContextProvider())
+        ),
+    )
+    async with QueueService(config) as service:
+        result = await service.enqueue(run)
+        assert result.status == "completed", result.error
+        assert result.result == (str(result.id), str(result.id))

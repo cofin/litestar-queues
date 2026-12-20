@@ -118,13 +118,12 @@ async def test_valkey_duplicate_preserves_first_record(valkey_backend: "ValkeyQu
     await _assert_duplicate_preserves_first_record(valkey_backend)
 
 
-@pytest.mark.parametrize("pipeline", [False, True])
 async def test_valkey_partial_history_replay(
-    valkey_backend: "ValkeyQueueBackend", monkeypatch: pytest.MonkeyPatch, pipeline: bool
+    valkey_backend: "ValkeyQueueBackend", monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from tests.integration.backends.redis.test_event_log import _assert_partial_history_replay
 
-    await _assert_partial_history_replay(valkey_backend, monkeypatch, pipeline)
+    await _assert_partial_history_replay(valkey_backend, monkeypatch)
 
 
 @pytest.mark.parametrize("conflict", [False, True])
@@ -147,7 +146,7 @@ async def test_valkey_returned_pipeline_error_retains_history(
 ) -> None:
     from tests.integration.backends.redis.test_event_log import _assert_partial_history_replay
 
-    await _assert_partial_history_replay(valkey_backend, monkeypatch, True, returned_errors=True)
+    await _assert_partial_history_replay(valkey_backend, monkeypatch, returned_errors=True)
 
 
 async def test_valkey_conflicting_replay_repairs_stored_indices(valkey_backend: "ValkeyQueueBackend") -> None:

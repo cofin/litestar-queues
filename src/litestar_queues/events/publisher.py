@@ -1,6 +1,7 @@
 """Queue event publisher."""
 
 import logging
+import math
 import time
 from copy import deepcopy
 from dataclasses import dataclass
@@ -21,6 +22,28 @@ if TYPE_CHECKING:
 __all__ = ("EventBufferConfig", "QueueEventPublisher")
 
 
+_LIFECYCLE_EVENT_TYPES = frozenset({
+    "task.started",
+    "task.completed",
+    "task.failed",
+    "task.cancelled",
+    "task.interrupted",
+    "task.expired",
+    "task.claim_lost",
+    "task.stale_failed",
+})
+_TERMINAL_EVENT_TYPES = frozenset({
+    "task.completed",
+    "task.failed",
+    "task.cancelled",
+    "task.interrupted",
+    "task.expired",
+    "task.claim_lost",
+    "task.stale_failed",
+})
+_VALID_OVERFLOW_POLICIES = frozenset({"drop_oldest", "drop_newest", "block", "error"})
+
+
 class _QueueEventHistoryWriter(Protocol):
     async def publish_event_after_commit(
         self, event: "QueueEvent", *, release: "Callable[[], Awaitable[None]]", barrier: "bool" = False
@@ -35,25 +58,6 @@ class _QueueEventHistoryWriter(Protocol):
 class _QueueEventBatchSink(QueueEventSink, Protocol):
     async def publish_many(self, batch: "Sequence[tuple[QueueEvent, Sequence[str]]]") -> "None":
         """Publish a batch of events to their requested channels."""
-
-
-_LIFECYCLE_EVENT_TYPES = frozenset({
-    "task.started",
-    "task.completed",
-    "task.failed",
-    "task.cancelled",
-    "task.interrupted",
-    "task.claim_lost",
-    "task.stale_failed",
-})
-_TERMINAL_EVENT_TYPES = frozenset({
-    "task.completed",
-    "task.failed",
-    "task.cancelled",
-    "task.interrupted",
-    "task.claim_lost",
-    "task.stale_failed",
-})
 
 
 @dataclass(slots=True)
@@ -74,14 +78,22 @@ class EventBufferConfig:
 
     def __post_init__(self) -> "None":
         """Validate buffering bounds."""
-        if self.batch_size <= 0:
-            msg = "EventBufferConfig.batch_size must be greater than 0."
+        if isinstance(self.batch_size, bool) or not isinstance(self.batch_size, int) or self.batch_size <= 0:
+            msg = "EventBufferConfig.batch_size must be a positive integer."
             raise QueueConfigurationError(msg)
-        if self.flush_interval <= 0:
-            msg = "EventBufferConfig.flush_interval must be greater than 0."
+        if (
+            isinstance(self.flush_interval, bool)
+            or not isinstance(self.flush_interval, (int, float))
+            or not math.isfinite(self.flush_interval)
+            or self.flush_interval <= 0
+        ):
+            msg = "EventBufferConfig.flush_interval must be finite and greater than 0."
             raise QueueConfigurationError(msg)
-        if self.max_pending <= 0:
-            msg = "EventBufferConfig.max_pending must be greater than 0."
+        if isinstance(self.max_pending, bool) or not isinstance(self.max_pending, int) or self.max_pending <= 0:
+            msg = "EventBufferConfig.max_pending must be a positive integer."
+            raise QueueConfigurationError(msg)
+        if self.overflow not in _VALID_OVERFLOW_POLICIES:
+            msg = "EventBufferConfig.overflow must be one of 'drop_oldest', 'drop_newest', 'block', or 'error'."
             raise QueueConfigurationError(msg)
 
 
@@ -91,10 +103,12 @@ class QueueEventPublisher:
     __slots__ = (
         "_buffer",
         "_event_log",
+        "_is_noop_sink",
         "_live_failure_signature",
         "_logger",
         "_namespace",
         "_observability_runtime",
+        "_publish_many_fn",
         "_sink",
         "_transport",
         "publish_global_lifecycle",
@@ -122,6 +136,10 @@ class QueueEventPublisher:
         )
         self._logger = logging.getLogger(self._namespace.logger("events", "publisher"))
         self._sink = sink or NoopQueueEventSink()
+        self._is_noop_sink = type(self._sink) is NoopQueueEventSink
+        self._publish_many_fn: "Callable[[Sequence[tuple[QueueEvent, Sequence[str]]]], Awaitable[None]] | None" = (
+            self._sink.publish_many if isinstance(self._sink, _QueueEventBatchSink) else None
+        )
         self._observability_runtime = observability_runtime
         self._transport = transport or _event_transport(self._sink)
         self._validate_event_log(event_log)
@@ -160,6 +178,8 @@ class QueueEventPublisher:
         self, event: "QueueEvent", *, channels: "Sequence[str] | None" = None, immediate: "bool" = False
     ) -> "None":
         """Publish an event to canonical and explicitly supplied channels."""
+        if self._is_noop_sink and self._event_log is None:
+            return
         snapshot = deepcopy(event)
         resolved_channels = self.resolve_channels(snapshot, channels=channels)
         barrier = immediate or snapshot.type in _TERMINAL_EVENT_TYPES
@@ -193,15 +213,6 @@ class QueueEventPublisher:
         else:
             await self._event_log.publish_event_after_commit(snapshot, release=retained_release, barrier=barrier)
 
-    @staticmethod
-    def _validate_event_log(event_log: "_QueueEventHistoryWriter | None") -> None:
-        if event_log is not None and (
-            not callable(getattr(event_log, "publish_event_after_commit", None))
-            or not callable(getattr(event_log, "aclose", None))
-        ):
-            message = "Queue event history providers must implement publish_event_after_commit() and aclose()."
-            raise QueueConfigurationError(message)
-
     async def flush_buffer(self) -> "None":
         """Flush all buffered live events."""
         if self._buffer is not None:
@@ -216,6 +227,36 @@ class QueueEventPublisher:
         """Stop and drain the live event buffer."""
         if self._buffer is not None:
             await self._buffer.stop()
+
+    def resolve_channels(self, event: "QueueEvent", *, channels: "Sequence[str] | None" = None) -> "tuple[str, ...]":
+        """Return canonical publish channels for an event plus explicit extras."""
+        resolved: "list[str]" = []
+        if self.publish_task_channel and event.task_id is not None:
+            resolved.append(QueueChannels.task(event.task_id, namespace=self._namespace))
+        if event.scope == "queue" and event.scope_key is not None:
+            resolved.append(QueueChannels.queue(event.scope_key, namespace=self._namespace))
+        if self.publish_queue_channel and event.queue is not None:
+            resolved.append(QueueChannels.queue(event.queue, namespace=self._namespace))
+        if event.scope == "worker" and event.worker_id is not None:
+            resolved.append(QueueChannels.worker(event.worker_id, namespace=self._namespace))
+        if event.scope == "global":
+            resolved.append(QueueChannels.global_channel(namespace=self._namespace))
+        if event.scope == "custom" and event.scope_key is not None:
+            resolved.append(QueueChannels.custom(event.scope_key, namespace=self._namespace))
+        if self.publish_global_lifecycle and event.type in _LIFECYCLE_EVENT_TYPES:
+            resolved.append(QueueChannels.global_channel(namespace=self._namespace))
+        if channels:
+            resolved.extend(channels)
+        return _dedupe(resolved or [QueueChannels.global_channel(namespace=self._namespace)])
+
+    @staticmethod
+    def _validate_event_log(event_log: "_QueueEventHistoryWriter | None") -> None:
+        if event_log is not None and (
+            not callable(getattr(event_log, "publish_event_after_commit", None))
+            or not callable(getattr(event_log, "aclose", None))
+        ):
+            message = "Queue event history providers must implement publish_event_after_commit() and aclose()."
+            raise QueueConfigurationError(message)
 
     async def _deliver_live(self, event: "QueueEvent", channels: "Sequence[str]") -> "None":
         try:
@@ -233,8 +274,8 @@ class QueueEventPublisher:
         started_at = time.perf_counter()
         outcome = "success"
         try:
-            if isinstance(self._sink, _QueueEventBatchSink):
-                await self._sink.publish_many(batch)
+            if self._publish_many_fn is not None:
+                await self._publish_many_fn(batch)
             else:
                 await default_publish_many(self._sink, batch)
         except Exception as exc:
@@ -270,27 +311,6 @@ class QueueEventPublisher:
             return
         self._live_failure_signature = signature
         self._logger.warning("Queue event batch publish failed", exc_info=exc, extra={"queue_event_count": count})
-
-    def resolve_channels(self, event: "QueueEvent", *, channels: "Sequence[str] | None" = None) -> "tuple[str, ...]":
-        """Return canonical publish channels for an event plus explicit extras."""
-        resolved: "list[str]" = []
-        if self.publish_task_channel and event.task_id is not None:
-            resolved.append(QueueChannels.task(event.task_id, namespace=self._namespace))
-        if event.scope == "queue" and event.scope_key is not None:
-            resolved.append(QueueChannels.queue(event.scope_key, namespace=self._namespace))
-        if self.publish_queue_channel and event.queue is not None:
-            resolved.append(QueueChannels.queue(event.queue, namespace=self._namespace))
-        if event.scope == "worker" and event.worker_id is not None:
-            resolved.append(QueueChannels.worker(event.worker_id, namespace=self._namespace))
-        if event.scope == "global":
-            resolved.append(QueueChannels.global_channel(namespace=self._namespace))
-        if event.scope == "custom" and event.scope_key is not None:
-            resolved.append(QueueChannels.custom(event.scope_key, namespace=self._namespace))
-        if self.publish_global_lifecycle and event.type in _LIFECYCLE_EVENT_TYPES:
-            resolved.append(QueueChannels.global_channel(namespace=self._namespace))
-        if channels:
-            resolved.extend(channels)
-        return _dedupe(resolved or [QueueChannels.global_channel(namespace=self._namespace)])
 
 
 def _dedupe(channels: "Sequence[str]") -> "tuple[str, ...]":

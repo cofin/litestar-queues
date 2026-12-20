@@ -1,6 +1,6 @@
 # Testing Queue Events
 
-Testing event emission and realtime stream routes requires deterministic, synchronous delivery without background buffer timers or flakiness.
+Testing event emission and realtime stream routes works best with synchronous delivery and no background buffer timers.
 
 ## Runnable Example
 
@@ -8,7 +8,7 @@ Testing event emission and realtime stream routes requires deterministic, synchr
 --8<-- "docs/examples/events/testing_events.py"
 ```
 
-## Deterministic Unit Testing Recipe
+## Synchronous Unit Testing Setup
 
 Combine four settings in unit tests to capture every task and lifecycle event synchronously in memory:
 

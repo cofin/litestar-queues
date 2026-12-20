@@ -25,6 +25,7 @@ from litestar_queues.execution.base import (
     BaseExecutionBackend,
     DispatchRepairResult,
     ExecutionCancelResult,
+    _close_owned_client,
     _queue_metric_attributes,
     _queue_observability_attributes,
 )
@@ -120,7 +121,7 @@ _REPAIR_PRESENT = "present"
 class CloudTasksExecutionBackend(BaseExecutionBackend):
     """Execution backend that hands persisted records to Google Cloud Tasks."""
 
-    __slots__ = ("_execution_config", "_owns_client", "client")
+    __slots__ = ("_execution_config", "_owns_client", "_resolved_execution_config", "client")
 
     def __init__(
         self,
@@ -132,6 +133,7 @@ class CloudTasksExecutionBackend(BaseExecutionBackend):
         """Initialize the Cloud Tasks execution backend."""
         super().__init__(config=config)
         self._execution_config = execution_config
+        self._resolved_execution_config: "CloudTasksExecutionConfig | None" = None
         self.client = client
         self._owns_client = False
 
@@ -153,9 +155,14 @@ class CloudTasksExecutionBackend(BaseExecutionBackend):
     @property
     def execution_config(self) -> "CloudTasksExecutionConfig":
         """Resolved Cloud Tasks execution config."""
-        if self._execution_config is not None:
-            return self._execution_config.resolve(self.config.names if self.config is not None else None)
-        return _execution_config_from_queue_config(self.config)
+        if self._resolved_execution_config is None:
+            if self._execution_config is not None:
+                self._resolved_execution_config = self._execution_config.resolve(
+                    self.config.names if self.config is not None else None
+                )
+            else:
+                self._resolved_execution_config = _execution_config_from_queue_config(self.config)
+        return self._resolved_execution_config
 
     async def schedule(self, service: "QueueService", record: "QueuedTaskRecord") -> "str | None":
         """Create the Cloud Tasks delivery for an already-persisted record.
@@ -193,6 +200,20 @@ class CloudTasksExecutionBackend(BaseExecutionBackend):
                 commit.
         """
         return await self._schedule_record(service, record, allow_any_backend=True)
+
+    async def repair_deferred_wakeup(
+        self, service: "QueueService", record: "QueuedTaskRecord"
+    ) -> 'Literal["changed", "failed", "unchanged"]':
+        """Verify or recreate a deferred Cloud Tasks wakeup delivery for another backend's record.
+
+        Returns:
+            ``'changed'``, ``'failed'``, or ``'unchanged'``.
+        """
+        return await self._repair_one(service, record, self.execution_config, allow_any_backend=True)
+
+    async def delivery_exists(self, task_name: "str") -> "bool":
+        """Return whether Cloud Tasks currently holds the named delivery."""
+        return await self._delivery_exists(task_name, self.execution_config)
 
     async def _schedule_record(
         self, service: "QueueService", record: "QueuedTaskRecord", *, allow_any_backend: "bool"
@@ -253,13 +274,21 @@ class CloudTasksExecutionBackend(BaseExecutionBackend):
         _validate_schedulable(current, allow_any_backend=allow_any_backend)
 
         task_name = current.execution_ref
+        had_client = self.client is not None
         if task_name is None or not _is_current_delivery_name(task_name, config, current):
-            task_name = await self._reserve_delivery_name(service, current, config, allow_any_backend=allow_any_backend)
-            if task_name is None:
+            reserved = await self._reserve_delivery_name(service, current, config, allow_any_backend=allow_any_backend)
+            if reserved is None:
                 _record_outcome(service, current, _SCHEDULE, _DISPATCH_SKIPPED)
                 return None
+            current, task_name = reserved
         return await self._create_delivery(
-            service, current, config, task_name, operation=_SCHEDULE, allow_any_backend=allow_any_backend
+            service,
+            current,
+            config,
+            task_name,
+            operation=_SCHEDULE,
+            allow_any_backend=allow_any_backend,
+            recheck_before_create=not had_client,
         )
 
     async def repair(self, service: "QueueService", *, limit: "int") -> "DispatchRepairResult":
@@ -311,13 +340,20 @@ class CloudTasksExecutionBackend(BaseExecutionBackend):
 
         An injected client belongs to whoever built it and is left untouched.
         """
-        if self.client is not None and self._owns_client:
-            await self.client.close()
+        if self._owns_client:
+            client = self.client
             self.client = None
             self._owns_client = False
+            if client is not None:
+                await _close_owned_client(client)
 
     async def _repair_one(
-        self, service: "QueueService", record: "QueuedTaskRecord", config: "CloudTasksExecutionConfig"
+        self,
+        service: "QueueService",
+        record: "QueuedTaskRecord",
+        config: "CloudTasksExecutionConfig",
+        *,
+        allow_any_backend: "bool" = False,
     ) -> "_RepairOutcome":
         """Re-deliver one candidate when Cloud Tasks no longer holds its delivery.
 
@@ -329,19 +365,31 @@ class CloudTasksExecutionBackend(BaseExecutionBackend):
             One exclusive outcome, including failures before provider creation.
         """
         snapshot = replace(record)
+        expected_backend = snapshot.execution_backend if allow_any_backend else _BACKEND_NAME
         try:
             current = await service.get_queue_backend().get_task(snapshot.id)
-            if current is None or not _same_attempt(current, snapshot, snapshot.execution_ref):
+            if current is None or not _same_attempt(
+                current, snapshot, snapshot.execution_ref, expected_backend=expected_backend
+            ):
                 return "unchanged"
             current = replace(current)
-            _validate_schedulable(current)
+            _validate_schedulable(current, allow_any_backend=allow_any_backend)
             if current.execution_ref is not None and await self._delivery_exists(current.execution_ref, config):
                 _record_outcome(service, current, _REPAIR, _REPAIR_PRESENT)
                 return "unchanged"
-            task_name = await self._reserve_delivery_name(service, current, config)
-            if task_name is None:
+            reserved = await self._reserve_delivery_name(service, current, config, allow_any_backend=allow_any_backend)
+            if reserved is None:
                 return "unchanged"
-            delivery = await self._create_delivery(service, current, config, task_name, operation=_REPAIR)
+            current, task_name = reserved
+            delivery = await self._create_delivery(
+                service,
+                current,
+                config,
+                task_name,
+                operation=_REPAIR,
+                allow_any_backend=allow_any_backend,
+                recheck_before_create=True,
+            )
         except QueueDispatchError:
             return "failed"
         except Exception as exc:  # noqa: BLE001 - one broken candidate must not end the pass.
@@ -404,11 +452,12 @@ class CloudTasksExecutionBackend(BaseExecutionBackend):
         config: "CloudTasksExecutionConfig",
         *,
         allow_any_backend: "bool" = False,
-    ) -> "str | None":
+    ) -> "tuple[QueuedTaskRecord, str] | None":
         """Assign a fresh delivery name and persist it before anything is created.
 
         Returns:
-            The reserved name, or ``None`` when the record no longer exists.
+            The stored record paired with its reserved name, or ``None`` when
+            the record no longer exists or lost ownership.
         """
         snapshot = replace(record)
         task_name = _delivery_name(config, snapshot)
@@ -426,7 +475,7 @@ class CloudTasksExecutionBackend(BaseExecutionBackend):
         if not _same_attempt(stored, snapshot, task_name, expected_backend=expected_backend):
             return None
         _validate_schedulable(stored, allow_any_backend=allow_any_backend)
-        return task_name
+        return stored, task_name
 
     async def _create_delivery(
         self,
@@ -437,14 +486,16 @@ class CloudTasksExecutionBackend(BaseExecutionBackend):
         *,
         operation: "_DeliveryOperation",
         allow_any_backend: "bool" = False,
+        recheck_before_create: "bool" = True,
     ) -> "str | None":
         """Create the named delivery on the queue.
 
-        Ownership is checked just before the RPC, but cancellation or a claim
-        can still race with provider creation. The wire carries only task_id:
-        atomic consumer claims reject terminal, expired, or already-running
-        work; an old delivery can wake a later due attempt. This is neither a
-        cross-provider transaction nor an exactly-once transport guarantee.
+        Ownership is checked just before the RPC when requested, though
+        cancellation or a claim can still race with provider creation. The wire
+        carries only task_id: atomic consumer claims reject terminal, expired,
+        or already-running work; an old delivery can wake a later due attempt.
+        This is neither a cross-provider transaction nor an exactly-once
+        transport guarantee.
 
         Returns:
             The delivery's full resource name, or None after ownership is lost.
@@ -457,11 +508,17 @@ class CloudTasksExecutionBackend(BaseExecutionBackend):
         expected_backend = snapshot.execution_backend if allow_any_backend else _BACKEND_NAME
         try:
             client = await self._get_client()
-            current = await service.get_queue_backend().get_task(snapshot.id)
-            if current is None or not _same_attempt(current, snapshot, task_name, expected_backend=expected_backend):
+            current = snapshot
+            if recheck_before_create:
+                reloaded = await service.get_queue_backend().get_task(snapshot.id)
+                if reloaded is None or not _same_attempt(
+                    reloaded, snapshot, task_name, expected_backend=expected_backend
+                ):
+                    return None
+                current = replace(reloaded)
+                _validate_schedulable(current, allow_any_backend=allow_any_backend)
+            elif not _same_attempt(snapshot, snapshot, task_name, expected_backend=expected_backend):
                 return None
-            current = replace(current)
-            _validate_schedulable(current, allow_any_backend=allow_any_backend)
             await client.create_task(
                 request=_create_task_request(config, current, task_name), timeout=config.api_timeout
             )

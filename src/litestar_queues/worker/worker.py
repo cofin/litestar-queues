@@ -102,9 +102,7 @@ class Worker:
         "_service",
         "_stale_after",
         "_stale_check_interval",
-        "_started_event",
         "_startup_completion",
-        "_startup_error",
         "_stop_event",
         "_terminal_check_interval",
         "_terminal_retention",
@@ -167,8 +165,6 @@ class Worker:
         self._stop_event = asyncio.Event()
         self._completion_event = asyncio.Event()
         self._startup_completion: "asyncio.Future[BaseException | None] | None" = None
-        self._started_event = asyncio.Event()
-        self._startup_error: "BaseException | None" = None
         self._is_running = False
         self._last_reconcile_at = -float("inf")
         self._last_expiry_check_at = -float("inf")
@@ -207,17 +203,7 @@ class Worker:
         if startup_completion is None or startup_completion.done():
             startup_completion = asyncio.get_running_loop().create_future()
             self._startup_completion = startup_completion
-        self._started_event.clear()
-        self._startup_error = None
         return startup_completion
-
-    def _complete_startup(
-        self, startup_completion: "asyncio.Future[BaseException | None]", startup_error: "BaseException | None"
-    ) -> "None":
-        """Publish one startup generation's immutable outcome to its waiters."""
-        self._startup_error = startup_error
-        self._started_event.set()
-        startup_completion.set_result(startup_error)
 
     def _reset_poll_backoff(self) -> "None":
         """Reset the adaptive polling wait to the base interval.
@@ -286,9 +272,9 @@ class Worker:
             try:
                 await self._heartbeat_manager.start()
             except BaseException as exc:
-                self._complete_startup(startup_completion, exc)
+                startup_completion.set_result(exc)
                 raise
-            self._complete_startup(startup_completion, None)
+            startup_completion.set_result(None)
             while not self._stop_event.is_set():
                 try:
                     await self._maybe_expire_overdue()
@@ -593,6 +579,8 @@ class Worker:
             self._record_counter("litestar_queues.expiry", {"queue.expiry.outcome": "expired"}, value=len(expired))
 
     async def _maybe_reconcile_external(self) -> "None":
+        if not any(backend.is_external for backend in self._service.get_execution_backends().values()):
+            return
         if self._reconcile_interval > 0:
             now = asyncio.get_running_loop().time()
             if now - self._last_reconcile_at < self._reconcile_interval:
@@ -692,7 +680,8 @@ class Worker:
         queue_backend = self._service.get_queue_backend()
         started_at = time.perf_counter()
         timeout = await self._current_wait_timeout()
-        wait_attributes = {"queue.backend": self._queue_backend_name(), "worker.wait.kind": self._wait_kind()}
+        wait_kind = "native" if queue_backend.capabilities.supports_worker_wakeups else "polling"
+        wait_attributes = {"queue.backend": self._queue_backend_name(), "worker.wait.kind": wait_kind}
         self._service.observability_runtime.record_histogram(
             "litestar_queues.worker.poll.delay", timeout, unit="s", attributes=wait_attributes
         )
@@ -707,14 +696,15 @@ class Worker:
         )
         stop_task = asyncio.create_task(self._stop_event.wait())
         completion_task = asyncio.create_task(self._completion_event.wait())
-        done, pending = await asyncio.wait(
-            {notification_task, control_task, stop_task, completion_task}, return_when=asyncio.FIRST_COMPLETED
-        )
-        self._completion_event.clear()
-        for task in pending:
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+        child_tasks = (notification_task, control_task, stop_task, completion_task)
+        try:
+            done, _pending = await asyncio.wait(child_tasks, return_when=asyncio.FIRST_COMPLETED)
+            self._completion_event.clear()
+        finally:
+            for task in child_tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*child_tasks, return_exceptions=True)
         if control_task in done and await self._consume_control_task(control_task):
             self._last_cancellation_check_at = -float("inf")
             await self._maybe_cancel_running()
@@ -814,9 +804,6 @@ class Worker:
             "queue.backend": self._queue_backend_name(),
             "queue.transport": capabilities.wakeup_backend or "polling",
         }
-
-    def _wait_kind(self) -> "str":
-        return "native" if self._service.get_queue_backend().capabilities.supports_worker_wakeups else "polling"
 
     def _record_counter(self, name: "str", attributes: "dict[str, str]", *, value: "int" = 1) -> "None":
         self._service.observability_runtime.record_counter(

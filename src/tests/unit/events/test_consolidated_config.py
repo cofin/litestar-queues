@@ -64,8 +64,15 @@ def test_event_capabilities_are_presence_enabled_and_validate_empty_groups() -> 
 
     with pytest.raises(QueueConfigurationError, match="at least one"):
         QueueEventsConfig()
+    with pytest.raises(QueueConfigurationError, match="at least one"):
+        QueueEventsConfig(channels=False)
     with pytest.raises(QueueConfigurationError, match="without delivery or stream"):
         QueueEventsConfig(channels=object())  # type: ignore[arg-type]
+    with pytest.raises(QueueConfigurationError, match="cannot be False when stream"):
+        QueueEventsConfig(channels=False, stream=EventStreamConfig(transports={"sse"}))
+    with pytest.raises(QueueConfigurationError, match="cannot be True"):
+        QueueEventsConfig(channels=True, delivery=EventDeliveryConfig(sinks=(InMemoryQueueEventSink(),)))  # type: ignore[arg-type]
+    assert QueueEventsConfig(channels=False, delivery=EventDeliveryConfig(sinks=(InMemoryQueueEventSink(),)))
 
 
 def test_event_config_uses_positive_names_and_validates_values() -> None:

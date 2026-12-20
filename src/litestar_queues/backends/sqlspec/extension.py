@@ -13,15 +13,18 @@ from litestar_queues.backends.sqlspec._typing import (
 )
 from litestar_queues.backends.sqlspec.schema import (
     DEFAULT_TABLE_NAME,
+    QUEUE_EXTENSION_NAME,
     event_history_table_name_for,
     maintenance_table_name_for,
     migration_directory,
     resolve_column_map,
     task_reservation_table_name_for,
+    validate_native_uuid_id,
+    validate_positive_finite_float,
     validate_table_name,
 )
+from litestar_queues.backends.sqlspec.stores.base import SQLSpecQueueStore, _validate_queue_store_class
 from litestar_queues.events import validate_event_history_extra_columns
-from litestar_queues.exceptions import QueueConfigurationError
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -47,7 +50,6 @@ __all__ = (
     "validate_migration_mode",
 )
 
-QUEUE_EXTENSION_NAME = "litestar_queues"
 _EVENTS_EXTENSION_NAME = "events"
 _EVENTS_MIGRATIONS_SPEC = "sqlspec.extensions.events:migrations"
 
@@ -116,6 +118,8 @@ def configure_queue_migration_extension(
     column_map: "Mapping[str, str] | None" = None,
     manage_schema: "bool" = True,
     terminal_ttl: "float | None" = None,
+    native_uuid_id: "bool" = False,
+    queue_store_class: "type[SQLSpecQueueStore] | None" = None,
     migration_mode: "ExtensionMigrationMode | None" = None,
 ) -> "None":
     """Register the packaged queue migrations with SQLSpec's extension runner.
@@ -147,6 +151,8 @@ def configure_queue_migration_extension(
         task_reservation_table_name=task_reservation_table_name,
         column_map=column_map,
         terminal_ttl=terminal_ttl,
+        native_uuid_id=native_uuid_id,
+        queue_store_class=queue_store_class,
     )
     sqlspec_config.add_extension_migrations(
         QUEUE_EXTENSION_NAME, queue_migration_directory(), queue_settings, migration_mode=validated_mode
@@ -165,8 +171,14 @@ def _configure_extension_settings(
     task_reservation_table_name: "str | None" = None,
     column_map: "Mapping[str, str] | None" = None,
     terminal_ttl: "float | None" = None,
+    native_uuid_id: "bool" = False,
+    queue_store_class: "type[SQLSpecQueueStore] | None" = None,
 ) -> "dict[str, Any]":
     validated_coordination = validate_maintenance_coordination(maintenance_coordination)
+    validated_native_uuid_id = validate_native_uuid_id(native_uuid_id, name="SQLSpec queue extension native_uuid_id")
+    validated_store_class = _validate_queue_store_class(
+        queue_store_class, name="SQLSpec queue extension queue_store_class"
+    )
     extension_config = dict(sqlspec_config.extension_config or {})
     queue_settings = dict(extension_config.get(QUEUE_EXTENSION_NAME, {}) or {})
     queue_settings.pop("table_name", None)
@@ -181,6 +193,10 @@ def _configure_extension_settings(
             {"name": column.name, "source": column.source, "indexed": column.indexed}
             for column in validate_event_history_extra_columns(event_history_extra_columns)
         )
+    else:
+        queue_settings.pop("event_history_enabled", None)
+        queue_settings.pop("event_history_table_name", None)
+        queue_settings.pop("event_history_extra_columns", None)
     if validated_coordination == "advisory_lock":
         queue_settings.pop("maintenance_table_name", None)
     else:
@@ -193,12 +209,19 @@ def _configure_extension_settings(
     if column_map is not None:
         queue_settings["column_map"] = resolve_column_map(column_map)
     if terminal_ttl is not None:
-        if terminal_ttl <= 0:
-            msg = "SQLSpec queue extension terminal_ttl must be greater than 0."
-            raise QueueConfigurationError(msg)
-        queue_settings["terminal_ttl"] = float(terminal_ttl)
+        queue_settings["terminal_ttl"] = validate_positive_finite_float(
+            terminal_ttl, name="SQLSpec queue extension terminal_ttl"
+        )
     else:
         queue_settings.pop("terminal_ttl", None)
+    if validated_native_uuid_id:
+        queue_settings["native_uuid_id"] = True
+    else:
+        queue_settings.pop("native_uuid_id", None)
+    if validated_store_class is not None:
+        queue_settings["queue_store_class"] = validated_store_class
+    else:
+        queue_settings.pop("queue_store_class", None)
     extension_config[QUEUE_EXTENSION_NAME] = queue_settings
     sqlspec_config.extension_config = extension_config
     return queue_settings

@@ -114,6 +114,5 @@ vite_config = ViteConfig(enabled=True, mode="htmx", paths=PathConfig(root=SHARED
 app = Litestar(
     route_handlers=[index, status_json, restart_demo],
     template_config=TemplateConfig(directory=SHARED_ROOT / "templates", engine=JinjaTemplateEngine),
-    signature_namespace={"NamedDependency": NamedDependency},
     plugins=[HTMXPlugin(), channels, QueuePlugin(queue_config), VitePlugin(config=vite_config)],
 )

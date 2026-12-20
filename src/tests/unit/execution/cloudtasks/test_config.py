@@ -163,12 +163,27 @@ def test_bare_https_origins_are_accepted(service_url: "str") -> "None":
 
 
 @pytest.mark.parametrize(
-    "route_path", ["", "/", "_litestar-queues/cloud-tasks", "/deliver?token=1", "/deliver#fragment"]
+    "route_path",
+    [
+        "",
+        "/",
+        "_litestar-queues/cloud-tasks",
+        "/deliver?token=1",
+        "/deliver#fragment",
+        "https://evil.example/deliver",
+        "//evil.example/deliver",
+    ],
 )
 def test_route_path_must_be_a_non_root_absolute_path(route_path: "str") -> "None":
     """Mounting on ``/`` would put an unauthenticated delivery route at the origin."""
     with pytest.raises(QueueConfigurationError):
         _config(route_path=route_path)
+
+
+@pytest.mark.parametrize("audience", ["", "   ", "\t\n"])
+def test_blank_audience_is_rejected(audience: "str") -> "None":
+    with pytest.raises(QueueConfigurationError, match="audience"):
+        _config(audience=audience)
 
 
 def test_nested_route_paths_are_accepted() -> "None":

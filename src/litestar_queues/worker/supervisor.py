@@ -37,7 +37,6 @@ __all__ = ()
 logger = logging.getLogger(__name__)
 
 _FORCE_STOP_TIMEOUT = 5.0
-_STOP_EVENT_POLL_INTERVAL = 0.05
 _READY_MESSAGE_LENGTH = 2
 _ERROR_MESSAGE_LENGTH = 3
 _RUNNER_STAGES = frozenset(("load_tasks", "open_service", "initialize_schedules", "start_worker"))
@@ -233,17 +232,20 @@ def _parent_loss_bridge(
             loop.call_soon_threadsafe(graceful_stop.set)
 
 
-async def _bridge_stop_event(
-    stop_event: "_EventLike", graceful_stop: "asyncio.Event", completed: "threading.Event"
+def _stop_event_bridge(
+    stop_event: "_EventLike",
+    loop: "asyncio.AbstractEventLoop",
+    graceful_stop: "asyncio.Event",
+    completed: "threading.Event",
 ) -> "None":
-    while not completed.is_set():
-        try:
-            requested = await asyncio.to_thread(stop_event.wait, _STOP_EVENT_POLL_INTERVAL)
-        except BaseException:  # noqa: BLE001 - bridge failures must not strand child cleanup.
-            return
-        if requested:
-            graceful_stop.set()
-            return
+    try:
+        requested = stop_event.wait()
+    except BaseException:  # noqa: BLE001 - bridge failures must not strand child cleanup.
+        return
+    if requested and not completed.is_set():
+        with contextlib.suppress(RuntimeError):
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(graceful_stop.set)
 
 
 async def _run_child(
@@ -262,12 +264,12 @@ async def _run_child(
     force_stop = asyncio.Event()
     bridge_completed = threading.Event()
     parent_bridge: "threading.Thread | None" = None
+    loop = asyncio.get_running_loop()
+    names = plugin.config.names
 
     def signal_ready() -> "None":
         nonlocal parent_bridge
         _safe_send(connection, ("ready", child_pid))
-        loop = asyncio.get_running_loop()
-        names = getattr(plugin.config, "names", QueueNamespace())
         parent_bridge = _thread_factory(
             target=_parent_loss_bridge,
             args=(parent, loop, graceful_stop, bridge_completed),
@@ -277,31 +279,28 @@ async def _run_child(
         )
         parent_bridge.start()
 
-    stop_translation = asyncio.create_task(_bridge_stop_event(stop_event, graceful_stop, bridge_completed))
+    stop_bridge = _thread_factory(
+        target=_stop_event_bridge,
+        args=(stop_event, loop, graceful_stop, bridge_completed),
+        name=names.resource("stop", "watch"),
+        daemon=True,
+    )
+    unblocked = False
     try:
-        if hasattr(plugin, "open_worker_service"):
-            async with plugin.open_worker_service(cast("Any", app)) as service:
-                await _runner(
-                    service, plugin.config, graceful_stop=graceful_stop, force_stop=force_stop, ready=signal_ready
-                )
-        else:
+        stop_bridge.start()
+        async with plugin.open_worker_service(cast("Any", app)) as service:
             await _runner(
-                plugin.create_worker_service(),
-                plugin.config,
-                graceful_stop=graceful_stop,
-                force_stop=force_stop,
-                ready=signal_ready,
+                service, plugin.config, graceful_stop=graceful_stop, force_stop=force_stop, ready=signal_ready
             )
     finally:
         bridge_completed.set()
         with contextlib.suppress(BaseException):
             stop_event.set()
+            unblocked = True
         try:
-            await asyncio.shield(stop_translation)
-        except BaseException:  # noqa: BLE001 - cleanup still owns the bridge task and parent handle.
-            stop_translation.cancel()
+            if unblocked and stop_bridge.is_alive():
+                await asyncio.to_thread(stop_bridge.join, 1.0)
         finally:
-            await asyncio.gather(stop_translation, return_exceptions=True)
             with contextlib.suppress(BaseException):
                 parent.close()
 
@@ -374,10 +373,6 @@ def _connection_wait(objects: "Sequence[object]", timeout: "float | None" = None
     from multiprocessing.connection import wait
 
     return cast("list[object]", wait(cast("Any", objects), timeout))
-
-
-def _is_safe_exception_type(value: "object") -> "bool":
-    return isinstance(value, str) and value.isidentifier()
 
 
 def _get_process_group(pid: "int") -> "int":
@@ -554,9 +549,10 @@ class ServerWorkerSupervisor:
                 and message[0] == "error"
                 and isinstance(message[1], str)
                 and message[1] in _SAFE_STAGES
-                and _is_safe_exception_type(message[2])
+                and isinstance(message[2], str)
+                and message[2].isidentifier()
             ):
-                self._raise_start_failure(message[1], cast("str", message[2]))
+                self._raise_start_failure(message[1], message[2])
             self._raise_start_failure("bootstrap", "ProtocolError")
         if process.sentinel in ready or process.exitcode is not None:
             self._raise_start_failure("bootstrap", "ChildProcessError")

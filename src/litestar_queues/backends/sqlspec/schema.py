@@ -1,5 +1,6 @@
 """Schema and migration helpers for the SQLSpec queue backend."""
 
+import math
 from collections.abc import Mapping
 from hashlib import sha1
 from importlib.resources import files
@@ -16,6 +17,7 @@ __all__ = (
     "DEFAULT_TABLE_NAME",
     "DEFAULT_TASK_RESERVATION_TABLE_SUFFIX",
     "EVENT_HISTORY_COLUMNS",
+    "QUEUE_EXTENSION_NAME",
     "event_history_table_name_for",
     "maintenance_table_name_for",
     "migration_directory",
@@ -23,9 +25,13 @@ __all__ = (
     "task_reservation_table_name_for",
     "validate_column_map",
     "validate_native_json_columns",
+    "validate_native_uuid_id",
+    "validate_positive_finite_float",
     "validate_queue_sqlspec_config",
     "validate_table_name",
 )
+
+QUEUE_EXTENSION_NAME = "litestar_queues"
 
 DEFAULT_TABLE_NAME = "queue_task"
 DEFAULT_EVENT_HISTORY_TABLE_SUFFIX = "_event_history"
@@ -65,6 +71,7 @@ _CANONICAL_COLUMNS = frozenset({
     "metadata_json",
 })
 _JSON_COLUMNS = frozenset({"args_json", "kwargs_json", "result_json", "metadata_json"})
+_MAX_IDENTIFIER_LENGTH = 63
 
 EVENT_HISTORY_COLUMNS = (
     "event_id",
@@ -171,6 +178,47 @@ def validate_native_json_columns(columns: "frozenset[str]") -> "frozenset[str]":
     return columns
 
 
+def validate_native_uuid_id(value: "object", *, name: "str") -> "bool":
+    """Validate a boolean ``native_uuid_id`` flag.
+
+    Returns:
+        The validated boolean flag.
+
+    Raises:
+        QueueConfigurationError: If ``value`` is not a ``bool``.
+    """
+    if not isinstance(value, bool):
+        msg = f"{name} must be a bool."
+        raise QueueConfigurationError(msg)
+    return value
+
+
+def validate_positive_finite_float(value: "object", *, name: "str") -> "float":
+    """Validate a strictly positive finite numeric setting.
+
+    Returns:
+        The validated float value.
+
+    Raises:
+        QueueConfigurationError: If ``value`` is a bool, non-numeric, non-finite, or ``<= 0``.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        msg = f"{name} must be a finite number greater than 0."
+        raise QueueConfigurationError(msg)
+    try:
+        resolved = float(value)
+    except OverflowError as exc:
+        msg = f"{name} must be a finite number greater than 0."
+        raise QueueConfigurationError(msg) from exc
+    if not math.isfinite(resolved):
+        msg = f"{name} must be a finite number greater than 0."
+        raise QueueConfigurationError(msg)
+    if resolved <= 0:
+        msg = f"{name} must be greater than 0."
+        raise QueueConfigurationError(msg)
+    return resolved
+
+
 def validate_queue_sqlspec_config(sqlspec_config: "object", *, parameter_name: "str" = "sqlspec_config") -> "None":
     """Validate that a SQLSpec configuration uses an unscoped primary pool.
 
@@ -201,17 +249,15 @@ def event_history_table_name_for(table_name: "str") -> "str":
     """Return the default event-history table for a queue table name.
 
     Schema-qualified names keep their schema and append
-    ``DEFAULT_EVENT_HISTORY_TABLE_SUFFIX`` to the table part.
+    ``DEFAULT_EVENT_HISTORY_TABLE_SUFFIX`` to the table part. Long derived
+    names use the same deterministic shortening as maintenance tables.
     """
     validated = validate_table_name(table_name)
     parts = validated.rsplit(".", maxsplit=1)
     if len(parts) == 1:
-        return validate_table_name(f"{validated}{DEFAULT_EVENT_HISTORY_TABLE_SUFFIX}")
+        return validate_table_name(_bounded_table_part(validated, DEFAULT_EVENT_HISTORY_TABLE_SUFFIX))
     schema, table = parts
-    return validate_table_name(f"{schema}.{table}{DEFAULT_EVENT_HISTORY_TABLE_SUFFIX}")
-
-
-_MAX_IDENTIFIER_LENGTH = 63
+    return validate_table_name(f"{schema}.{_bounded_table_part(table, DEFAULT_EVENT_HISTORY_TABLE_SUFFIX)}")
 
 
 def _bounded_table_part(table: "str", suffix: "str") -> "str":
