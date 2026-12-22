@@ -72,7 +72,11 @@ litestar --app my_app.main:app queues run
 litestar --app my_app.main:app queues run-consumer --backend pubsub --max-concurrency 16
 ```
 
-While a task executes, the consumer sends `modify_ack_deadline` requests every `ack_extension_interval` seconds so Pub/Sub does not redeliver the message early. Each message carries `str(record.id).encode()` in `data` and the attempt reference in `attributes["litestar_queues_attempt"]`. Injected `PubSubPublisherClient` and `PubSubSubscriberClient` instances omit `close()`; owned clients close via `__aexit__`.
+While a task executes, the consumer sends `modify_ack_deadline` requests every `ack_extension_interval` seconds so Pub/Sub does not redeliver the message early. Each message carries `str(record.id).encode()` in `data` and the attempt reference in `attributes["litestar_queues_attempt"]`.
+
+When `run_consumer` shuts down or the streaming-pull RPC exits, the consumer closes the outbound request stream and drains active deliveries up to `drain_timeout`. It flushes buffered control updates and sends drain-time ack, nack, and deadline-extension calls through unary `acknowledge` and `modify_ack_deadline` RPCs bounded by `api_timeout`. Unstarted deliveries are nacked without running.
+
+Injected `PubSubSubscriberClient` implementations must provide `streaming_pull`, `acknowledge`, and `modify_ack_deadline`. Both `PubSubPublisherClient` and `PubSubSubscriberClient` omit `close()`; owned clients close through `__aexit__`.
 
 ## Required IAM Permissions & Local Emulator Testing
 

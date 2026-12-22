@@ -30,7 +30,12 @@ from litestar.exceptions import NotAuthorizedException
 from litestar.testing import AsyncTestClient
 
 from litestar_queues import QueueConfig, QueueMaintenanceConfig, QueuePlugin, QueueService, WorkerConfig, task
+from litestar_queues import consumer as consumer_module
+from litestar_queues import models as models_module
+from litestar_queues.backends.base import EXTERNAL_DISPATCH_RESERVATION_PREFIX
+from litestar_queues.backends.memory import backend as memory_backend_module
 from litestar_queues.consumer import TaskExitCode
+from litestar_queues.exceptions import QueueDispatchError
 from litestar_queues.execution.cloudrun import CloudRunExecutionConfig
 from litestar_queues.execution.cloudtasks import oidc as cloudtasks_oidc
 from litestar_queues.execution.cloudtasks import routes as routes_module
@@ -1430,3 +1435,325 @@ async def test_cloudrun_wakeup_guards_expired_future_and_stale_reservation(
             stored.execution_ref
             == "projects/example-project/locations/us-central1/jobs/worker-job/executions/exec-recovered"
         )
+
+
+def _install_frozen_clock(monkeypatch: "pytest.MonkeyPatch") -> "list[datetime]":
+    """Freeze ``datetime.now`` across the route, consumer, model, and memory backend."""
+    clock = [datetime.now(UTC)]
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz: "Any" = None) -> "_Clock":
+            return cls.fromtimestamp(clock[0].timestamp(), tz)
+
+    for module in (routes_module, consumer_module, models_module, memory_backend_module):
+        monkeypatch.setattr(module, "datetime", _Clock)
+    return clock
+
+
+async def test_early_delivery_within_wait_cap_waits_and_executes(
+    delivery: "Callable[..., Any]", monkeypatch: "pytest.MonkeyPatch", caplog: "pytest.LogCaptureFixture"
+) -> "None":
+    """A matching sub-500 ms early delivery waits once, runs, and emits no claim-lost warning."""
+    live = await delivery()
+    clock = _install_frozen_clock(monkeypatch)
+    slept: "list[float]" = []
+
+    async def fake_sleep(seconds: "float") -> "None":
+        slept.append(seconds)
+        clock[0] += timedelta(seconds=seconds)
+
+    monkeypatch.setattr(routes_module, "asyncio", SimpleNamespace(sleep=fake_sleep))
+    monkeypatch.setattr(routes_module, "time", SimpleNamespace(monotonic=lambda: 100.0))
+
+    enqueued = await live.service.enqueue(succeeds, scheduled_at=clock[0] + timedelta(milliseconds=40))
+    stored = await live.record(enqueued.id)
+    assert stored is not None
+    assert stored.execution_ref is not None
+    short_name = stored.execution_ref.rpartition("/tasks/")[2]
+
+    with caplog.at_level("WARNING"):
+        response = await live.deliver(enqueued.id, headers={"X-CloudTasks-TaskName": short_name})
+
+    assert response.status_code == HTTP_NO_CONTENT
+    assert executions == [SUCCEEDS]
+    assert len(slept) == 1
+    assert slept[0] == pytest.approx(0.041)
+    assert "Queue task ownership lost" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("elapsed_seconds", "expected_status", "expected_runs"),
+    [(0.05, HTTP_NO_CONTENT, [SUCCEEDS]), (0.6, HTTP_UNAVAILABLE, [])],
+)
+async def test_early_delivery_crossing_due_time_during_first_claim(
+    delivery: "Callable[..., Any]",
+    monkeypatch: "pytest.MonkeyPatch",
+    elapsed_seconds: "float",
+    expected_status: "int",
+    expected_runs: "list[str]",
+) -> "None":
+    """A record that turns due mid-claim retries inline within the wait cap, or returns 503."""
+    live = await delivery()
+    clock = _install_frozen_clock(monkeypatch)
+    mono = [100.0]
+    slept: "list[float]" = []
+    original_consume = consumer_module.consume_one
+    calls = 0
+
+    async def fake_sleep(seconds: "float") -> "None":
+        slept.append(seconds)
+
+    async def advancing_consume(service: "QueueService", task_id: "UUID") -> "TaskExitCode":
+        nonlocal calls
+        calls += 1
+        result = await original_consume(service, task_id)
+        if calls == 1:
+            clock[0] += timedelta(milliseconds=50)
+            mono[0] += elapsed_seconds
+        return result
+
+    monkeypatch.setattr(routes_module, "asyncio", SimpleNamespace(sleep=fake_sleep))
+    monkeypatch.setattr(routes_module, "time", SimpleNamespace(monotonic=lambda: mono[0]))
+    monkeypatch.setattr(routes_module, "consume_one", advancing_consume)
+
+    enqueued = await live.service.enqueue(succeeds, scheduled_at=clock[0] + timedelta(milliseconds=20))
+    response = await live.deliver(enqueued.id)
+
+    assert response.status_code == expected_status
+    assert executions == expected_runs
+    assert slept == []
+
+
+async def test_claim_lost_on_undated_pending_record_returns_503_without_inline_retry(
+    delivery: "Callable[..., Any]", monkeypatch: "pytest.MonkeyPatch"
+) -> "None":
+    """A pending record with no ``scheduled_at`` asks for redelivery without sleeping or retrying inline."""
+    live = await delivery()
+    enqueued = await live.service.enqueue(succeeds)
+    calls = 0
+    slept: "list[float]" = []
+
+    async def fake_consume(_service: "QueueService", _task_id: "UUID") -> "TaskExitCode":
+        nonlocal calls
+        calls += 1
+        return TaskExitCode.CLAIM_LOST
+
+    async def fake_sleep(seconds: "float") -> "None":
+        slept.append(seconds)
+
+    monkeypatch.setattr(routes_module, "consume_one", fake_consume)
+    monkeypatch.setattr(routes_module, "asyncio", SimpleNamespace(sleep=fake_sleep))
+
+    response = await live.deliver(enqueued.id)
+
+    assert response.status_code == HTTP_UNAVAILABLE
+    assert calls == 1
+    assert slept == []
+
+
+@pytest.mark.parametrize(
+    ("offset", "expected_status"),
+    [
+        (timedelta(seconds=2), HTTP_UNAVAILABLE),
+        (timedelta(seconds=5), HTTP_UNAVAILABLE),
+        (timedelta(seconds=5, milliseconds=1), HTTP_NO_CONTENT),
+        (timedelta(hours=1), HTTP_NO_CONTENT),
+    ],
+)
+async def test_early_delivery_due_offset_boundaries(
+    delivery: "Callable[..., Any]", monkeypatch: "pytest.MonkeyPatch", offset: "timedelta", expected_status: "int"
+) -> "None":
+    """Deliveries past the wait cap return 503 through 5 seconds and 204 beyond it."""
+    live = await delivery()
+    clock = _install_frozen_clock(monkeypatch)
+    slept: "list[float]" = []
+
+    async def fake_sleep(seconds: "float") -> "None":
+        slept.append(seconds)
+
+    monkeypatch.setattr(routes_module, "asyncio", SimpleNamespace(sleep=fake_sleep))
+    monkeypatch.setattr(routes_module, "time", SimpleNamespace(monotonic=lambda: 100.0))
+
+    enqueued = await live.service.enqueue(succeeds, scheduled_at=clock[0] + offset)
+    response = await live.deliver(enqueued.id)
+
+    assert response.status_code == expected_status
+    assert slept == []
+    assert executions == []
+
+
+async def test_early_delivery_wait_is_capped_by_response_margin(
+    delivery: "Callable[..., Any]", monkeypatch: "pytest.MonkeyPatch"
+) -> "None":
+    """A small ``response_margin`` caps the inline wait at half the margin."""
+    live = await delivery(dispatch_deadline=15, default_task_timeout=14.9, response_margin=0.1)
+    clock = _install_frozen_clock(monkeypatch)
+    slept: "list[float]" = []
+
+    async def fake_sleep(seconds: "float") -> "None":
+        slept.append(seconds)
+
+    monkeypatch.setattr(routes_module, "asyncio", SimpleNamespace(sleep=fake_sleep))
+    monkeypatch.setattr(routes_module, "time", SimpleNamespace(monotonic=lambda: 100.0))
+
+    enqueued = await live.service.enqueue(succeeds, scheduled_at=clock[0] + timedelta(milliseconds=200))
+    response = await live.deliver(enqueued.id)
+
+    assert response.status_code == HTTP_UNAVAILABLE
+    assert slept == []
+    assert executions == []
+
+
+@pytest.mark.parametrize(
+    ("ref_kind", "header_kind", "expired", "offset_ms", "expected_status"),
+    [
+        ("cloudtasks", "short", False, 2000, HTTP_UNAVAILABLE),
+        ("cloudtasks", "absent", False, 2000, HTTP_UNAVAILABLE),
+        ("cloudtasks", "blank", False, 2000, HTTP_UNAVAILABLE),
+        ("cloudtasks", "stale", False, 2000, HTTP_NO_CONTENT),
+        ("cloudtasks", "stale", False, 50, HTTP_NO_CONTENT),
+        ("cloudtasks", "full", False, 2000, HTTP_NO_CONTENT),
+        ("none", "absent", False, 2000, HTTP_UNAVAILABLE),
+        ("none", "absent", True, 2000, HTTP_NO_CONTENT),
+        ("cloudtasks", "short", True, 2000, HTTP_UNAVAILABLE),
+        ("reservation", "absent", False, 2000, HTTP_NO_CONTENT),
+        ("cloudrun", "absent", False, 2000, HTTP_NO_CONTENT),
+    ],
+)
+async def test_early_delivery_execution_ref_and_header_matrix(
+    delivery: "Callable[..., Any]",
+    cloud_tasks_config: "Callable[..., CloudTasksExecutionConfig]",
+    monkeypatch: "pytest.MonkeyPatch",
+    *,
+    ref_kind: "str",
+    header_kind: "str",
+    expired: "bool",
+    offset_ms: "int",
+    expected_status: "int",
+) -> "None":
+    """Redelivery checks ``execution_ref`` ownership, expiry, and the short task-name header."""
+    live = await delivery()
+    clock = _install_frozen_clock(monkeypatch)
+    slept: "list[float]" = []
+
+    async def fake_sleep(seconds: "float") -> "None":
+        slept.append(seconds)
+
+    monkeypatch.setattr(routes_module, "asyncio", SimpleNamespace(sleep=fake_sleep))
+    monkeypatch.setattr(routes_module, "time", SimpleNamespace(monotonic=lambda: 100.0))
+
+    storage = live.service.get_queue_backend()
+    lead = timedelta(seconds=2) if expired else timedelta(0)
+    record = await storage.enqueue(
+        SUCCEEDS,
+        execution_backend="cloudtasks",
+        scheduled_at=clock[0] + lead + timedelta(milliseconds=offset_ms),
+        expires_at=clock[0] + timedelta(seconds=1) if expired else None,
+    )
+    short_name = f"lq-{record.id.hex}-r1-current"
+    full_ref = f"{cloud_tasks_config().queue_path}/tasks/{short_name}"
+    if ref_kind == "cloudtasks":
+        reserved = await storage.reserve_scheduled_execution_ref(
+            record.id, "cloudtasks", full_ref, expected_retry_count=0, expected_execution_ref=None
+        )
+        assert reserved is not None
+    elif ref_kind == "reservation":
+        await storage.set_execution_ref(
+            record.id, "cloudtasks", f"{EXTERNAL_DISPATCH_RESERVATION_PREFIX}9999999999:tok"
+        )
+    elif ref_kind == "cloudrun":
+        await storage.set_execution_ref(
+            record.id, "cloudrun", "projects/example-project/locations/us-central1/jobs/worker/executions/exec-1"
+        )
+    if expired:
+        clock[0] += lead
+
+    headers: "dict[str, str]" = {}
+    if header_kind == "short":
+        headers["X-CloudTasks-TaskName"] = short_name
+    elif header_kind == "blank":
+        headers["X-CloudTasks-TaskName"] = "   "
+    elif header_kind == "stale":
+        headers["X-CloudTasks-TaskName"] = f"lq-{record.id.hex}-r0-stale"
+    elif header_kind == "full":
+        headers["X-CloudTasks-TaskName"] = full_ref
+
+    response = await live.deliver(record.id, headers=headers)
+
+    assert response.status_code == expected_status
+    assert slept == []
+    assert executions == []
+
+
+@pytest.mark.parametrize(
+    ("second_outcome", "expected_status"),
+    [
+        ("dispatch_error", HTTP_UNAVAILABLE),
+        ("cancelled", HTTP_NO_CONTENT),
+        ("running", HTTP_UNAVAILABLE),
+        ("lookup_error", HTTP_UNAVAILABLE),
+        ("still_scheduled", HTTP_UNAVAILABLE),
+    ],
+)
+async def test_early_delivery_second_attempt_outcomes(
+    delivery: "Callable[..., Any]", monkeypatch: "pytest.MonkeyPatch", second_outcome: "str", expected_status: "int"
+) -> "None":
+    """A second ``consume_one`` after an inline wait maps errors and state changes accurately."""
+    live = await delivery()
+    clock = _install_frozen_clock(monkeypatch)
+    storage = live.service.get_queue_backend()
+    enqueued = await live.service.enqueue(succeeds, scheduled_at=clock[0] + timedelta(milliseconds=40))
+    calls = 0
+    fail_next_lookup = False
+    original_get_task = QueueService.get_task
+
+    async def fake_sleep(seconds: "float") -> "None":
+        if second_outcome != "still_scheduled":
+            clock[0] += timedelta(seconds=seconds)
+
+    async def fake_consume(_service: "QueueService", task_id: "UUID") -> "TaskExitCode":
+        nonlocal calls, fail_next_lookup
+        calls += 1
+        if calls == 1:
+            return TaskExitCode.CLAIM_LOST
+        if second_outcome == "dispatch_error":
+            msg = "retry dispatch failed"
+            raise QueueDispatchError(msg, task_id=task_id, committed=True)
+        if second_outcome == "cancelled":
+            await storage.cancel_task(task_id)
+        elif second_outcome == "running":
+            claimed = await storage.claim_task(task_id)
+            assert claimed is not None
+        elif second_outcome == "lookup_error":
+            fail_next_lookup = True
+        return TaskExitCode.CLAIM_LOST
+
+    async def maybe_fail_get_task(self: "QueueService", task_id: "UUID") -> "QueuedTaskRecord | None":
+        if fail_next_lookup:
+            msg = "storage unavailable"
+            raise ConnectionError(msg)
+        return await original_get_task(self, task_id)
+
+    monkeypatch.setattr(routes_module, "asyncio", SimpleNamespace(sleep=fake_sleep))
+    monkeypatch.setattr(routes_module, "time", SimpleNamespace(monotonic=lambda: 100.0))
+    monkeypatch.setattr(routes_module, "consume_one", fake_consume)
+    monkeypatch.setattr(QueueService, "get_task", maybe_fail_get_task)
+
+    response = await live.deliver(enqueued.id)
+
+    assert response.status_code == expected_status
+    assert calls == 2
+
+
+async def test_running_record_with_stale_task_name_header_still_returns_503(delivery: "Callable[..., Any]") -> "None":
+    """A live running record still requests redelivery even when the task-name header is older."""
+    live = await delivery()
+    enqueued = await live.service.enqueue(succeeds)
+    claimed, _expired = await live.service.claim_task(enqueued.id)
+    assert claimed is not None
+
+    response = await live.deliver(enqueued.id, headers={"X-CloudTasks-TaskName": "lq-stale-r0-old"})
+
+    assert response.status_code == HTTP_UNAVAILABLE
+    assert executions == []

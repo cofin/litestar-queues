@@ -13,7 +13,10 @@ from uuid import uuid4
 import pytest
 
 from litestar_queues import QueueConfig, QueueService, WorkerConfig, consumer, task
+from litestar_queues import models as models_module
 from litestar_queues.backends import InMemoryQueueBackend
+from litestar_queues.backends.base import EXTERNAL_DISPATCH_RESERVATION_PREFIX
+from litestar_queues.backends.memory import backend as memory_backend_module
 from litestar_queues.consumer import (
     TaskExitCode,
     _completed_cleanly,
@@ -1311,3 +1314,136 @@ async def test_consume_one_unseal_failure_propagates_retry_dispatch_error(monkey
     assert stored.status in {"pending", "scheduled"}
     assert stored.retry_count == 1
     assert "task.claim_lost" not in [event.type for event in sink.events]
+
+
+class _AfterClaimMemoryBackend(InMemoryQueueBackend):
+    """In-memory backend that invokes a callback right after a claim attempt."""
+
+    def __init__(self) -> "None":
+        super().__init__()
+        self.after_claim: "Any" = None
+
+    async def claim_task_with_expired(
+        self, task_id: "UUID", *, expected_retry_count: "int | None" = None, expected_execution_ref: "str | None" = None
+    ) -> "tuple[QueuedTaskRecord | None, QueuedTaskRecord | None]":
+        result = await super().claim_task_with_expired(
+            task_id, expected_retry_count=expected_retry_count, expected_execution_ref=expected_execution_ref
+        )
+        if self.after_claim is not None:
+            self.after_claim(task_id)
+        return result
+
+
+def _freeze_consumer_clock(monkeypatch: "pytest.MonkeyPatch") -> "list[datetime]":
+    clock = [datetime.now(UTC)]
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz: "Any" = None) -> "_Clock":
+            return cls.fromtimestamp(clock[0].timestamp(), tz)
+
+    for module in (consumer, models_module, memory_backend_module):
+        monkeypatch.setattr(module, "datetime", _Clock)
+    return clock
+
+
+@pytest.mark.parametrize("cross_during_claim", [False, True])
+async def test_consume_one_skips_claim_lost_for_near_due_record(
+    monkeypatch: "pytest.MonkeyPatch", caplog: "pytest.LogCaptureFixture", cross_during_claim: "bool"
+) -> "None":
+    """Near-due unclaimed records return ``CLAIM_LOST`` without emitting ``task.claim_lost``."""
+
+    @task("tasks.consumer_near_due")
+    async def near_due() -> "None":
+        return None
+
+    clock = _freeze_consumer_clock(monkeypatch)
+    sink = InMemoryQueueEventSink()
+    backend = _AfterClaimMemoryBackend()
+    offset = timedelta(milliseconds=20) if cross_during_claim else timedelta(seconds=2)
+    if cross_during_claim:
+
+        def advance(_task_id: "UUID") -> "None":
+            clock[0] += timedelta(milliseconds=50)
+
+        backend.after_claim = advance
+
+    async with QueueService(
+        QueueConfig(
+            worker=WorkerConfig(placement="external"),
+            queue_backend="memory",
+            execution_backend="cloudrun",
+            events=QueueEventsConfig(delivery=EventDeliveryConfig(sinks=(sink,), buffer=None)),
+        ),
+        queue_backend=backend,
+    ) as service:
+        record = await backend.enqueue(near_due.name, execution_backend="cloudrun", scheduled_at=clock[0] + offset)
+        with caplog.at_level(logging.WARNING):
+            exit_code = await consume_one(service, record.id)
+
+    assert exit_code == TaskExitCode.CLAIM_LOST
+    assert "task.claim_lost" not in [event.type for event in sink.events]
+    assert "Queue task ownership lost" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "far_future",
+        "wrong_retry_count",
+        "wrong_execution_ref",
+        "dispatch_reservation",
+        "expired_undispatched",
+        "retry_count_changed",
+    ],
+)
+async def test_consume_one_publishes_claim_lost_for_ineligible_future_record(
+    monkeypatch: "pytest.MonkeyPatch", case: "str"
+) -> "None":
+    """Far-future, fenced-out, reserved, expired, and moved attempts still emit ``task.claim_lost``."""
+
+    @task("tasks.consumer_ineligible_future")
+    async def ineligible() -> "None":
+        return None
+
+    clock = _freeze_consumer_clock(monkeypatch)
+    sink = InMemoryQueueEventSink()
+    backend = _AfterClaimMemoryBackend()
+    offset = timedelta(hours=1) if case == "far_future" else timedelta(seconds=2)
+    expires_at = clock[0] - timedelta(seconds=1) if case == "expired_undispatched" else None
+    expected_retry_count = 1 if case == "wrong_retry_count" else None
+    expected_execution_ref = "pubsub:0:1:other" if case == "wrong_execution_ref" else None
+
+    async with QueueService(
+        QueueConfig(
+            worker=WorkerConfig(placement="external"),
+            queue_backend="memory",
+            execution_backend="cloudrun",
+            events=QueueEventsConfig(delivery=EventDeliveryConfig(sinks=(sink,), buffer=None)),
+        ),
+        queue_backend=backend,
+    ) as service:
+        record = await backend.enqueue(
+            ineligible.name, execution_backend="cloudrun", scheduled_at=clock[0] + offset, expires_at=expires_at
+        )
+        if case == "wrong_execution_ref":
+            await backend.set_execution_ref(record.id, "cloudrun", "pubsub:0:1:current")
+        elif case == "dispatch_reservation":
+            await backend.set_execution_ref(
+                record.id, "cloudrun", f"{EXTERNAL_DISPATCH_RESERVATION_PREFIX}9999999999:tok"
+            )
+        elif case == "retry_count_changed":
+
+            def bump_retry(task_id: "UUID") -> "None":
+                backend._records[task_id].retry_count += 1
+
+            backend.after_claim = bump_retry
+
+        exit_code = await consume_one(
+            service, record.id, expected_retry_count=expected_retry_count, expected_execution_ref=expected_execution_ref
+        )
+
+    assert exit_code == TaskExitCode.CLAIM_LOST
+    claim_lost = [event for event in sink.events if event.type == "task.claim_lost"]
+    assert len(claim_lost) == 1
+    assert claim_lost[0].payload["phase"] == "claim"
