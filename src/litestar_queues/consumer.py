@@ -21,10 +21,11 @@ from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID
 
 from litestar_queues._environment import CONFIG_FACTORY_ENV, TASK_ID_ENV
+from litestar_queues.backends.base import is_external_dispatch_reservation
 from litestar_queues.config import QueueConfig
 from litestar_queues.events import bind_beat_sink
 from litestar_queues.exceptions import QueueConfigurationError
-from litestar_queues.models import HeartbeatTouch
+from litestar_queues.models import HeartbeatTouch, _ensure_utc_datetime
 from litestar_queues.service import QueueService
 from litestar_queues.task import load_task_modules
 from litestar_queues.worker.heartbeat import SingleTaskBeatSink
@@ -39,6 +40,8 @@ if TYPE_CHECKING:
     ServiceFactory = Callable[[], QueueConfig | QueueService | AbstractAsyncContextManager[QueueService]]
 
 __all__ = ("TaskExitCode", "consume_one", "main", "run_task")
+_UNCLAIMED_STATUSES = frozenset({"pending", "scheduled"})
+_NEAR_DUE_CLAIM_WINDOW = timedelta(seconds=5)
 logger = logging.getLogger("queues.consumer")
 
 
@@ -85,6 +88,8 @@ async def consume_one(
     if record is None:
         return TaskExitCode.MISSING_RECORD
 
+    initial_retry_count = record.retry_count
+    initial_near_due = _is_scheduled_within_window(record, now=datetime.now(UTC))
     claimed, expired, unseal_failed = await queue._claim_task_with_outcome(  # noqa: SLF001
         record.id,
         expected_retry_count=expected_retry_count,
@@ -97,14 +102,17 @@ async def consume_one(
     if expired is not None:
         return TaskExitCode.CLAIM_LOST
     if claimed is None:
-        claimed, recovered_exit = await _recover_and_claim_stale_record(
-            queue, record, expected_retry_count=expected_retry_count, expected_execution_ref=expected_execution_ref
+        outcome = await _handle_unclaimed_record(
+            queue,
+            record,
+            initial_near_due=initial_near_due,
+            initial_retry_count=initial_retry_count,
+            expected_retry_count=expected_retry_count,
+            expected_execution_ref=expected_execution_ref,
         )
-        if recovered_exit is not None:
-            return recovered_exit
-        if claimed is None:
-            await queue.publish_claim_lost(record, phase="claim")
-            return TaskExitCode.CLAIM_LOST
+        if isinstance(outcome, TaskExitCode):
+            return outcome
+        claimed = outcome
 
     task_registered = True
     try:
@@ -124,27 +132,22 @@ async def _recover_and_claim_stale_record(
     *,
     expected_retry_count: "int | None",
     expected_execution_ref: "str | None",
+    current: "QueuedTaskRecord | None" = None,
 ) -> "tuple[QueuedTaskRecord | None, TaskExitCode | None]":
     """Recover a stale running record inline when its previous consumer vanished.
 
     Returns:
         A tuple of ``(claimed_record, exit_code)`` where at most one is non-None.
     """
-    current = await queue.get_task(record.id)
+    if current is None:
+        current = await queue.get_task(record.id)
     if current is None or current.status != "running":
         return None, None
     if expected_retry_count is not None and current.retry_count != expected_retry_count:
         return None, None
     if expected_execution_ref is not None and current.execution_ref != expected_execution_ref:
         return None, None
-    stale_seconds = (
-        queue.config.maintenance.stale_after
-        if queue.config.maintenance is not None and queue.config.maintenance.stale_after is not None
-        else queue.config.worker.stale_after
-        if queue.config.worker.stale_after is not None
-        else 300.0
-    )
-    stale_after = timedelta(seconds=stale_seconds)
+    stale_after = _stale_after_delta(queue.config)
     now = datetime.now(UTC)
     if current.heartbeat_at is not None and current.heartbeat_at > now - stale_after:
         return None, None
@@ -574,6 +577,97 @@ def _env_name(config: "QueueConfig", suffix: "str") -> "str":
         if callable(env_name):
             return str(env_name(suffix, namespace=config.names))
     return config.names.environment(suffix.lower())
+
+
+async def _handle_unclaimed_record(
+    queue: "QueueService",
+    record: "QueuedTaskRecord",
+    *,
+    initial_near_due: "bool",
+    initial_retry_count: "int",
+    expected_retry_count: "int | None",
+    expected_execution_ref: "str | None",
+) -> "QueuedTaskRecord | TaskExitCode":
+    """Resolve a missed claim by recovering a stale run or classifying claim loss.
+
+    Returns:
+        A newly claimed record, or the exit code to return to the caller.
+    """
+    current = await queue.get_task(record.id)
+    if current is not None and current.status == "running":
+        claimed, recovered_exit = await _recover_and_claim_stale_record(
+            queue,
+            record,
+            expected_retry_count=expected_retry_count,
+            expected_execution_ref=expected_execution_ref,
+            current=current,
+        )
+        if recovered_exit is not None:
+            return recovered_exit
+        if claimed is not None:
+            return claimed
+    elif _is_near_due_unclaimed(
+        current,
+        initial_near_due=initial_near_due,
+        initial_retry_count=initial_retry_count,
+        expected_retry_count=expected_retry_count,
+        expected_execution_ref=expected_execution_ref,
+    ):
+        _runtime_logger(service=queue).debug(
+            "Queue task is not yet due for claim", extra={"queue_task_id": str(record.id)}
+        )
+        return TaskExitCode.CLAIM_LOST
+    await queue.publish_claim_lost(record, phase="claim")
+    return TaskExitCode.CLAIM_LOST
+
+
+def _is_scheduled_within_window(record: "QueuedTaskRecord", *, now: "datetime") -> "bool":
+    """Return whether an unclaimed record is scheduled ahead within the near-due window."""
+    if record.status not in _UNCLAIMED_STATUSES or record.scheduled_at is None:
+        return False
+    scheduled_at = _ensure_utc_datetime(record.scheduled_at)
+    return now < scheduled_at <= now + _NEAR_DUE_CLAIM_WINDOW
+
+
+def _is_near_due_unclaimed(
+    current: "QueuedTaskRecord | None",
+    *,
+    initial_near_due: "bool",
+    initial_retry_count: "int",
+    expected_retry_count: "int | None",
+    expected_execution_ref: "str | None",
+) -> "bool":
+    """Return whether a missed claim stayed on the same near-due unclaimed attempt."""
+    if (
+        current is None
+        or current.status not in _UNCLAIMED_STATUSES
+        or current.retry_count != initial_retry_count
+        or current.scheduled_at is None
+        or is_external_dispatch_reservation(current.execution_ref)
+    ):
+        return False
+    if expected_retry_count is not None and current.retry_count != expected_retry_count:
+        return False
+    if expected_execution_ref is not None and current.execution_ref != expected_execution_ref:
+        return False
+    now = datetime.now(UTC)
+    if (
+        current.execution_ref is None
+        and current.expires_at is not None
+        and _ensure_utc_datetime(current.expires_at) <= now
+    ):
+        return False
+    scheduled_at = _ensure_utc_datetime(current.scheduled_at)
+    return (now < scheduled_at <= now + _NEAR_DUE_CLAIM_WINDOW) or (initial_near_due and scheduled_at <= now)
+
+
+def _stale_after_delta(config: "QueueConfig") -> "timedelta":
+    """Return the configured stale-heartbeat threshold for inline recovery."""
+    if config.maintenance is not None and config.maintenance.stale_after is not None:
+        return timedelta(seconds=config.maintenance.stale_after)
+    if config.worker.stale_after is not None:
+        return timedelta(seconds=config.worker.stale_after)
+    return timedelta(seconds=300.0)
 
 
 def _runtime_logger(*, config: "QueueConfig | None" = None, service: "QueueService | None" = None) -> "logging.Logger":

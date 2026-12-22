@@ -37,11 +37,24 @@ async def test_dispatch_consume_and_complete(rabbitmq_service: "RabbitMQService"
         record = await queue_backend.get_task(result.id)
         assert record is not None
         consumer = asyncio.create_task(backend.run_consumer(service, max_concurrency=1, drain_timeout=5))
-        await backend.dispatch(service, record)
-        await asyncio.wait_for(completed.wait(), timeout=30)
-        stored = await queue_backend.get_task(result.id)
-        consumer.cancel()
-        await asyncio.gather(consumer, return_exceptions=True)
+        completed_wait = asyncio.create_task(completed.wait())
+        try:
+            await backend.dispatch(service, record)
+            done, _ = await asyncio.wait((consumer, completed_wait), timeout=30, return_when=asyncio.FIRST_COMPLETED)
+            if consumer in done and not completed.is_set():
+                await consumer
+                pytest.fail("RabbitMQ consumer exited before delivering the task.")
+            assert completed.is_set(), "Timed out waiting for RabbitMQ task delivery."
+            stored = await queue_backend.get_task(result.id)
+            for _ in range(100):
+                if stored is not None and stored.status == "completed":
+                    break
+                await asyncio.sleep(0.05)
+                stored = await queue_backend.get_task(result.id)
+        finally:
+            completed_wait.cancel()
+            consumer.cancel()
+            await asyncio.gather(completed_wait, consumer, return_exceptions=True)
 
     assert stored is not None
     assert stored.status == "completed"

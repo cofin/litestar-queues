@@ -80,10 +80,16 @@ The `/_litestar-queues/cloud-tasks` endpoint maps `consume_one()` outcomes to HT
 
 | HTTP Status | Condition | Cloud Tasks Behavior |
 | :--- | :--- | :--- |
-| `204 No Content` | Task completed, permanently failed, was already terminal or cancelled, was a duplicate after `CLAIM_LOST` on a non-running record, was rescheduled for a future retry, or was an expired deferred Cloud Run wakeup (wakeup ref cleared) | Marks the delivery succeeded because storage holds any retry or terminal state |
-| `503 Service Unavailable` | Task is still `running` after `CLAIM_LOST`, `get_task()` fails while checking state after `CLAIM_LOST`, or execution raises a transient error | Retries the HTTP delivery using the Cloud Tasks queue backoff policy |
+| `204 No Content` | Task completed, permanently failed, was already terminal or cancelled, was rescheduled for a future retry, was a stale or far-future duplicate after `CLAIM_LOST`, or was an expired deferred Cloud Run wakeup (wakeup ref cleared) | Marks the delivery succeeded because storage holds any retry or terminal state |
+| `503 Service Unavailable` | Task is still `running` after `CLAIM_LOST`, is a matching `pending` or `scheduled` record that is due or within 5 seconds of `scheduled_at`, is an early deferred Cloud Run wakeup holding a Cloud Tasks wakeup ref, `get_task()` fails while checking state after `CLAIM_LOST`, or execution raises a transient error | Retries the HTTP delivery using the Cloud Tasks queue backoff policy |
 | `400 Bad Request` / `422 Unprocessable Entity` | Malformed JSON body, unknown field, or unsupported protocol `version` | Permanent delivery failure |
 | `401 Unauthorized` / `403 Forbidden` | Missing or invalid OIDC Bearer token rejected by `CloudTasksOIDCGuard` | Rejects unauthorized caller |
+
+When a matching scheduled delivery arrives slightly early, the route waits once and retries `consume_one()` in the same request. This wait runs only when elapsed time plus remaining delay fits within 0.5 seconds, capped at half of `response_margin`.
+
+Deliveries that stay unclaimed and are due or within 5 seconds of `scheduled_at` return `503 Service Unavailable`. Records scheduled more than 5 seconds ahead, expired undispatched records, and records with a non-Cloud-Tasks `execution_ref` return `204 No Content`.
+
+When a request carries `X-CloudTasks-TaskName` and the record holds a Cloud Tasks `execution_ref`, the route checks the short task ID segment after `/tasks/`. Mismatched stale deliveries return `204 No Content`. For missed claims that stay on the same eligible unclaimed attempt within 5 seconds of `scheduled_at`, `consume_one()` skips `task.claim_lost` so normal clock skew does not log ownership-lost warnings.
 
 ## Retry Layers & Inline Stale Recovery
 

@@ -32,6 +32,7 @@ class RabbitMQExecutionBackend(BaseConsumerExecutionBackend):
         "_owns_connection",
         "_publisher_channel",
         "_queue",
+        "_setup_lock",
     )
 
     backend_name: "ClassVar[str]" = "rabbitmq"
@@ -50,6 +51,7 @@ class RabbitMQExecutionBackend(BaseConsumerExecutionBackend):
         self._publisher_channel: "Any | None" = None
         self._consumer_channel: "Any | None" = None
         self._queue: "Any | None" = None
+        self._setup_lock = asyncio.Lock()
 
     @property
     def is_external(self) -> "bool":
@@ -114,6 +116,10 @@ class RabbitMQExecutionBackend(BaseConsumerExecutionBackend):
             raise _NegativePublishError(msg)
 
     async def _get_connection(self) -> "Any":
+        async with self._setup_lock:
+            return await self._get_connection_locked()
+
+    async def _get_connection_locked(self) -> "Any":
         if self._connection is None:
             aio_pika = _aio_pika()
             connection = await aio_pika.connect_robust(
@@ -133,29 +139,50 @@ class RabbitMQExecutionBackend(BaseConsumerExecutionBackend):
         return self._connection
 
     async def _publisher(self) -> "Any":
-        if self._publisher_channel is None or getattr(self._publisher_channel, "is_closed", False):
-            connection = await self._get_connection()
-            channel = await connection.channel(publisher_confirms=True, on_return_raises=True)
+        """Return an open publisher channel, serializing setup and queue declaration.
+
+        RabbitMQ records a new quorum queue before starting its Ra cluster and
+        returns ``existing`` to a second concurrent declaration right away.
+        Holding the setup lock avoids duplicate connections and prevents a
+        concurrent consumer from calling ``basic.consume`` before the first
+        declaration finishes starting the Ra leader.
+
+        Returns:
+            An open publisher channel with publisher confirms enabled.
+        """
+        channel = self._publisher_channel
+        if channel is not None and not getattr(channel, "is_closed", False):
+            return channel
+        async with self._setup_lock:
+            if self._publisher_channel is None or getattr(self._publisher_channel, "is_closed", False):
+                connection = await self._get_connection_locked()
+                channel = await connection.channel(publisher_confirms=True, on_return_raises=True)
+                try:
+                    await self._declare_queue(channel)
+                except BaseException:
+                    await self._close_channel_quietly(channel)
+                    raise
+                self._publisher_channel = channel
+            return self._publisher_channel
+
+    async def _consumer(self, max_concurrency: "int") -> "tuple[Any, Any]":
+        """Open a consumer channel and declare the queue under the setup lock.
+
+        Returns:
+            The configured consumer channel and declared queue.
+        """
+        async with self._setup_lock:
+            connection = await self._get_connection_locked()
+            channel = await connection.channel()
             try:
-                await self._declare_queue(channel)
+                await channel.set_qos(prefetch_count=max_concurrency)
+                queue = await self._declare_queue(channel)
             except BaseException:
                 await self._close_channel_quietly(channel)
                 raise
-            self._publisher_channel = channel
-        return self._publisher_channel
-
-    async def _consumer(self, max_concurrency: "int") -> "tuple[Any, Any]":
-        connection = await self._get_connection()
-        channel = await connection.channel()
-        try:
-            await channel.set_qos(prefetch_count=max_concurrency)
-            queue = await self._declare_queue(channel)
-        except BaseException:
-            await self._close_channel_quietly(channel)
-            raise
-        self._consumer_channel = channel
-        self._queue = queue
-        return channel, queue
+            self._consumer_channel = channel
+            self._queue = queue
+            return channel, queue
 
     @staticmethod
     async def _close_channel_quietly(channel: "Any") -> "None":
@@ -240,29 +267,30 @@ class RabbitMQExecutionBackend(BaseConsumerExecutionBackend):
 
     async def close(self) -> "None":
         """Close open RabbitMQ channels and any AMQP connection owned by this backend."""
-        errors: "list[BaseException]" = []
-        for channel_name in ("_consumer_channel", "_publisher_channel"):
-            channel = getattr(self, channel_name)
-            setattr(self, channel_name, None)
-            close = getattr(channel, "close", None)
-            if channel is not None and close is not None and not getattr(channel, "is_closed", False):
-                try:
-                    await close()
-                except BaseException as exc:  # noqa: BLE001 -- re-raised via _select_lifecycle_error after sibling closes
-                    errors.append(exc)
-        if self._owns_connection:
-            connection = self._connection
-            self._connection = None
-            self._owns_connection = False
-            if connection is not None and not getattr(connection, "is_closed", False):
-                try:
-                    await connection.close()
-                except BaseException as exc:  # noqa: BLE001 -- re-raised via _select_lifecycle_error after sibling closes
-                    errors.append(exc)
-        self._queue = None
-        error = _select_lifecycle_error(errors)
-        if error is not None:
-            raise error
+        async with self._setup_lock:
+            errors: "list[BaseException]" = []
+            for channel_name in ("_consumer_channel", "_publisher_channel"):
+                channel = getattr(self, channel_name)
+                setattr(self, channel_name, None)
+                close = getattr(channel, "close", None)
+                if channel is not None and close is not None and not getattr(channel, "is_closed", False):
+                    try:
+                        await close()
+                    except BaseException as exc:  # noqa: BLE001 -- re-raised via _select_lifecycle_error
+                        errors.append(exc)
+            if self._owns_connection:
+                connection = self._connection
+                self._connection = None
+                self._owns_connection = False
+                if connection is not None and not getattr(connection, "is_closed", False):
+                    try:
+                        await connection.close()
+                    except BaseException as exc:  # noqa: BLE001 -- re-raised via _select_lifecycle_error
+                        errors.append(exc)
+            self._queue = None
+            error = _select_lifecycle_error(errors)
+            if error is not None:
+                raise error
 
 
 class _NegativePublishError(Exception):

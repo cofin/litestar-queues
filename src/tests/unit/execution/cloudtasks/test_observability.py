@@ -14,6 +14,7 @@ the process. The operator's log keeps the original; the shared telemetry gets th
 phase.
 """
 
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -21,7 +22,11 @@ from uuid import uuid4
 import pytest
 
 from litestar_queues import QueueConfig, QueueMaintenanceConfig, QueuePlugin, QueueService, WorkerConfig, task
+from litestar_queues import consumer as consumer_module
+from litestar_queues import models as models_module
+from litestar_queues.backends.memory import backend as memory_backend_module
 from litestar_queues.events import EventDeliveryConfig, InMemoryQueueEventSink, QueueEventsConfig
+from litestar_queues.execution.cloudtasks import routes as routes_module
 from litestar_queues.observability import ObservabilityConfig
 from litestar_queues.task import clear_task_registry
 from tests.unit.execution.cloudtasks._fakes import ServiceUnavailable
@@ -361,8 +366,8 @@ async def delivery(
         )
         http = await stack.enter_async_context(AsyncTestClient(app=Litestar(plugins=[plugin])))
 
-        async def post(task_id: "Any") -> "Any":
-            return await http.post(execution.route_path, json={"version": 1, "task_id": str(task_id)})
+        async def post(task_id: "Any", **kwargs: "Any") -> "Any":
+            return await http.post(execution.route_path, json={"version": 1, "task_id": str(task_id)}, **kwargs)
 
         return SimpleNamespace(http=http, tasks=tasks, runtime=runtime, service=plugin.get_service(), post=post)
 
@@ -715,3 +720,48 @@ async def test_the_operator_log_still_carries_the_original_error(
         await live.service.enqueue(SUCCEEDS)
 
     assert POISONED_API_ERROR in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("offset", "stale_header", "expected_status", "expected_outcome"),
+    [
+        (timedelta(milliseconds=30), False, HTTP_NO_CONTENT, "acknowledged"),
+        (timedelta(seconds=2), False, HTTP_UNAVAILABLE, "retry_scheduled"),
+        (timedelta(hours=1), False, HTTP_NO_CONTENT, "duplicate"),
+        (timedelta(seconds=2), True, HTTP_NO_CONTENT, "duplicate"),
+    ],
+)
+async def test_early_delivery_records_expected_outcome(
+    delivery: "Callable[..., Any]",
+    monkeypatch: "pytest.MonkeyPatch",
+    *,
+    offset: "timedelta",
+    stale_header: "bool",
+    expected_status: "int",
+    expected_outcome: "str",
+) -> "None":
+    """Early deliveries map onto the existing fixed delivery-outcome vocabulary."""
+    live = await delivery()
+    clock = [datetime.now(UTC)]
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz: "Any" = None) -> "_Clock":
+            return cls.fromtimestamp(clock[0].timestamp(), tz)
+
+    async def fake_sleep(seconds: "float") -> "None":
+        clock[0] += timedelta(seconds=seconds)
+
+    for module in (routes_module, consumer_module, models_module, memory_backend_module):
+        monkeypatch.setattr(module, "datetime", _Clock)
+    monkeypatch.setattr(routes_module, "asyncio", SimpleNamespace(sleep=fake_sleep))
+    monkeypatch.setattr(routes_module, "time", SimpleNamespace(monotonic=lambda: 100.0))
+
+    record = await live.service.enqueue(succeeds, scheduled_at=clock[0] + offset)
+    headers = {"X-CloudTasks-TaskName": "lq-stale-r0-old"} if stale_header else {}
+    response = await live.post(record.id, headers=headers)
+
+    outcomes = live.runtime.outcomes(DELIVERY_METRIC, DELIVERY_LABEL)
+    assert response.status_code == expected_status
+    assert outcomes == [expected_outcome]
+    assert set(outcomes) <= DELIVERY_OUTCOMES

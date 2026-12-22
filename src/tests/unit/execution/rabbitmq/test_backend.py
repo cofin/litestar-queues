@@ -426,3 +426,157 @@ def test_definitive_publish_error_excludes_nonexistent_nack_error() -> "None":
     assert _is_definitive_publish_error(DeliveryError(), fake_aio_pika) is True
     assert _is_definitive_publish_error(PublishError(), fake_aio_pika) is True
     assert _is_definitive_publish_error(NackError(), fake_aio_pika) is False
+
+
+class _CoordinatedChannel:
+    def __init__(self, *, is_publisher: "bool", state: "_CoordinatedBroker") -> "None":
+        self.is_publisher = is_publisher
+        self._state = state
+        self.is_closed = False
+        self.closed = False
+
+    async def set_qos(self, *, prefetch_count: "int") -> "None":
+        del prefetch_count
+
+    async def declare_queue(self, name: "str", **_kwargs: "object") -> "object":
+        self._state.active_declares += 1
+        self._state.max_active_declares = max(self._state.max_active_declares, self._state.active_declares)
+        self._state.declarations.append((name, self.is_publisher))
+        try:
+            if len(self._state.declarations) == 1:
+                self._state.first_declare_entered.set()
+                await self._state.release_declare.wait()
+            return object()
+        finally:
+            self._state.active_declares -= 1
+
+    async def close(self) -> "None":
+        self.closed = True
+        self.is_closed = True
+
+
+class _CoordinatedConnection:
+    server_properties = {"version": "4.4.2"}
+
+    def __init__(self, state: "_CoordinatedBroker") -> "None":
+        self._state = state
+        self.is_closed = False
+        self.closed = False
+        self.channels: "list[_CoordinatedChannel]" = []
+
+    async def channel(self, **kwargs: "object") -> "_CoordinatedChannel":
+        channel = _CoordinatedChannel(is_publisher=bool(kwargs.get("publisher_confirms")), state=self._state)
+        self.channels.append(channel)
+        return channel
+
+    async def close(self) -> "None":
+        self.closed = True
+        self.is_closed = True
+
+
+class _CoordinatedBroker:
+    def __init__(self) -> "None":
+        self.connections: "list[_CoordinatedConnection]" = []
+        self.declarations: "list[tuple[str, bool]]" = []
+        self.active_declares = 0
+        self.max_active_declares = 0
+        self.first_connect_entered = asyncio.Event()
+        self.release_connect = asyncio.Event()
+        self.first_declare_entered = asyncio.Event()
+        self.release_declare = asyncio.Event()
+
+    async def connect_robust(self, _url: "str", *, timeout: "float") -> "_CoordinatedConnection":
+        del timeout
+        connection = _CoordinatedConnection(self)
+        self.connections.append(connection)
+        if len(self.connections) == 1:
+            self.first_connect_entered.set()
+            await self.release_connect.wait()
+        return connection
+
+
+@pytest.mark.parametrize("first_caller", ["publisher", "consumer"])
+async def test_concurrent_setup_shares_connection_and_serializes_declare(
+    monkeypatch: "pytest.MonkeyPatch", first_caller: "str"
+) -> "None":
+    """Concurrent publisher and consumer setup opens one connection and runs declarations one at a time."""
+    broker = _CoordinatedBroker()
+    monkeypatch.setattr(
+        "litestar_queues.execution.rabbitmq.backend._aio_pika",
+        lambda: SimpleNamespace(connect_robust=broker.connect_robust),
+    )
+    backend = RabbitMQExecutionBackend(
+        execution_config=RabbitMQExecutionConfig(amqp_url="amqp://localhost", queue_name="tasks")
+    )
+
+    if first_caller == "publisher":
+        first_pub = asyncio.create_task(backend._publisher())
+        await asyncio.wait_for(broker.first_connect_entered.wait(), timeout=1.0)
+        second_pub = asyncio.create_task(backend._publisher())
+        consumer = asyncio.create_task(backend._consumer(2))
+        waiters: "tuple[asyncio.Task[Any], ...]" = (second_pub, consumer)
+    else:
+        consumer = asyncio.create_task(backend._consumer(2))
+        await asyncio.wait_for(broker.first_connect_entered.wait(), timeout=1.0)
+        first_pub = asyncio.create_task(backend._publisher())
+        second_pub = asyncio.create_task(backend._publisher())
+        waiters = (first_pub, second_pub)
+
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert len(broker.connections) == 1
+
+    broker.release_connect.set()
+    await asyncio.wait_for(broker.first_declare_entered.wait(), timeout=1.0)
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert len(broker.declarations) == 1
+    assert all(not waiter.done() for waiter in waiters)
+
+    broker.release_declare.set()
+    pub_one, pub_two, (consumer_channel, _queue) = await asyncio.wait_for(
+        asyncio.gather(first_pub, second_pub, consumer), timeout=1.0
+    )
+
+    assert len(broker.connections) == 1
+    assert broker.max_active_declares == 1
+    assert pub_one is pub_two
+    assert pub_one is not consumer_channel
+    assert broker.declarations == [("tasks", first_caller == "publisher"), ("tasks", first_caller != "publisher")]
+    assert len(broker.connections[0].channels) == 2
+
+    await backend.close()
+    assert broker.connections[0].closed is True
+    assert all(channel.closed for channel in broker.connections[0].channels)
+
+
+async def test_close_waits_for_in_flight_setup_and_closes_created_resources(
+    monkeypatch: "pytest.MonkeyPatch",
+) -> "None":
+    """Closing during an active setup waits for setup to finish and closes its new resources."""
+    broker = _CoordinatedBroker()
+    broker.release_declare.set()
+    monkeypatch.setattr(
+        "litestar_queues.execution.rabbitmq.backend._aio_pika",
+        lambda: SimpleNamespace(connect_robust=broker.connect_robust),
+    )
+    backend = RabbitMQExecutionBackend(
+        execution_config=RabbitMQExecutionConfig(amqp_url="amqp://localhost", queue_name="tasks")
+    )
+
+    setup = asyncio.create_task(backend._publisher())
+    await asyncio.wait_for(broker.first_connect_entered.wait(), timeout=1.0)
+    closing = asyncio.create_task(backend.close())
+    await asyncio.sleep(0)
+    assert not closing.done()
+
+    broker.release_connect.set()
+    await asyncio.wait_for(asyncio.gather(setup, closing), timeout=1.0)
+
+    assert len(broker.connections) == 1
+    assert broker.connections[0].closed is True
+    assert len(broker.connections[0].channels) == 1
+    assert broker.connections[0].channels[0].closed is True
+    assert backend._connection is None
+    assert backend._publisher_channel is None
+    assert backend._owns_connection is False
