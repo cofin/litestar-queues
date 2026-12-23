@@ -765,6 +765,43 @@ async def test_consume_one_recovers_and_executes_stale_running_record() -> "None
     assert result.result == 42
 
 
+async def test_consume_one_keeps_execution_ref_when_recovering_its_own_stale_attempt() -> "None":
+    """A container restarted inside the same execution stays linked to that execution."""
+    observed: "list[str | None]" = []
+    queue_backend = InMemoryQueueBackend()
+
+    @task("tasks.consumer_stale_inline_ref", retries=1)
+    async def stale_inline_ref() -> "None":
+        current = await queue_backend.get_task(record.id)
+        assert current is not None
+        observed.append(current.execution_ref)
+
+    async with QueueService(
+        QueueConfig(
+            worker=WorkerConfig(placement="external", stale_after=30.0),
+            queue_backend="memory",
+            execution_backend="cloudrun",
+        ),
+        queue_backend=queue_backend,
+    ) as service:
+        record = await queue_backend.enqueue(
+            "tasks.consumer_stale_inline_ref", execution_backend="cloudrun", max_retries=1
+        )
+        await queue_backend.set_execution_ref(record.id, "cloudrun", "executions/run-1", execution_profile="small")
+        claimed = await queue_backend.claim_task(record.id)
+        assert claimed is not None
+        claimed.heartbeat_at = datetime.now(UTC) - timedelta(seconds=60)
+
+        exit_code = await consume_one(service, record.id)
+        stored = await queue_backend.get_task(record.id)
+
+    assert exit_code == TaskExitCode.SUCCESS
+    assert observed == ["executions/run-1"]
+    assert stored is not None
+    assert stored.execution_ref == "executions/run-1"
+    assert stored.execution_profile == "small"
+
+
 async def test_consume_one_recovers_and_fails_stale_running_record_without_retries() -> "None":
     from datetime import datetime, timedelta
 

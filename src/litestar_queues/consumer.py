@@ -164,6 +164,7 @@ async def _recover_and_claim_stale_record(
     now = datetime.now(UTC)
     if current.heartbeat_at is not None and current.heartbeat_at > now - stale_after:
         return None, None
+    previous_ref = current.execution_ref
     recovery = await queue.recover_stale_tasks(stale_after=stale_after, redispatch=False, include_resident_only=False)
     sibling_ids = [tid for tid in recovery.requeued_task_ids if tid != record.id]
     if sibling_ids:
@@ -185,7 +186,31 @@ async def _recover_and_claim_stale_record(
         return None, TaskExitCode.FAILURE
     if expired is not None:
         return None, TaskExitCode.CLAIM_LOST
+    if claimed is not None and previous_ref is not None:
+        await _restore_execution_ref(queue, claimed, previous_ref)
     return claimed, None
+
+
+async def _restore_execution_ref(queue: "QueueService", claimed: "QueuedTaskRecord", execution_ref: "str") -> "None":
+    """Relink a record recovered inline to the execution or delivery that is running it.
+
+    Stale recovery clears ``execution_ref`` because a requeued task normally
+    gets a new dispatch. Inline recovery keeps running under the original
+    dispatch, which still needs the reference for cancellation, reconciliation,
+    and broker acknowledgement.
+    """
+    try:
+        await queue.get_queue_backend().set_execution_ref(
+            claimed.id, claimed.execution_backend, execution_ref, execution_profile=claimed.execution_profile
+        )
+    except Exception:
+        logger.warning(
+            "Failed to restore execution reference after stale recovery",
+            exc_info=True,
+            extra={"queue_task_id": str(claimed.id), "queue_task_name": claimed.task_name},
+        )
+        return
+    claimed.execution_ref = execution_ref
 
 
 async def _retire_unresolvable_record(queue: "QueueService", claimed: "QueuedTaskRecord") -> "TaskExitCode":

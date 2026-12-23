@@ -2899,12 +2899,28 @@ class SQLSpecQueueBackend(BaseQueueBackend):
                 raise
 
     async def _reset_broken_advisory_session(self) -> "None":
+        """Forget all tracked locks, release them on the server, and close the shared session."""
         for entry in self._advisory_locks.values():
             if entry.timer_handle is not None:
                 entry.timer_handle.cancel()
                 entry.timer_handle = None
         self._advisory_locks.clear()
-        await self._close_advisory_session(suppress_errors=True)
+        try:
+            if self._advisory_driver is not None:
+                await self._unlock_all_advisory_keys(self._advisory_driver)
+        finally:
+            await self._close_advisory_session(suppress_errors=True)
+
+    async def _unlock_all_advisory_keys(self, driver: "SQLSpecDriver") -> "None":
+        """Release every session lock so a surviving connection returns to its pool without any.
+
+        Not every driver pool clears session locks when a connection is returned.
+        """
+        with suppress(Exception):
+            await driver.rollback()
+        with suppress(Exception):
+            await self._select_one_row(driver, "SELECT CAST(pg_advisory_unlock_all() AS TEXT) AS released", {})
+            await _commit_single_statement(driver)
 
     async def _rollback_and_unlock_advisory_key(self, driver: "SQLSpecDriver", classid: "int", objid: "int") -> "None":
         cleanup_ok = True
@@ -2951,10 +2967,7 @@ class SQLSpecQueueBackend(BaseQueueBackend):
                     )
                     await self._reset_broken_advisory_session()
                     continue
-                if not self._advisory_locks:
-                    await self._close_advisory_session(suppress_errors=True)
-                else:
-                    await self._reset_broken_advisory_session()
+                await self._reset_broken_advisory_session()
                 raise
             else:
                 return True

@@ -2142,32 +2142,15 @@ async def test_sqlspec_duckdb_uses_the_non_returning_paths(
         invoked.add("enqueue")
         return await original_enqueue(self, record)
 
-    async def spy_complete(
-        self: "SQLSpecQueueBackend", task_id: "UUID", *, result: "Any" = None, expected_retry_count: "int | None" = None
-    ) -> "QueuedTaskRecord | None":
+    async def spy_complete(self: "SQLSpecQueueBackend", task_id: "UUID", **kwargs: "Any") -> "QueuedTaskRecord | None":
         invoked.add("complete")
-        return await original_complete(self, task_id, result=result, expected_retry_count=expected_retry_count)
+        return await original_complete(self, task_id, **kwargs)
 
     async def spy_fail(
-        self: "SQLSpecQueueBackend",
-        task_id: "UUID",
-        error: "str",
-        *,
-        retry: "bool" = True,
-        expected_retry_count: "int | None" = None,
-        retry_at: "datetime | None" = None,
-        queued_at: "datetime | None" = None,
+        self: "SQLSpecQueueBackend", task_id: "UUID", error: "str", **kwargs: "Any"
     ) -> "QueuedTaskRecord | None":
         invoked.add("fail")
-        return await original_fail(
-            self,
-            task_id,
-            error,
-            retry=retry,
-            expected_retry_count=expected_retry_count,
-            retry_at=retry_at,
-            queued_at=queued_at,
-        )
+        return await original_fail(self, task_id, error, **kwargs)
 
     monkeypatch.setattr(SQLSpecQueueBackend, "_enqueue_without_returning", spy_enqueue)
     monkeypatch.setattr(SQLSpecQueueBackend, "_complete_task_without_returning", spy_complete)

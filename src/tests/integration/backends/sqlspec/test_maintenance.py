@@ -226,6 +226,9 @@ async def test_sqlspec_advisory_lock_renews_returns_released_and_unlocks_on_comm
             if "pg_try_advisory_lock" in str(statement):
                 events.append("try_lock")
                 return [{"acquired": True}]
+            if "pg_advisory_unlock_all" in str(statement):
+                events.append("unlock_all")
+                return [{"released": ""}]
             if "pg_advisory_unlock" in str(statement):
                 events.append("unlock")
                 return [{"released": unlock_returns}]
@@ -267,7 +270,7 @@ async def test_sqlspec_advisory_lock_renews_returns_released_and_unlocks_on_comm
         fail_acquire_commit = True
         with pytest.raises(ConnectionError, match="commit failed"):
             await backend.acquire_maintenance("sweep", "tok-fail", ttl=timedelta(seconds=30))
-        assert events == ["try_lock", "commit", "rollback", "unlock", "commit"]
+        assert events == ["try_lock", "commit", "rollback", "unlock", "commit", "rollback", "unlock_all", "commit"]
 
         events.clear()
         fail_acquire_commit = False
@@ -322,6 +325,55 @@ async def test_sqlspec_postgres_advisory_lock_multiplexes_four_worker_locks_on_s
         claimed = await first.claim_task(record.id)
         assert claimed is not None
         assert claimed.id == record.id
+    finally:
+        await first.close()
+        await _drop_advisory_test_tables(second, queue_table)
+        await second.close()
+
+
+@pytest.mark.parametrize("adapter_name", ["asyncpg", "psycopg_async", "psycopg_sync", "psqlpy"])
+async def test_sqlspec_postgres_advisory_locks_are_free_after_cancelled_acquire(
+    adapter_name: "str",
+    postgres_service: "PostgresService",
+    request: "pytest.FixtureRequest",
+    monkeypatch: "pytest.MonkeyPatch",
+) -> "None":
+    """Resetting the shared session releases every lock before its connection returns to the pool."""
+    queue_table = table_name_for_test("lq_adv_cancel", adapter_name, request.node.nodeid)
+    first, second = (
+        SQLSpecQueueBackend(
+            backend_config=SQLSpecBackendConfig(
+                sqlspec_config=_postgres_advisory_config(adapter_name, postgres_service, max_size=2),
+                queue_table_name=queue_table,
+                maintenance_coordination="advisory_lock",
+                worker_wakeups=None,
+            )
+        )
+        for _ in range(2)
+    )
+    original_select = SQLSpecQueueBackend._select_one_row
+
+    async def cancel_after_lock(
+        self: "SQLSpecQueueBackend", driver: "Any", statement: "Any", *args: "Any", **kwargs: "Any"
+    ) -> "Any":
+        row = await original_select(self, driver, statement, *args, **kwargs)
+        if "pg_try_advisory_lock" in str(statement):
+            raise asyncio.CancelledError
+        return row
+
+    ttl = timedelta(seconds=30)
+    await first.open()
+    await first.create_schema()
+    await second.open()
+    try:
+        assert await first.acquire_worker_lock("stale_recovery", ttl=ttl) is True
+        with monkeypatch.context() as patch:
+            patch.setattr(SQLSpecQueueBackend, "_select_one_row", cancel_after_lock)
+            with pytest.raises(asyncio.CancelledError):
+                await first.acquire_worker_lock("expiry_sweep", ttl=ttl)
+
+        assert await second.acquire_worker_lock("stale_recovery", ttl=ttl) is True
+        assert await second.acquire_worker_lock("expiry_sweep", ttl=ttl) is True
     finally:
         await first.close()
         await _drop_advisory_test_tables(second, queue_table)
