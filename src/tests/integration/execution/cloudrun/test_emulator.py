@@ -4,6 +4,7 @@ import logging
 import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
@@ -24,6 +25,7 @@ from tests.integration.execution.cloudrun.helpers import (
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+    from pathlib import Path
 
     from litestar_queues.execution.cloudrun.typing import CloudRunJobsClient
     from litestar_queues.models import HeartbeatTouch, HeartbeatTouchResult
@@ -608,6 +610,7 @@ async def test_cloudrun_reconcile_does_not_terminal_write_after_stale_retry_reas
     assert stored is not None
     assert stored.status == "pending"
     assert stored.retry_count == 1
+    assert stored.execution_ref is None
     assert stored.result is None
 
 
@@ -978,3 +981,123 @@ async def test_cancel_task_leaves_the_record_running_when_cloud_run_refuses() ->
 
         stored = await queue_backend.get_task(record.id)
         assert stored and stored.status == "pending"
+
+
+@pytest.mark.parametrize("initial_status", ["pending", "scheduled"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(
+            (
+                FakeCloudRunExecution(failed_count=1, conditions=[SimpleNamespace(message="container crash")]),
+                1,
+                "pending",
+                1,
+            ),
+            id="failed_retry",
+        ),
+        pytest.param(
+            (
+                FakeCloudRunExecution(failed_count=1, conditions=[SimpleNamespace(message="container crash")]),
+                0,
+                "failed",
+                0,
+            ),
+            id="failed_terminal",
+        ),
+        pytest.param((FakeCloudRunExecution(succeeded_count=1), 0, "failed", 0), id="succeeded_unclaimed"),
+        pytest.param((FakeCloudRunExecution(cancelled_count=1), 1, "cancelled", 0), id="cancelled"),
+    ],
+)
+async def test_cloudrun_reconcile_handles_preclaim_outcomes_on_sqlspec_sqlite(
+    tmp_path: "Path", initial_status: "str", case: "tuple[FakeCloudRunExecution, int, str, int]"
+) -> "None":
+    execution, max_retries, expected_status, expected_retry_count = case
+    pytest.importorskip("aiosqlite")
+    pytest.importorskip("sqlspec")
+    from sqlspec.adapters.aiosqlite import AiosqliteConfig
+
+    from litestar_queues.backends.sqlspec import SQLSpecBackendConfig, SQLSpecQueueBackend
+    from litestar_queues.execution.cloudrun import CloudRunExecutionBackend, CloudRunExecutionConfig
+
+    queue_backend = SQLSpecQueueBackend(
+        backend_config=SQLSpecBackendConfig(
+            sqlspec_config=AiosqliteConfig(connection_config={"database": str(tmp_path / "cloudrun_preclaim.db")}),
+            worker_wakeups=None,
+        )
+    )
+    cloudrun_backend = CloudRunExecutionBackend(
+        execution_config=CloudRunExecutionConfig(
+            project_id="test-project", job_name="worker", schedules_on_enqueue=False
+        ),
+        executions_client=FakeExecutionsClient(execution),
+    )
+    async with QueueService(
+        QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="sqlspec", execution_backend="cloudrun"),
+        queue_backend=queue_backend,
+        execution_backend=cloudrun_backend,
+    ) as service:
+        await queue_backend.create_schema()
+        scheduled_at = datetime.now(UTC) + timedelta(minutes=5) if initial_status == "scheduled" else None
+        record = await queue_backend.enqueue(
+            "tasks.sqlspec_preclaim", execution_backend="cloudrun", max_retries=max_retries, scheduled_at=scheduled_at
+        )
+        assert record.status == initial_status
+        await queue_backend.set_execution_ref(record.id, "cloudrun", "executions/preclaim-sqlite")
+
+        reconciled = await service.reconcile_external()
+        stored = await queue_backend.get_task(record.id)
+
+    assert reconciled == 1
+    assert stored is not None
+    assert stored.status == expected_status
+    assert stored.retry_count == expected_retry_count
+    if expected_status == "pending":
+        assert stored.execution_ref is None
+
+
+async def test_cloudrun_retry_failure_clears_execution_ref_so_reconcile_leaves_retry_intact(tmp_path: "Path") -> "None":
+    pytest.importorskip("aiosqlite")
+    pytest.importorskip("sqlspec")
+    from sqlspec.adapters.aiosqlite import AiosqliteConfig
+
+    from litestar_queues.backends.sqlspec import SQLSpecBackendConfig, SQLSpecQueueBackend
+    from litestar_queues.consumer import TaskExitCode, consume_one
+    from litestar_queues.execution.cloudrun import CloudRunExecutionBackend, CloudRunExecutionConfig
+
+    @task("tasks.cloudrun_retry_clear", retries=1)
+    async def flaky_task() -> "None":
+        msg = "transient boom"
+        raise RuntimeError(msg)
+
+    queue_backend = SQLSpecQueueBackend(
+        backend_config=SQLSpecBackendConfig(
+            sqlspec_config=AiosqliteConfig(connection_config={"database": str(tmp_path / "cloudrun_retry.db")}),
+            worker_wakeups=None,
+        )
+    )
+    cloudrun_backend = CloudRunExecutionBackend(
+        execution_config=CloudRunExecutionConfig(
+            project_id="test-project", job_name="worker", schedules_on_enqueue=False
+        ),
+        executions_client=FakeExecutionsClient(FakeCloudRunExecution(succeeded_count=1)),
+    )
+    async with QueueService(
+        QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="sqlspec", execution_backend="cloudrun"),
+        queue_backend=queue_backend,
+        execution_backend=cloudrun_backend,
+    ) as service:
+        await queue_backend.create_schema()
+        record = await queue_backend.enqueue("tasks.cloudrun_retry_clear", execution_backend="cloudrun", max_retries=1)
+        await queue_backend.set_execution_ref(record.id, "cloudrun", "executions/attempt-0")
+
+        exit_code = await consume_one(service, record.id)
+        reconciled = await service.reconcile_external()
+        stored = await queue_backend.get_task(record.id)
+
+    assert exit_code is TaskExitCode.FAILURE
+    assert reconciled == 0
+    assert stored is not None
+    assert stored.status == "pending"
+    assert stored.retry_count == 1
+    assert stored.execution_ref is None

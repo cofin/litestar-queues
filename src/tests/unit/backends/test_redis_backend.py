@@ -1204,13 +1204,16 @@ class _CountingRedisClient:
         if not mapping:
             return [0]
         expected_status, expected_retry, new_status = args[2], args[3], args[4]
+        expected_ref = args[13]
         if expected_status and mapping.get("status") != expected_status:
             return [0]
         if expected_retry and mapping.get("retry_count") != expected_retry:
             return [0]
+        if expected_ref and (mapping.get("execution_ref") or "") != expected_ref:
+            return [0]
         if new_status:
             mapping["status"] = new_status
-        for idx in range(13, len(args), 2):
+        for idx in range(14, len(args), 2):
             mapping[args[idx]] = args[idx + 1]
         return [1]
 
@@ -1569,3 +1572,37 @@ async def test_redis_expire_overdue_conditional_prune_preserves_released_task() 
 
     assert expired == []
     assert str(record.id) in client.zsets[backend._maintenance_expiry_key]
+
+
+async def test_redis_cancel_complete_and_fail_pass_execution_ref_and_status_fences() -> "None":
+    client = _CountingRedisClient()
+    backend = RedisQueueBackend(backend_config=RedisBackendConfig(client=cast("Any", client)))
+    record = QueuedTaskRecord(
+        task_name="tasks.fenced", status="pending", execution_backend="cloudrun", execution_ref="executions/run-1"
+    )
+    client.hashes[backend._task_key(record.id)] = backend._record_to_mapping(record)
+
+    assert await backend.cancel_task(record.id, expected_execution_ref="executions/other") is False
+    assert await backend.cancel_task(record.id, expected_execution_ref="executions/run-1") is True
+    assert client.hashes[backend._task_key(record.id)]["status"] == "cancelled"
+
+    client.evalsha_calls.clear()
+    await backend.complete_task(
+        record.id, result={"ok": True}, expected_retry_count=0, expected_execution_ref="executions/run-1"
+    )
+    complete_call = client.evalsha_calls[-1]
+    assert complete_call[0] == script_sha(redis_backend_module._COMPLETE_SCRIPT)
+    assert complete_call[-1] == "executions/run-1"
+
+    await backend.fail_task(
+        record.id,
+        "boom",
+        retry=True,
+        expected_retry_count=0,
+        expected_execution_ref="executions/run-1",
+        expected_status="unclaimed",
+        clear_execution_ref=True,
+    )
+    fail_call = client.evalsha_calls[-1]
+    assert fail_call[0] == script_sha(redis_backend_module._FAIL_SCRIPT)
+    assert fail_call[-3:] == ("executions/run-1", "unclaimed", "1")

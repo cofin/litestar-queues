@@ -13,14 +13,16 @@ import pytest
 from litestar_queues import QueueConfig, QueueMaintenanceConfig, QueueService, WorkerConfig
 from litestar_queues.backends.base import EXTERNAL_DISPATCH_RESERVATION_PREFIX
 from litestar_queues.backends.memory import InMemoryQueueBackend
+from litestar_queues.events import EventDeliveryConfig, InMemoryQueueEventSink, QueueEventsConfig
 from litestar_queues.exceptions import QueueConfigurationError
 from litestar_queues.execution.base import DispatchRepairResult
 from litestar_queues.execution.cloudrun import CloudRunExecutionBackend, CloudRunExecutionConfig
 from litestar_queues.execution.cloudrun import backend as backend_module
 from litestar_queues.execution.cloudrun.backend import _is_not_found_error
 from litestar_queues.execution.cloudtasks import CloudTasksExecutionBackend, CloudTasksExecutionConfig
+from litestar_queues.maintenance import QueueMaintenanceService
 from litestar_queues.models import QueuedTaskRecord
-from litestar_queues.task import clear_task_registry, task
+from litestar_queues.task import RetryBackoff, ScheduleConfig, clear_task_registry, task
 from tests.integration.execution.cloudrun.helpers import FakeCloudRunExecution, FakeExecutionsClient, FakeJobsClient
 from tests.unit.execution.cloudtasks._fakes import FakeCloudTasksClient
 
@@ -528,3 +530,315 @@ async def test_concurrent_close_closes_owned_clients_once(monkeypatch: "pytest.M
     await first
 
     assert jobs_client.exit_calls == 1
+
+
+@pytest.mark.parametrize("initial_status", ["pending", "scheduled"])
+@pytest.mark.parametrize(
+    ("execution", "expected_status", "expected_event", "expected_rescheduled"),
+    [
+        pytest.param(
+            FakeCloudRunExecution(failed_count=1, conditions=[SimpleNamespace(message="image pull failed")]),
+            "failed",
+            "task.failed",
+            True,
+            id="preclaim_failed",
+        ),
+        pytest.param(
+            FakeCloudRunExecution(succeeded_count=1), "failed", "task.failed", True, id="preclaim_succeeded_unclaimed"
+        ),
+        pytest.param(
+            FakeCloudRunExecution(cancelled_count=1), "cancelled", "task.cancelled", False, id="preclaim_cancelled"
+        ),
+    ],
+)
+async def test_reconcile_preclaim_outcomes_emit_events_hooks_and_reschedule(
+    initial_status: "str",
+    execution: "FakeCloudRunExecution",
+    expected_status: "str",
+    expected_event: "str",
+    expected_rescheduled: "bool",
+) -> "None":
+    final_failures: "list[tuple[str, str]]" = []
+
+    async def on_final_failure(record: "QueuedTaskRecord", exc: "BaseException") -> "None":
+        final_failures.append((str(record.id), str(exc)))
+
+    @task(
+        "tasks.cloudrun.preclaim_terminal",
+        retries=0,
+        execution_backend="cloudrun",
+        interval=60,
+        on_final_failure=on_final_failure,
+    )
+    async def preclaim_task() -> "None":
+        return None
+
+    sink = InMemoryQueueEventSink()
+    queue_backend = InMemoryQueueBackend()
+    backend = CloudRunExecutionBackend(
+        execution_config=CloudRunExecutionConfig(
+            project_id="example-project", job_name="worker-job", schedules_on_enqueue=False
+        ),
+        executions_client=cast("CloudRunExecutionsClient", FakeExecutionsClient(execution)),
+    )
+
+    async with QueueService(
+        QueueConfig(
+            queue_backend="memory",
+            execution_backend="cloudrun",
+            worker=WorkerConfig(placement="external"),
+            events=QueueEventsConfig(delivery=EventDeliveryConfig(sinks=(sink,), buffer=None)),
+            error_sanitizer=lambda exc, _record: f"sanitized:{exc}",
+        ),
+        queue_backend=queue_backend,
+        execution_backend=backend,
+    ) as service:
+        scheduled_at = datetime.now(UTC) + timedelta(minutes=2) if initial_status == "scheduled" else None
+        record = await queue_backend.enqueue(
+            preclaim_task.name,
+            execution_backend="cloudrun",
+            max_retries=0,
+            scheduled_at=scheduled_at,
+            metadata={"schedule": ScheduleConfig(task_name=preclaim_task.name, interval=60).as_metadata()},
+        )
+        assert record.status == initial_status
+        await queue_backend.set_execution_ref(record.id, "cloudrun", "executions/preclaim-1")
+
+        reconciled = await service.reconcile_external()
+        stored = await queue_backend.get_task(record.id)
+        all_records = (await queue_backend.list_tasks(task_name=preclaim_task.name)).items
+
+    assert reconciled == 1
+    assert stored is not None
+    assert stored.status == expected_status
+    matching_events = [event for event in sink.events if event.type == expected_event]
+    assert len(matching_events) == 1
+    assert matching_events[0].payload["reconciled"] is True
+    assert matching_events[0].attempt == 1
+    if expected_status == "failed":
+        assert stored.error is not None and stored.error.startswith("sanitized:")
+        assert len(final_failures) == 1
+        assert final_failures[0][0] == str(record.id)
+    else:
+        assert final_failures == []
+    assert (len(all_records) == 2) is expected_rescheduled
+
+
+@pytest.mark.parametrize(
+    ("schedules_on_enqueue", "use_backoff", "deferred_scheduler", "expected_status", "expect_ref_prefix"),
+    [
+        pytest.param(True, False, None, "pending", "projects/test/", id="due_immediate_dispatch"),
+        pytest.param(True, True, "cloudtasks", "scheduled", "projects/example-project/locations/", id="delayed_wakeup"),
+        pytest.param(True, True, None, "scheduled", None, id="delayed_without_scheduler"),
+        pytest.param(False, False, None, "pending", None, id="polled_mode_leaves_ref_none"),
+    ],
+)
+async def test_reconcile_retryable_failure_respects_backoff_dispatches_and_counts(
+    schedules_on_enqueue: "bool",
+    use_backoff: "bool",
+    deferred_scheduler: "str | None",
+    expected_status: "str",
+    expect_ref_prefix: "str | None",
+) -> "None":
+    retry_backoff = RetryBackoff(initial_delay=60.0) if use_backoff else None
+
+    @task("tasks.cloudrun.reconcile_retry", retries=2, retry_backoff=retry_backoff, execution_backend="cloudrun")
+    async def retryable_task() -> "None":
+        return None
+
+    sink = InMemoryQueueEventSink()
+    jobs_client = FakeJobsClient()
+    tasks_client = FakeCloudTasksClient()
+    cloudtasks_cfg = _cloudtasks_config()
+    cloudrun_cfg = CloudRunExecutionConfig(
+        project_id="example-project",
+        job_name="worker-job",
+        schedules_on_enqueue=schedules_on_enqueue,
+        deferred_scheduler=cast("Any", deferred_scheduler),
+    )
+    cloudrun_backend = CloudRunExecutionBackend(
+        execution_config=cloudrun_cfg,
+        jobs_client=cast("CloudRunJobsClient", jobs_client),
+        executions_client=cast(
+            "CloudRunExecutionsClient",
+            FakeExecutionsClient(FakeCloudRunExecution(failed_count=1, conditions=[SimpleNamespace(message="oom")])),
+        ),
+    )
+    queue_backend = InMemoryQueueBackend()
+    extra_backends = (cloudtasks_cfg,) if deferred_scheduler == "cloudtasks" else ()
+
+    async with QueueService(
+        QueueConfig(
+            queue_backend="redis" if deferred_scheduler == "cloudtasks" else "memory",
+            execution_backend=cloudrun_cfg,
+            execution_backends=extra_backends,
+            worker=WorkerConfig(placement="external"),
+            events=QueueEventsConfig(delivery=EventDeliveryConfig(sinks=(sink,), buffer=None)),
+        ),
+        queue_backend=queue_backend,
+        execution_backend=cloudrun_backend,
+    ) as service:
+        if deferred_scheduler == "cloudtasks":
+            service._execution_backends["cloudtasks"] = CloudTasksExecutionBackend(
+                execution_config=cloudtasks_cfg, client=tasks_client
+            )
+        record = await queue_backend.enqueue(
+            retryable_task.name, execution_backend="cloudrun", max_retries=2, metadata=retryable_task.metadata()
+        )
+        await queue_backend.set_execution_ref(record.id, "cloudrun", "executions/run-initial")
+
+        reconciled = await service.reconcile_external()
+        stored = await queue_backend.get_task(record.id)
+
+    assert reconciled == 1
+    assert stored is not None
+    assert stored.status == expected_status
+    assert stored.retry_count == 1
+    if expect_ref_prefix is None:
+        assert stored.execution_ref is None
+    else:
+        assert stored.execution_ref is not None
+        assert stored.execution_ref.startswith(expect_ref_prefix)
+    failed_events = [event for event in sink.events if event.type == "task.failed"]
+    assert len(failed_events) == 1
+    assert failed_events[0].attempt == 1
+    assert failed_events[0].payload["will_retry"] is True
+    assert failed_events[0].payload["reconciled"] is True
+    if use_backoff:
+        assert failed_events[0].payload["retry_delay"] >= 60.0
+        assert failed_events[0].payload["retry_at"] is not None
+
+
+async def test_reconcile_running_completion_emits_event_and_respects_maintenance_resident_only() -> "None":
+    schedule = ScheduleConfig(task_name="tasks.cloudrun.resident_complete", interval=60, resident_only=True)
+
+    @task("tasks.cloudrun.resident_complete", execution_backend="cloudrun", interval=60, resident_only=True)
+    async def resident_task() -> "None":
+        return None
+
+    class _MaintenanceCapableMemoryBackend(InMemoryQueueBackend):
+        __slots__ = ("_locks",)
+
+        def __init__(self) -> "None":
+            super().__init__()
+            self._locks: "dict[str, str]" = {}
+
+        @property
+        def capabilities(self) -> "Any":
+            return replace(super().capabilities, supports_maintenance=True)
+
+        async def acquire_maintenance(self, name: "str", token: "str", *, ttl: "timedelta") -> "bool":
+            del ttl
+            if name in self._locks and self._locks[name] != token:
+                return False
+            self._locks[name] = token
+            return True
+
+        async def release_maintenance(self, name: "str", token: "str") -> "bool":
+            if self._locks.get(name) != token:
+                return False
+            self._locks.pop(name, None)
+            return True
+
+    sink = InMemoryQueueEventSink()
+    queue_backend = _MaintenanceCapableMemoryBackend()
+    cloudrun_backend = CloudRunExecutionBackend(
+        execution_config=CloudRunExecutionConfig(
+            project_id="example-project", job_name="worker-job", schedules_on_enqueue=False
+        ),
+        executions_client=cast(
+            "CloudRunExecutionsClient", FakeExecutionsClient(FakeCloudRunExecution(succeeded_count=1))
+        ),
+    )
+
+    async with QueueService(
+        QueueConfig(
+            queue_backend="memory",
+            execution_backend="cloudrun",
+            worker=WorkerConfig(placement="external"),
+            events=QueueEventsConfig(delivery=EventDeliveryConfig(sinks=(sink,), buffer=None)),
+        ),
+        queue_backend=queue_backend,
+        execution_backend=cloudrun_backend,
+    ) as service:
+        record = await queue_backend.enqueue(
+            resident_task.name, execution_backend="cloudrun", metadata={"schedule": schedule.as_metadata()}
+        )
+        await queue_backend.set_execution_ref(record.id, "cloudrun", "executions/run-done")
+        claimed = await queue_backend.claim_task(record.id)
+        assert claimed is not None
+
+        maintenance = QueueMaintenanceService(service, QueueMaintenanceConfig(external_limit=10))
+        summary = await maintenance.run(phases=["external"])
+        records = (await queue_backend.list_tasks(task_name=resident_task.name)).items
+
+    assert summary.outcome == "completed"
+    assert summary.phases[0].changed == 1
+    assert len(records) == 1
+    assert records[0].status == "completed"
+    completed_events = [event for event in sink.events if event.type == "task.completed"]
+    assert len(completed_events) == 1
+    assert completed_events[0].payload["reconciled"] is True
+
+
+@pytest.mark.parametrize(
+    "execution",
+    [
+        pytest.param(FakeCloudRunExecution(failed_count=1, conditions=[SimpleNamespace(message="boom")]), id="failed"),
+        pytest.param(FakeCloudRunExecution(succeeded_count=1), id="succeeded"),
+        pytest.param(FakeCloudRunExecution(cancelled_count=1), id="cancelled"),
+    ],
+)
+@pytest.mark.parametrize("race_kind", ["claimed_concurrently", "execution_ref_replaced"])
+async def test_reconcile_preclaim_fences_reject_concurrent_claim_or_ref_replacement(
+    execution: "FakeCloudRunExecution", race_kind: "str"
+) -> "None":
+    sink = InMemoryQueueEventSink()
+    queue_backend = InMemoryQueueBackend()
+
+    class _RacingExecutionsClient:
+        def __init__(self, target_id: "Any") -> "None":
+            self._target_id = target_id
+
+        async def get_execution(self, *, name: "str") -> "FakeCloudRunExecution":
+            del name
+            target = queue_backend._records[self._target_id]
+            if race_kind == "claimed_concurrently":
+                target.status = "running"
+            else:
+                target.execution_ref = "executions/replacement-2"
+            return execution
+
+        async def cancel_execution(self, *, name: "str") -> "object":
+            return SimpleNamespace(name=name)
+
+    async with QueueService(
+        QueueConfig(
+            queue_backend="memory",
+            execution_backend="cloudrun",
+            worker=WorkerConfig(placement="external"),
+            events=QueueEventsConfig(delivery=EventDeliveryConfig(sinks=(sink,), buffer=None)),
+        ),
+        queue_backend=queue_backend,
+    ) as service:
+        record = await queue_backend.enqueue("tasks.cloudrun.race", execution_backend="cloudrun", max_retries=1)
+        await queue_backend.set_execution_ref(record.id, "cloudrun", "executions/original-1")
+        cloudrun_backend = CloudRunExecutionBackend(
+            execution_config=CloudRunExecutionConfig(
+                project_id="example-project", job_name="worker-job", schedules_on_enqueue=False
+            ),
+            executions_client=cast("CloudRunExecutionsClient", _RacingExecutionsClient(record.id)),
+        )
+
+        updated = await cloudrun_backend.reconcile(service, record)
+        stored = await queue_backend.get_task(record.id)
+
+    assert updated is None
+    assert stored is not None
+    assert sink.events == []
+    if race_kind == "claimed_concurrently":
+        assert stored.status == "running"
+        assert stored.execution_ref == "executions/original-1"
+    else:
+        assert stored.status == "pending"
+        assert stored.execution_ref == "executions/replacement-2"

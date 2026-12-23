@@ -1,4 +1,5 @@
 import asyncio
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 from uuid import UUID
@@ -181,6 +182,42 @@ async def test_failure_retry_clear_lost_remains_uncommitted(monkeypatch: "pytest
     message = SimpleNamespace(value=str(task_id).encode(), headers=[("litestar_queues_attempt", attempt.encode())])
 
     assert await backend._consume_message(service, message) is False  # type: ignore[arg-type]
+
+
+async def test_redelivery_after_consumer_crash_commits_when_recovered_attempt_fails() -> "None":
+    """A redelivered message whose stale attempt is recovered inline and fails again must commit its offset."""
+
+    @task("tasks.kafka-crash-redelivery", retries=2)
+    async def queued() -> "None":
+        raise RuntimeError
+
+    execution_config = KafkaExecutionConfig(bootstrap_servers="localhost:9092")
+    config = QueueConfig(
+        queue_backend="memory",
+        execution_backend=execution_config,
+        worker=WorkerConfig(placement="external", stale_after=30.0),
+    )
+    queue_backend = InMemoryQueueBackend()
+    backend = KafkaExecutionBackend(config, execution_config=execution_config)
+    async with QueueService(config, queue_backend=queue_backend, execution_backend=backend) as service:
+        record = await queue_backend.enqueue("tasks.kafka-crash-redelivery", execution_backend="kafka", max_retries=2)
+        attempt = f"kafka:0:1:{UUID(int=21)}"
+        await queue_backend.reserve_external_dispatch(record.id, "kafka", attempt, expected_retry_count=0)
+        claimed = await queue_backend.claim_task(record.id)
+        assert claimed is not None
+        claimed.heartbeat_at = datetime.now(UTC) - timedelta(minutes=5)
+        message = SimpleNamespace(
+            value=str(record.id).encode(), headers=[("litestar_queues_attempt", attempt.encode())]
+        )
+
+        committed = await backend._consume_message(service, message)
+        stored = await queue_backend.get_task(record.id)
+
+    assert committed is True
+    assert stored is not None
+    assert stored.status == "pending"
+    assert stored.retry_count == 2
+    assert stored.execution_ref is None
 
 
 async def test_missing_terminal_poison_and_transient_outcomes() -> "None":

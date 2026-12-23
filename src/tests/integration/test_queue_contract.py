@@ -1266,3 +1266,91 @@ async def test_backend_contract_list_tasks_filters_paginates_and_tiebreaks(
         await queue_backend.list_tasks(limit=0)
     with pytest.raises(QueueConfigurationError):
         await queue_backend.list_tasks(status="bogus")  # type: ignore[arg-type]
+
+
+async def test_backend_contract_reconciliation_fences_for_fail_cancel_and_complete(
+    queue_backend: "BaseQueueBackend",
+) -> "None":
+    """All storage backends enforce expected_status, expected_execution_ref, and clear_execution_ref fences."""
+    retryable = await queue_backend.enqueue(
+        "tasks.contract.preclaim_retry", execution_backend="cloudrun", max_retries=1
+    )
+    await queue_backend.set_execution_ref(retryable.id, "cloudrun", "executions/run-1")
+
+    assert (
+        await queue_backend.fail_task(
+            retryable.id, "wrong-status", expected_retry_count=0, expected_execution_ref="executions/run-1"
+        )
+        is None
+    )
+    assert (
+        await queue_backend.fail_task(
+            retryable.id,
+            "wrong-ref",
+            expected_retry_count=0,
+            expected_execution_ref="executions/other",
+            expected_status="unclaimed",
+        )
+        is None
+    )
+    retried = await queue_backend.fail_task(
+        retryable.id,
+        "preclaim-failed",
+        expected_retry_count=0,
+        expected_execution_ref="executions/run-1",
+        expected_status="unclaimed",
+        clear_execution_ref=True,
+    )
+    assert retried is not None
+    assert retried.status == "pending"
+    assert retried.retry_count == 1
+    assert retried.execution_ref is None
+
+    terminal = await queue_backend.enqueue(
+        "tasks.contract.preclaim_terminal", execution_backend="cloudrun", max_retries=0
+    )
+    await queue_backend.set_execution_ref(terminal.id, "cloudrun", "executions/run-term")
+    failed = await queue_backend.fail_task(
+        terminal.id,
+        "preclaim-terminal",
+        expected_retry_count=0,
+        expected_execution_ref="executions/run-term",
+        expected_status="unclaimed",
+        clear_execution_ref=True,
+    )
+    assert failed is not None
+    assert failed.status == "failed"
+    assert failed.error == "preclaim-terminal"
+
+    cancellable = await queue_backend.enqueue("tasks.contract.preclaim_cancel", execution_backend="cloudrun")
+    await queue_backend.set_execution_ref(cancellable.id, "cloudrun", "executions/run-cancel")
+    assert await queue_backend.cancel_task(cancellable.id, expected_execution_ref="executions/other") is False
+    assert await queue_backend.cancel_task(cancellable.id, expected_execution_ref="executions/run-cancel") is True
+
+    completable = await queue_backend.enqueue("tasks.contract.running_complete", execution_backend="cloudrun")
+    await queue_backend.set_execution_ref(completable.id, "cloudrun", "executions/run-done")
+    claimed = await queue_backend.claim_task(completable.id)
+    assert claimed is not None
+    assert (
+        await queue_backend.complete_task(
+            completable.id, result={"ok": True}, expected_retry_count=0, expected_execution_ref="executions/other"
+        )
+        is None
+    )
+    completed = await queue_backend.complete_task(
+        completable.id, result={"ok": True}, expected_retry_count=0, expected_execution_ref="executions/run-done"
+    )
+    assert completed is not None
+    assert completed.status == "completed"
+
+    stale = await queue_backend.enqueue("tasks.contract.stale_clear_ref", execution_backend="cloudrun", max_retries=1)
+    await queue_backend.set_execution_ref(stale.id, "cloudrun", "executions/run-stale")
+    stale_claimed = await queue_backend.claim_task(stale.id)
+    assert stale_claimed is not None
+    stale_result = await queue_backend.requeue_stale_running(stale_after=timedelta(seconds=-2))
+    stale_stored = await queue_backend.get_task(stale.id)
+    assert stale_result.requeued >= 1
+    assert stale_stored is not None
+    assert stale_stored.status == "pending"
+    assert stale_stored.retry_count == 1
+    assert stale_stored.execution_ref is None

@@ -28,13 +28,12 @@ from litestar import Request, Response, post
 from litestar.exceptions import ValidationException
 from litestar.params import JSONBody
 
-from litestar_queues.backends.base import EXTERNAL_DISPATCH_RESERVATION_PREFIX
+from litestar_queues.backends.base import is_dispatch_reservation_stale, is_external_dispatch_reservation
 from litestar_queues.consumer import _NEAR_DUE_CLAIM_WINDOW, TaskExitCode, consume_one
 from litestar_queues.exceptions import QueueDispatchError
 from litestar_queues.execution.cloudtasks.config import (
     CLOUD_TASKS_BACKEND_NAME,
     CLOUD_TASKS_PROTOCOL_VERSION,
-    _dispatch_reservation_is_stale,
     _execution_config_from_queue_config,
     _is_cloudtasks_wakeup_ref,
     _normalize_utc,
@@ -384,8 +383,8 @@ async def _claim_wakeup_ref(
     if execution_ref is None:
         return current, _OUTCOME_ACKNOWLEDGED, _ACKNOWLEDGED
     queue_backend = service.get_queue_backend()
-    if execution_ref.startswith(EXTERNAL_DISPATCH_RESERVATION_PREFIX):
-        if not _dispatch_reservation_is_stale(execution_ref, prefix=EXTERNAL_DISPATCH_RESERVATION_PREFIX):
+    if is_external_dispatch_reservation(execution_ref):
+        if not is_dispatch_reservation_stale(execution_ref):
             return None, _OUTCOME_DUPLICATE, _ACKNOWLEDGED
         released = await queue_backend.release_external_dispatch(
             current.id, execution_ref, current.execution_backend, execution_profile=current.execution_profile

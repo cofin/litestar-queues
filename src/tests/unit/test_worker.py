@@ -33,6 +33,7 @@ from tests.helpers._timing import wait_until
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
+    from typing import Literal
     from uuid import UUID
 
     from litestar_queues.events import TaskExecutionContext
@@ -2086,12 +2087,22 @@ class _ClaimLossInMemoryQueueBackend(InMemoryQueueBackend):
         return await super().touch_heartbeats(touches)
 
     async def complete_task(
-        self, task_id: "UUID", *, result: "Any" = None, expected_retry_count: "int | None" = None
+        self,
+        task_id: "UUID",
+        *,
+        result: "Any" = None,
+        expected_retry_count: "int | None" = None,
+        expected_execution_ref: "str | None" = None,
     ) -> "QueuedTaskRecord | None":
         self.terminal_calls.append(("complete_task", task_id))
         if self.fence_terminal:
             return None
-        return await super().complete_task(task_id, result=result, expected_retry_count=expected_retry_count)
+        return await super().complete_task(
+            task_id,
+            result=result,
+            expected_retry_count=expected_retry_count,
+            expected_execution_ref=expected_execution_ref,
+        )
 
     async def fail_task(
         self,
@@ -2102,6 +2113,9 @@ class _ClaimLossInMemoryQueueBackend(InMemoryQueueBackend):
         expected_retry_count: "int | None" = None,
         retry_at: "datetime | None" = None,
         queued_at: "datetime | None" = None,
+        expected_execution_ref: "str | None" = None,
+        expected_status: 'Literal["running", "unclaimed"]' = "running",
+        clear_execution_ref: "bool" = False,
     ) -> "QueuedTaskRecord | None":
         self.terminal_calls.append(("fail_task", task_id))
         if self.fence_terminal:
@@ -2113,6 +2127,9 @@ class _ClaimLossInMemoryQueueBackend(InMemoryQueueBackend):
             expected_retry_count=expected_retry_count,
             retry_at=retry_at,
             queued_at=queued_at,
+            expected_execution_ref=expected_execution_ref,
+            expected_status=expected_status,
+            clear_execution_ref=clear_execution_ref,
         )
 
     async def interrupt_task(

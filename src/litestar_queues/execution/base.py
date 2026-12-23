@@ -123,7 +123,7 @@ class ExternalReconciliationResult:
     """Delivery-repair summary produced before or during external reconciliation."""
 
     reconciled: "int" = 0
-    """Number of externally running records transitioned to a terminal queue status."""
+    """Number of external records reconciled (terminal transitions and requeued retries)."""
 
     @property
     def changed(self) -> "int":

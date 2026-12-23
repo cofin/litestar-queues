@@ -51,6 +51,7 @@ from litestar_queues.models import (
 if TYPE_CHECKING:
     import sqlite3
     from collections.abc import Callable, Mapping, Sequence
+    from typing import Literal
 
     from litestar_queues.backends.base import ThreadedHeartbeater
     from litestar_queues.config import QueueConfig
@@ -925,16 +926,23 @@ class EphemeralQueueBackend(BaseQueueBackend):
         return await self._transaction(lambda connection: _mutate_record(connection, task_id, mutate))
 
     async def complete_task(
-        self, task_id: "UUID", *, result: "Any" = None, expected_retry_count: "int | None" = None
+        self,
+        task_id: "UUID",
+        *,
+        result: "Any" = None,
+        expected_retry_count: "int | None" = None,
+        expected_execution_ref: "str | None" = None,
     ) -> "QueuedTaskRecord | None":
-        """Mark a running record completed under optional retry fencing.
+        """Mark a running record completed under optional retry and execution-ref fencing.
 
         Returns:
             The completed record, or ``None`` when fencing rejected the update.
         """
 
         def operation(connection: "sqlite3.Connection") -> "QueuedTaskRecord | None":
-            record = _locked_record(connection, task_id, expected_retry_count)
+            record = _locked_record(
+                connection, task_id, expected_retry_count, expected_execution_ref=expected_execution_ref
+            )
             if record is None:
                 return None
             record.status = "completed"
@@ -956,15 +964,24 @@ class EphemeralQueueBackend(BaseQueueBackend):
         expected_retry_count: "int | None" = None,
         retry_at: "datetime | None" = None,
         queued_at: "datetime | None" = None,
+        expected_execution_ref: "str | None" = None,
+        expected_status: 'Literal["running", "unclaimed"]' = "running",
+        clear_execution_ref: "bool" = False,
     ) -> "QueuedTaskRecord | None":
-        """Retry or fail a running record under optional retry fencing.
+        """Retry or fail a record under optional status, retry, and execution-ref fencing.
 
         Returns:
             The updated record, or ``None`` when fencing rejected the update.
         """
 
         def operation(connection: "sqlite3.Connection") -> "QueuedTaskRecord | None":
-            record = _locked_record(connection, task_id, expected_retry_count)
+            record = _locked_record(
+                connection,
+                task_id,
+                expected_retry_count,
+                expected_execution_ref=expected_execution_ref,
+                expected_status=expected_status,
+            )
             if record is None:
                 return None
             record.error = error
@@ -976,6 +993,8 @@ class EphemeralQueueBackend(BaseQueueBackend):
                 record.status = "scheduled" if retry_at is not None and retry_at > now else "pending"
                 record.started_at = None
                 record.heartbeat_at = None
+                if clear_execution_ref:
+                    record.execution_ref = None
             else:
                 record.status = "failed"
                 record.completed_at = _utc_now()
@@ -986,7 +1005,12 @@ class EphemeralQueueBackend(BaseQueueBackend):
         return await self._transaction(operation)
 
     async def cancel_task(
-        self, task_id: "UUID", *, include_running: "bool" = False, expected_retry_count: "int | None" = None
+        self,
+        task_id: "UUID",
+        *,
+        include_running: "bool" = False,
+        expected_retry_count: "int | None" = None,
+        expected_execution_ref: "str | None" = None,
     ) -> "bool":
         """Cancel one record.
 
@@ -996,8 +1020,10 @@ class EphemeralQueueBackend(BaseQueueBackend):
         statuses = (*_ACTIVE_STATUSES, "running") if include_running else _ACTIVE_STATUSES
 
         def mutate(record: "QueuedTaskRecord") -> "bool":
-            if record.status not in statuses or (
-                expected_retry_count is not None and record.retry_count != expected_retry_count
+            if (
+                record.status not in statuses
+                or (expected_retry_count is not None and record.retry_count != expected_retry_count)
+                or (expected_execution_ref is not None and record.execution_ref != expected_execution_ref)
             ):
                 return False
             record.status = "cancelled"
@@ -1157,6 +1183,7 @@ class EphemeralQueueBackend(BaseQueueBackend):
                     record.priority = stale_requeue_priority(record.priority, policy)
                     record.started_at = None
                     record.heartbeat_at = None
+                    record.execution_ref = None
                     record.error = stale_requeue_error(record.error)
                     record.retry_count += 1
                     result.requeued += 1
@@ -1577,13 +1604,25 @@ def _select_claimable(
 
 
 def _locked_record(
-    connection: "sqlite3.Connection", task_id: "UUID", expected_retry_count: "int | None"
+    connection: "sqlite3.Connection",
+    task_id: "UUID",
+    expected_retry_count: "int | None",
+    *,
+    expected_execution_ref: "str | None" = None,
+    expected_status: 'Literal["running", "unclaimed"]' = "running",
 ) -> "QueuedTaskRecord | None":
     row = connection.execute("SELECT payload FROM queue_task WHERE id = ?", (str(task_id),)).fetchone()
     if row is None:
         return None
     record = _decode(row)
-    if expected_retry_count is not None and (record.status != "running" or record.retry_count != expected_retry_count):
+    if expected_status == "unclaimed":
+        if record.status not in _ACTIVE_STATUSES:
+            return None
+    elif (expected_retry_count is not None or expected_execution_ref is not None) and record.status != "running":
+        return None
+    if expected_retry_count is not None and record.retry_count != expected_retry_count:
+        return None
+    if expected_execution_ref is not None and record.execution_ref != expected_execution_ref:
         return None
     return record
 

@@ -478,7 +478,7 @@ class Worker:
         the worker keeps only the periodic cadence and fleet lock.
 
         Returns:
-            Number of records that reached a terminal queue status.
+            Number of records reconciled (terminal transitions and requeued retries).
         """
         return await self._service.reconcile_external(limit=limit)
 

@@ -3516,9 +3516,19 @@ async def test_service_immediate_returns_fresh_record_on_non_mutating_backend() 
             return deepcopy(record) if record is not None else None
 
         async def complete_task(
-            self, task_id: "UUID", *, result: "Any" = None, expected_retry_count: "int | None" = None
+            self,
+            task_id: "UUID",
+            *,
+            result: "Any" = None,
+            expected_retry_count: "int | None" = None,
+            expected_execution_ref: "str | None" = None,
         ) -> "QueuedTaskRecord | None":
-            record = await super().complete_task(task_id, result=result, expected_retry_count=expected_retry_count)
+            record = await super().complete_task(
+                task_id,
+                result=result,
+                expected_retry_count=expected_retry_count,
+                expected_execution_ref=expected_execution_ref,
+            )
             return deepcopy(record) if record is not None else None
 
     @task("immediate.snapshot")

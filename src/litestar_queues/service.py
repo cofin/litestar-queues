@@ -8,6 +8,7 @@ import sys
 import time
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -68,6 +69,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Sequence
     from inspect import Signature
     from types import TracebackType
+    from typing import Literal
     from uuid import UUID
 
     from litestar_queues.backends import BaseQueueBackend
@@ -87,6 +89,9 @@ __all__ = ("QueueService",)
 
 _CLOUD_TASKS_BACKEND = "cloudtasks"
 INTERRUPTION_LIMIT_ERROR = "Interrupted during shutdown"
+_RECONCILE_INCLUDE_RESIDENT_ONLY: "ContextVar[bool]" = ContextVar(
+    "litestar_queues_reconcile_resident_only", default=True
+)
 
 _LOG_LEVELS = {
     "critical": logging.CRITICAL,
@@ -1594,6 +1599,7 @@ class QueueService:
                     expected_retry_count=record.retry_count,
                     retry_at=retry_at,
                     queued_at=queued_at,
+                    clear_execution_ref=record.execution_backend == "cloudrun",
                 )
             else:
                 retry_at = None
@@ -1724,7 +1730,8 @@ class QueueService:
                 external record and repairs nothing.
 
         Returns:
-            Number of records repaired or brought to a terminal queue status.
+            Number of records repaired or reconciled (both terminal transitions
+            and requeued retries).
 
         Raises:
             QueueDispatchRepairError: If any bounded repair failed. The error
@@ -1737,13 +1744,22 @@ class QueueService:
             raise QueueDispatchRepairError(result)
         return result.changed
 
-    async def reconcile_external_result(self, *, limit: "int") -> "ExternalReconciliationResult":
+    async def reconcile_external_result(
+        self, *, limit: "int", include_resident_only: "bool" = True
+    ) -> "ExternalReconciliationResult":
         """Repair and reconcile external records within one shared allowance.
 
         A zero allowance returns a deferred result without accessing storage or
         the execution backend. Exhausting a repair page conservatively signals
         more work may remain; it does not count a backlog. Provider calls are
         not interrupted by the maintenance phase's time budget.
+
+        Args:
+            limit: Maximum number of records to examine across repair and
+                reconciliation combined.
+            include_resident_only: Whether reconciled terminal outcomes on
+                ``resident_only`` recurring schedules may enqueue their next
+                occurrence.
 
         Returns:
             Repair counts and the number of records reconciled afterward.
@@ -1774,7 +1790,11 @@ class QueueService:
             examined=examined, changed=changed, failed=failed, unchanged=unchanged, limit_reached=limit_reached
         )
         remaining = max(0, limit - repair.examined)
-        reconciled = await self._reconcile_external_records(limit=remaining) if remaining else 0
+        token = _RECONCILE_INCLUDE_RESIDENT_ONLY.set(include_resident_only)
+        try:
+            reconciled = await self._reconcile_external_records(limit=remaining) if remaining else 0
+        finally:
+            _RECONCILE_INCLUDE_RESIDENT_ONLY.reset(token)
         return ExternalReconciliationResult(repair=repair, reconciled=reconciled)
 
     async def _reconcile_external_records(self, *, limit: "int | None") -> "int":
@@ -1783,7 +1803,7 @@ class QueueService:
         Records naming an unknown execution backend are skipped with a warning.
 
         Returns:
-            Number of records that reached a terminal queue status.
+            Number of records reconciled (terminal transitions and requeued retries).
         """
         queue_backend = self.get_queue_backend()
         records = await queue_backend.list_running_external(limit=limit)
@@ -1800,9 +1820,151 @@ class QueueService:
                 )
                 continue
             updated = await execution_backend.reconcile(self, record)
-            if updated is not None and updated.is_terminal:
+            if updated is not None:
                 reconciled += 1
         return reconciled
+
+    async def _reconcile_failed_task(
+        self,
+        record: "QueuedTaskRecord",
+        error_message: "str",
+        *,
+        expected_status: 'Literal["running", "unclaimed"]',
+        expected_execution_ref: "str",
+    ) -> "QueuedTaskRecord | None":
+        attempt = record.retry_count + 1
+        queued_at, retry_at = retry_schedule(record)
+        retry_delay = (retry_at - queued_at).total_seconds() if retry_at is not None else 0.0
+        exc = RuntimeError(error_message)
+        sanitized_error = self._format_failure_message(record, exc, isolate_errors=True)
+        updated = await self.get_queue_backend().fail_task(
+            record.id,
+            sanitized_error,
+            retry=True,
+            expected_retry_count=record.retry_count,
+            retry_at=retry_at,
+            queued_at=queued_at,
+            expected_execution_ref=expected_execution_ref,
+            expected_status=expected_status,
+            clear_execution_ref=True,
+        )
+        if updated is None:
+            return None
+        will_retry = updated.status in {"pending", "scheduled"}
+        payload: "dict[str, Any]" = {
+            "status": updated.status,
+            "retry_count": updated.retry_count,
+            "will_retry": will_retry,
+            "reconciled": True,
+        }
+        if will_retry:
+            payload["retry_delay"] = retry_delay
+            payload["retry_at"] = retry_at.isoformat() if retry_at is not None else None
+        self._log_task_event(
+            "Queue task failed", updated, level=logging.WARNING if will_retry else logging.ERROR, payload=payload
+        )
+        try:
+            await self.get_event_publisher().publish(
+                _task_queue_event(updated, "task.failed", attempt=attempt, message=sanitized_error, payload=payload)
+            )
+        except Exception:
+            self._logger.warning(
+                "Failed to publish task.failed event during reconciliation",
+                exc_info=True,
+                extra={"queue_task_id": str(updated.id), "queue_task_name": updated.task_name},
+            )
+        if updated.status == "failed":
+            await self._invoke_final_failure_hook(updated, exc)
+            try:
+                await self._reschedule_if_needed(updated, include_resident_only=_RECONCILE_INCLUDE_RESIDENT_ONLY.get())
+            except Exception:
+                self._logger.warning(
+                    "Failed to reschedule recurring task after reconciled failure",
+                    exc_info=True,
+                    extra={"queue_task_id": str(updated.id), "queue_task_name": updated.task_name},
+                )
+            return updated
+        if will_retry and not self._beyond_scheduling_horizon(
+            updated.scheduled_at, execution_backend=updated.execution_backend
+        ):
+            try:
+                return await self.schedule_persisted(updated)
+            except Exception:
+                self._logger.warning(
+                    "Failed to redispatch task after reconciled retryable failure",
+                    exc_info=True,
+                    extra={"queue_task_id": str(updated.id), "queue_task_name": updated.task_name},
+                )
+        return updated
+
+    async def _reconcile_cancelled_task(
+        self,
+        record: "QueuedTaskRecord",
+        *,
+        message: "str | None",
+        expected_status: 'Literal["running", "unclaimed"]',
+        expected_execution_ref: "str",
+    ) -> "QueuedTaskRecord | None":
+        attempt = record.retry_count + 1
+        queue_backend = self.get_queue_backend()
+        cancelled = await queue_backend.cancel_task(
+            record.id,
+            include_running=expected_status == "running",
+            expected_retry_count=record.retry_count,
+            expected_execution_ref=expected_execution_ref,
+        )
+        if not cancelled:
+            return None
+        updated = await queue_backend.get_task(record.id)
+        if updated is None:
+            return None
+        payload: "dict[str, Any]" = {"status": updated.status, "retry_count": updated.retry_count, "reconciled": True}
+        self._log_task_event("Queue task cancelled", updated, level=logging.INFO, payload=payload)
+        try:
+            await self.get_event_publisher().publish(
+                _task_queue_event(updated, "task.cancelled", attempt=attempt, message=message, payload=payload)
+            )
+        except Exception:
+            self._logger.warning(
+                "Failed to publish task.cancelled event during reconciliation",
+                exc_info=True,
+                extra={"queue_task_id": str(updated.id), "queue_task_name": updated.task_name},
+            )
+        return updated
+
+    async def _reconcile_completed_task(
+        self, record: "QueuedTaskRecord", *, result: "Any", expected_execution_ref: "str"
+    ) -> "QueuedTaskRecord | None":
+        attempt = record.retry_count + 1
+        updated = await self.get_queue_backend().complete_task(
+            record.id,
+            result=result,
+            expected_retry_count=record.retry_count,
+            expected_execution_ref=expected_execution_ref,
+        )
+        if updated is None:
+            return None
+        payload: "dict[str, Any]" = {"status": updated.status, "retry_count": updated.retry_count, "reconciled": True}
+        try:
+            await self.get_event_publisher().publish(
+                _task_queue_event(updated, "task.completed", attempt=attempt, payload=payload)
+            )
+        except Exception:
+            self._logger.warning(
+                "Failed to publish task.completed event during reconciliation",
+                exc_info=True,
+                extra={"queue_task_id": str(updated.id), "queue_task_name": updated.task_name},
+            )
+        self._log_task_completed(updated)
+        try:
+            await self._reschedule_if_needed(updated, include_resident_only=_RECONCILE_INCLUDE_RESIDENT_ONLY.get())
+        except Exception:
+            self._logger.warning(
+                "Failed to reschedule recurring task after reconciled completion",
+                exc_info=True,
+                extra={"queue_task_id": str(updated.id), "queue_task_name": updated.task_name},
+            )
+        return updated
 
     async def recover_stale_tasks(
         self,

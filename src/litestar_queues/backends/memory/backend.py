@@ -33,6 +33,7 @@ from litestar_queues.models import (
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
+    from typing import Literal
     from uuid import UUID
 
     from litestar_queues.backends.base import ThreadedHeartbeater
@@ -405,7 +406,12 @@ class InMemoryQueueBackend(BaseQueueBackend):
                 return claimed, expired
 
     async def complete_task(
-        self, task_id: "UUID", *, result: "Any" = None, expected_retry_count: "int | None" = None
+        self,
+        task_id: "UUID",
+        *,
+        result: "Any" = None,
+        expected_retry_count: "int | None" = None,
+        expected_execution_ref: "str | None" = None,
     ) -> "QueuedTaskRecord | None":
         """Transition a running task attempt to ``completed``."""
         async with self._lock:
@@ -413,9 +419,13 @@ class InMemoryQueueBackend(BaseQueueBackend):
                 record = self._records.get(task_id)
                 if record is None:
                     return None
-                if expected_retry_count is not None and (
-                    record.status != "running" or record.retry_count != expected_retry_count
-                ):
+                if (
+                    expected_retry_count is not None or expected_execution_ref is not None
+                ) and record.status != "running":
+                    return None
+                if expected_retry_count is not None and record.retry_count != expected_retry_count:
+                    return None
+                if expected_execution_ref is not None and record.execution_ref != expected_execution_ref:
                     return None
                 now = _utc_now()
                 record.status = "completed"
@@ -434,6 +444,9 @@ class InMemoryQueueBackend(BaseQueueBackend):
         expected_retry_count: "int | None" = None,
         retry_at: "datetime | None" = None,
         queued_at: "datetime | None" = None,
+        expected_execution_ref: "str | None" = None,
+        expected_status: 'Literal["running", "unclaimed"]' = "running",
+        clear_execution_ref: "bool" = False,
     ) -> "QueuedTaskRecord | None":
         """Record a task failure and either schedule a retry or mark it ``failed``."""
         async with self._lock:
@@ -441,9 +454,16 @@ class InMemoryQueueBackend(BaseQueueBackend):
                 record = self._records.get(task_id)
                 if record is None:
                     return None
-                if expected_retry_count is not None and (
-                    record.status != "running" or record.retry_count != expected_retry_count
-                ):
+                if expected_status == "unclaimed":
+                    if record.status not in {"pending", "scheduled"}:
+                        return None
+                elif (
+                    expected_retry_count is not None or expected_execution_ref is not None
+                ) and record.status != "running":
+                    return None
+                if expected_retry_count is not None and record.retry_count != expected_retry_count:
+                    return None
+                if expected_execution_ref is not None and record.execution_ref != expected_execution_ref:
                     return None
 
                 record.error = error
@@ -455,6 +475,8 @@ class InMemoryQueueBackend(BaseQueueBackend):
                     record.status = "scheduled" if retry_at is not None and retry_at > now else "pending"
                     record.started_at = None
                     record.heartbeat_at = None
+                    if clear_execution_ref:
+                        record.execution_ref = None
                     return record
 
                 now = _utc_now()
@@ -464,7 +486,12 @@ class InMemoryQueueBackend(BaseQueueBackend):
                 return record
 
     async def cancel_task(
-        self, task_id: "UUID", *, include_running: "bool" = False, expected_retry_count: "int | None" = None
+        self,
+        task_id: "UUID",
+        *,
+        include_running: "bool" = False,
+        expected_retry_count: "int | None" = None,
+        expected_execution_ref: "str | None" = None,
     ) -> "bool":
         """Cancel a pending, scheduled, or optionally running task."""
         async with self._lock:
@@ -477,6 +504,7 @@ class InMemoryQueueBackend(BaseQueueBackend):
                     record is None
                     or record.status not in cancellable_statuses
                     or (expected_retry_count is not None and record.retry_count != expected_retry_count)
+                    or (expected_execution_ref is not None and record.execution_ref != expected_execution_ref)
                 ):
                     return False
                 record.status = "cancelled"
@@ -612,6 +640,7 @@ class InMemoryQueueBackend(BaseQueueBackend):
                         record.priority = stale_requeue_priority(record.priority, self._stale_requeue_priority_policy())
                         record.started_at = None
                         record.heartbeat_at = None
+                        record.execution_ref = None
                         record.error = stale_requeue_error(record.error)
                         record.retry_count += 1
                         result.requeued += 1

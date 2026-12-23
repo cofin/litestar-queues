@@ -1137,3 +1137,59 @@ async def test_memory_backend_null_heartbeats_skips_missing_and_mismatched_ids()
     stored = await backend.get_task(record.id)
     assert stored is not None
     assert stored.heartbeat_at is None
+
+
+async def test_memory_backend_reconciliation_fences_on_fail_cancel_and_complete() -> "None":
+    backend = InMemoryQueueBackend()
+    retryable = await backend.enqueue("tasks.preclaim_retry", execution_backend="cloudrun", max_retries=1)
+    await backend.set_execution_ref(retryable.id, "cloudrun", "executions/run-1")
+
+    assert (
+        await backend.fail_task(
+            retryable.id, "wrong-status", expected_retry_count=0, expected_execution_ref="executions/run-1"
+        )
+        is None
+    )
+    assert (
+        await backend.fail_task(
+            retryable.id,
+            "wrong-ref",
+            expected_retry_count=0,
+            expected_execution_ref="executions/other",
+            expected_status="unclaimed",
+        )
+        is None
+    )
+    retried = await backend.fail_task(
+        retryable.id,
+        "preclaim-oom",
+        expected_retry_count=0,
+        expected_execution_ref="executions/run-1",
+        expected_status="unclaimed",
+        clear_execution_ref=True,
+    )
+    assert retried is not None
+    assert retried.status == "pending"
+    assert retried.retry_count == 1
+    assert retried.execution_ref is None
+
+    cancellable = await backend.enqueue("tasks.preclaim_cancel", execution_backend="cloudrun")
+    await backend.set_execution_ref(cancellable.id, "cloudrun", "executions/run-2")
+    assert await backend.cancel_task(cancellable.id, expected_execution_ref="executions/other") is False
+    assert await backend.cancel_task(cancellable.id, expected_execution_ref="executions/run-2") is True
+
+    completable = await backend.enqueue("tasks.running_complete", execution_backend="cloudrun")
+    await backend.set_execution_ref(completable.id, "cloudrun", "executions/run-3")
+    claimed = await backend.claim_task(completable.id)
+    assert claimed is not None
+    assert (
+        await backend.complete_task(
+            completable.id, result="ok", expected_retry_count=0, expected_execution_ref="executions/other"
+        )
+        is None
+    )
+    completed = await backend.complete_task(
+        completable.id, result="ok", expected_retry_count=0, expected_execution_ref="executions/run-3"
+    )
+    assert completed is not None
+    assert completed.status == "completed"

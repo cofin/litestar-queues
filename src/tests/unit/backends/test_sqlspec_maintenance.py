@@ -561,6 +561,131 @@ async def test_advisory_lock_runtime_lifecycle_ttl_expiry_and_close() -> "None":
 
 
 @pytest.mark.anyio
+async def test_advisory_lock_multiplexes_worker_locks_onto_one_shared_session(monkeypatch: "MonkeyPatch") -> "None":
+    pg_config = AsyncpgConfig(connection_config={"dsn": "postgresql://localhost/db"})
+    held_keys: set[tuple[int, int]] = set()
+    external_held_keys: set[tuple[int, int]] = set()
+    active_sessions = 0
+    total_sessions = 0
+    fail_next_reused_acquire = False
+
+    class FakeDataDictionary:
+        async def get_feature_flag(self, _driver: "Any", flag: "str") -> "bool":
+            return flag in {"supports_for_update", "supports_skip_locked"}
+
+    class FakeDriver:
+        data_dictionary = FakeDataDictionary()
+
+        def __init__(self, session_number: "int") -> "None":
+            self.session_number = session_number
+            self.session_held: set[tuple[int, int]] = set()
+
+        async def select(self, statement: "Any", parameters: "dict[str, Any]") -> "list[dict[str, Any]]":
+            nonlocal fail_next_reused_acquire
+            key = (int(parameters["classid"]), int(parameters["objid"]))
+            if "pg_try_advisory_lock" in str(statement):
+                if fail_next_reused_acquire:
+                    fail_next_reused_acquire = False
+                    msg = "connection closed by server"
+                    raise ConnectionError(msg)
+                if key in held_keys or key in external_held_keys:
+                    return [{"acquired": False}]
+                held_keys.add(key)
+                self.session_held.add(key)
+                return [{"acquired": True}]
+            if "pg_advisory_unlock" in str(statement):
+                if key in self.session_held:
+                    self.session_held.remove(key)
+                    held_keys.discard(key)
+                    return [{"released": True}]
+                return [{"released": False}]
+            raise AssertionError(statement)
+
+        async def commit(self) -> "None":
+            return None
+
+        async def rollback(self) -> "None":
+            return None
+
+        def _connection_in_transaction(self) -> "bool":
+            return True
+
+    class FakeSQLSpec:
+        def __init__(self) -> "None":
+            self.configs = {0: pg_config}
+
+        @asynccontextmanager
+        async def provide_session(self, _config: "Any") -> "AsyncIterator[FakeDriver]":
+            nonlocal active_sessions, total_sessions
+            active_sessions += 1
+            total_sessions += 1
+            driver = FakeDriver(total_sessions)
+            try:
+                yield driver
+            finally:
+                for key in driver.session_held:
+                    held_keys.discard(key)
+                active_sessions -= 1
+
+        async def close_all_pools(self) -> "None":
+            return None
+
+    backend = SQLSpecQueueBackend(
+        backend_config=SQLSpecBackendConfig(
+            sqlspec=cast("Any", FakeSQLSpec()),
+            sqlspec_config=pg_config,
+            maintenance_coordination="advisory_lock",
+            worker_wakeups=None,
+        )
+    )
+    await backend.open()
+    sessions_after_open = total_sessions
+    try:
+        contested_key = advisory_lock_keys("litestar_queues", "contested")
+        external_held_keys.add(contested_key)
+        assert await backend.acquire_maintenance("contested", "tok-miss", ttl=timedelta(seconds=30)) is False
+        assert active_sessions == 0
+
+        assert await backend.acquire_worker_lock("stale_recovery", ttl=timedelta(milliseconds=40)) is True
+        assert await backend.acquire_worker_lock("expiry_sweep", ttl=timedelta(seconds=30)) is True
+        assert await backend.acquire_worker_lock("external_reconcile", ttl=timedelta(seconds=30)) is True
+        assert await backend.acquire_worker_lock("terminal_cleanup", ttl=timedelta(seconds=30)) is True
+        assert active_sessions == 1
+        assert total_sessions == sessions_after_open + 2
+        assert len(held_keys) == 4
+
+        assert await backend.acquire_maintenance("contested", "tok-miss-2", ttl=timedelta(seconds=30)) is False
+        assert active_sessions == 1
+        external_held_keys.clear()
+
+        await asyncio.sleep(0.08)
+        assert active_sessions == 1
+        assert len(held_keys) == 3
+
+        fail_next_reused_acquire = True
+        assert await backend.acquire_maintenance("after-drop", "tok-fresh", ttl=timedelta(seconds=30)) is True
+        assert active_sessions == 1
+        assert total_sessions == sessions_after_open + 3
+        assert len(held_keys) == 1
+
+        monkeypatch.setattr(
+            "litestar_queues.backends.sqlspec.backend.advisory_lock_keys",
+            lambda _ns, _name: advisory_lock_keys("litestar_queues", "after-drop"),
+        )
+        assert await backend.acquire_maintenance("hash-collision", "tok-col", ttl=timedelta(seconds=30)) is False
+        assert active_sessions == 1
+
+        assert await backend.release_maintenance("after-drop", "tok-fresh") is True
+        assert active_sessions == 0
+        assert held_keys == set()
+    finally:
+        await backend.close()
+
+    assert active_sessions == 0
+    assert held_keys == set()
+
+
+@pytest.mark.anyio
 async def test_maintenance_acquire_update_extends_same_token_and_uses_dialect_for_tsql() -> "None":
     """Same-token re-acquire extends expires_at and T-SQL detection uses dialect rather than quote style."""
     store = create_maintenance_store(_sqlite_config(), queue_table_name="queue_task")

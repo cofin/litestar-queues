@@ -2,6 +2,21 @@
 
 Notable changes to Litestar Queues are recorded here. Entries focus on user-visible behavior, public API changes, and operational fixes.
 
+## 0.20.0 - 2026-12-23
+
+**Changed:**
+
+- Add keyword-only `expected_execution_ref`, `expected_status`, and `clear_execution_ref` parameters to `BaseQueueBackend.fail_task`, and `expected_execution_ref` to `BaseQueueBackend.complete_task` and `BaseQueueBackend.cancel_task`, across all five built-in storage backends so external reconciliation fences writes to the exact execution attempt. Custom `BaseQueueBackend` subclasses overriding those methods must accept the new keyword arguments. Also export `is_dispatch_reservation_stale` from `litestar_queues.backends.base`.
+- Count requeued retries alongside terminal transitions in `QueueService.reconcile_external`, `Worker.reconcile_external`, and `ExternalReconciliationResult.reconciled`, and add `include_resident_only` (default `True`) to `QueueService.reconcile_external_result` so `QueueMaintenanceService` skips rescheduling `resident_only` schedules during the `external` phase.
+- Update locked dependencies from [#249](https://github.com/cofin/litestar-queues/pull/249) (`aio-pika` 10.2.7, `mypy` 2.5.0, `prometheus-client` 0.27.0, and `redis` 8.2.1) and keep runtime `Literal` validation checks compatible with `mypy` 2.5.0.
+
+**Fixed:**
+
+- Wait up to 5 seconds with exponential backoff in `consume_one` when a due unclaimed task holds a non-stale dispatch reservation (`__litestar_queues_dispatching__`) instead of returning `TaskExitCode.CLAIM_LOST` immediately ([#244](https://github.com/cofin/litestar-queues/issues/244)). The consumer claims the record once `finalize_external_dispatch` or `release_external_dispatch` clears the reservation, while stale, future-scheduled, moved, or explicitly fenced records still exit without waiting. See [Google Cloud Run Jobs](execution/cloud-run.md).
+- Reconcile pre-claim `pending` and `scheduled` tasks in `CloudRunExecutionBackend.reconcile` when a Cloud Run execution fails, is cancelled, or succeeds without claiming the task ([#245](https://github.com/cofin/litestar-queues/issues/245)). Status, retry-count, and `execution_ref` fences across In-Memory, Ephemeral, Redis, Valkey, SQLSpec, and Advanced Alchemy storage backends prevent concurrent claims or replacement executions from being overwritten. Requeuing stale running tasks and retrying failed Cloud Run attempts also clear `execution_ref` so reconciliation never probes a previous execution. See [Google Cloud Run Jobs](execution/cloud-run.md).
+- Multiplex all active PostgreSQL session advisory locks on each `SQLSpecQueueBackend` instance onto a single shared coordination session that closes once the last lock releases or expires ([#246](https://github.com/cofin/litestar-queues/issues/246)). Worker pools no longer pin up to four idle pooled connections for the full 30- to 300-second lock TTLs while preserving cross-worker cadence throttling. See [SQLSpec Backend](backends/sqlspec.md).
+- Route `CloudRunExecutionBackend.reconcile` outcomes through `QueueService` lifecycle transitions so reconciled failures, cancellations, and completions publish `task.failed`, `task.cancelled`, and `task.completed` events, run `on_final_failure` hooks and `error_sanitizer`, reschedule recurring tasks, honor `retry_backoff`, and dispatch retries immediately when `schedules_on_enqueue=True` ([#247](https://github.com/cofin/litestar-queues/issues/247)). See [Google Cloud Run Jobs](execution/cloud-run.md).
+
 ## 0.19.0 - 2026-12-22
 
 **Changed:**

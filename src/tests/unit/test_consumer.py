@@ -34,6 +34,7 @@ from litestar_queues.worker.heartbeat import SingleTaskBeatSink
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence
+    from typing import Literal
     from uuid import UUID
 
     from litestar_queues.models import HeartbeatTouch
@@ -506,6 +507,9 @@ class _RunningOnlyFailureBackend(InMemoryQueueBackend):
         expected_retry_count: "int | None" = None,
         retry_at: "datetime | None" = None,
         queued_at: "datetime | None" = None,
+        expected_execution_ref: "str | None" = None,
+        expected_status: 'Literal["running", "unclaimed"]' = "running",
+        clear_execution_ref: "bool" = False,
     ) -> "QueuedTaskRecord | None":
         current = await self.get_task(task_id)
         if current is None or current.status != "running":
@@ -517,6 +521,9 @@ class _RunningOnlyFailureBackend(InMemoryQueueBackend):
             expected_retry_count=expected_retry_count,
             retry_at=retry_at,
             queued_at=queued_at,
+            expected_execution_ref=expected_execution_ref,
+            expected_status=expected_status,
+            clear_execution_ref=clear_execution_ref,
         )
 
 
@@ -756,6 +763,43 @@ async def test_consume_one_recovers_and_executes_stale_running_record() -> "None
     assert executions == [21]
     assert result.status == "completed"
     assert result.result == 42
+
+
+async def test_consume_one_keeps_execution_ref_when_recovering_its_own_stale_attempt() -> "None":
+    """A container restarted inside the same execution stays linked to that execution."""
+    observed: "list[str | None]" = []
+    queue_backend = InMemoryQueueBackend()
+
+    @task("tasks.consumer_stale_inline_ref", retries=1)
+    async def stale_inline_ref() -> "None":
+        current = await queue_backend.get_task(record.id)
+        assert current is not None
+        observed.append(current.execution_ref)
+
+    async with QueueService(
+        QueueConfig(
+            worker=WorkerConfig(placement="external", stale_after=30.0),
+            queue_backend="memory",
+            execution_backend="cloudrun",
+        ),
+        queue_backend=queue_backend,
+    ) as service:
+        record = await queue_backend.enqueue(
+            "tasks.consumer_stale_inline_ref", execution_backend="cloudrun", max_retries=1
+        )
+        await queue_backend.set_execution_ref(record.id, "cloudrun", "executions/run-1", execution_profile="small")
+        claimed = await queue_backend.claim_task(record.id)
+        assert claimed is not None
+        claimed.heartbeat_at = datetime.now(UTC) - timedelta(seconds=60)
+
+        exit_code = await consume_one(service, record.id)
+        stored = await queue_backend.get_task(record.id)
+
+    assert exit_code == TaskExitCode.SUCCESS
+    assert observed == ["executions/run-1"]
+    assert stored is not None
+    assert stored.execution_ref == "executions/run-1"
+    assert stored.execution_profile == "small"
 
 
 async def test_consume_one_recovers_and_fails_stale_running_record_without_retries() -> "None":
@@ -1447,3 +1491,253 @@ async def test_consume_one_publishes_claim_lost_for_ineligible_future_record(
     claim_lost = [event for event in sink.events if event.type == "task.claim_lost"]
     assert len(claim_lost) == 1
     assert claim_lost[0].payload["phase"] == "claim"
+
+
+async def test_consume_one_waits_for_active_dispatch_reservation_and_claims_on_finalize(
+    monkeypatch: "pytest.MonkeyPatch",
+) -> "None":
+    """A due task holding an active dispatch reservation waits briefly and claims once finalized."""
+    executed: "list[str]" = []
+
+    @task("tasks.consumer_reservation_finalize")
+    async def run_job() -> "str":
+        executed.append("ran")
+        return "done"
+
+    monkeypatch.setattr(consumer, "_DISPATCH_RESERVATION_WAIT_TIMEOUT", 1.0)
+    monkeypatch.setattr(consumer, "_DISPATCH_RESERVATION_POLL_INITIAL", 0.01)
+    monkeypatch.setattr(consumer, "_DISPATCH_RESERVATION_POLL_MAX", 0.02)
+
+    sink = InMemoryQueueEventSink()
+    backend = InMemoryQueueBackend()
+    reservation_ref = f"{EXTERNAL_DISPATCH_RESERVATION_PREFIX}9999999999:tok-live"
+
+    async with QueueService(
+        QueueConfig(
+            worker=WorkerConfig(placement="external"),
+            queue_backend="memory",
+            execution_backend="cloudrun",
+            events=QueueEventsConfig(delivery=EventDeliveryConfig(sinks=(sink,), buffer=None)),
+        ),
+        queue_backend=backend,
+    ) as service:
+        record = await backend.enqueue(run_job.name, execution_backend="cloudrun")
+        reserved = await backend.reserve_external_dispatch(record.id, "cloudrun", reservation_ref)
+        assert reserved is not None
+
+        async def finalize_soon() -> "None":
+            await asyncio.sleep(0.03)
+            finalized = await backend.finalize_external_dispatch(
+                record.id, reservation_ref, "cloudrun", "projects/p/locations/l/jobs/j/executions/e-1"
+            )
+            assert finalized is not None
+
+        finalize_task = asyncio.create_task(finalize_soon())
+        exit_code = await consume_one(service, record.id)
+        await finalize_task
+        stored = await backend.get_task(record.id)
+
+    assert exit_code == TaskExitCode.SUCCESS
+    assert executed == ["ran"]
+    assert stored is not None and stored.status == "completed"
+    assert [event for event in sink.events if event.type == "task.claim_lost"] == []
+
+
+async def test_consume_one_reclaims_when_reservation_finalizes_between_claim_and_recheck() -> "None":
+    """If finalization lands right after the first missed claim, consume_one reclaims immediately."""
+
+    @task("tasks.consumer_reservation_race")
+    async def run_job() -> "str":
+        return "ok"
+
+    sink = InMemoryQueueEventSink()
+    backend = _AfterClaimMemoryBackend()
+    reservation_ref = f"{EXTERNAL_DISPATCH_RESERVATION_PREFIX}9999999999:tok-race"
+
+    async with QueueService(
+        QueueConfig(
+            worker=WorkerConfig(placement="external"),
+            queue_backend="memory",
+            execution_backend="cloudrun",
+            events=QueueEventsConfig(delivery=EventDeliveryConfig(sinks=(sink,), buffer=None)),
+        ),
+        queue_backend=backend,
+    ) as service:
+        record = await backend.enqueue(run_job.name, execution_backend="cloudrun")
+        assert await backend.reserve_external_dispatch(record.id, "cloudrun", reservation_ref) is not None
+
+        def finalize_after_first_claim(task_id: "UUID") -> "None":
+            backend._records[task_id].execution_ref = "projects/p/locations/l/jobs/j/executions/e-race"
+            backend.after_claim = None
+
+        backend.after_claim = finalize_after_first_claim
+        exit_code = await consume_one(service, record.id)
+        stored = await backend.get_task(record.id)
+
+    assert exit_code == TaskExitCode.SUCCESS
+    assert stored is not None and stored.status == "completed"
+    assert [event for event in sink.events if event.type == "task.claim_lost"] == []
+
+
+@pytest.mark.parametrize(
+    ("expired_record", "expected_exit", "expected_status"),
+    [
+        pytest.param(False, TaskExitCode.SUCCESS, "completed", id="released_due"),
+        pytest.param(True, TaskExitCode.CLAIM_LOST, "expired", id="released_expired"),
+    ],
+)
+async def test_consume_one_waits_for_released_dispatch_reservation(
+    monkeypatch: "pytest.MonkeyPatch", expired_record: "bool", expected_exit: "TaskExitCode", expected_status: "str"
+) -> "None":
+    """Releasing a reservation lets consume_one claim a due record or expire an overdue one."""
+
+    @task("tasks.consumer_reservation_release")
+    async def run_job() -> "str":
+        return "ok"
+
+    monkeypatch.setattr(consumer, "_DISPATCH_RESERVATION_WAIT_TIMEOUT", 1.0)
+    monkeypatch.setattr(consumer, "_DISPATCH_RESERVATION_POLL_INITIAL", 0.01)
+    monkeypatch.setattr(consumer, "_DISPATCH_RESERVATION_POLL_MAX", 0.02)
+
+    sink = InMemoryQueueEventSink()
+    backend = InMemoryQueueBackend()
+    reservation_ref = f"{EXTERNAL_DISPATCH_RESERVATION_PREFIX}9999999999:tok-rel"
+
+    async with QueueService(
+        QueueConfig(
+            worker=WorkerConfig(placement="external"),
+            queue_backend="memory",
+            execution_backend="cloudrun",
+            events=QueueEventsConfig(delivery=EventDeliveryConfig(sinks=(sink,), buffer=None)),
+        ),
+        queue_backend=backend,
+    ) as service:
+        record = await backend.enqueue(run_job.name, execution_backend="cloudrun")
+        assert await backend.reserve_external_dispatch(record.id, "cloudrun", reservation_ref) is not None
+        if expired_record:
+            record.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+
+        async def release_soon() -> "None":
+            await asyncio.sleep(0.02)
+            released = await backend.release_external_dispatch(record.id, reservation_ref, "cloudrun")
+            assert released is not None
+
+        release_task = asyncio.create_task(release_soon())
+        exit_code = await consume_one(service, record.id)
+        await release_task
+        stored = await backend.get_task(record.id)
+
+    assert exit_code == expected_exit
+    assert stored is not None and stored.status == expected_status
+    assert [event for event in sink.events if event.type == "task.claim_lost"] == []
+    if expired_record:
+        assert [event.type for event in sink.events if event.type == "task.expired"] == ["task.expired"]
+
+
+async def test_consume_one_times_out_when_dispatch_reservation_never_clears(
+    monkeypatch: "pytest.MonkeyPatch",
+) -> "None":
+    """An active reservation that stays stuck emits task.claim_lost after the bounded wait."""
+
+    @task("tasks.consumer_reservation_timeout")
+    async def run_job() -> "None":
+        return None
+
+    monkeypatch.setattr(consumer, "_DISPATCH_RESERVATION_WAIT_TIMEOUT", 0.04)
+    monkeypatch.setattr(consumer, "_DISPATCH_RESERVATION_POLL_INITIAL", 0.01)
+    monkeypatch.setattr(consumer, "_DISPATCH_RESERVATION_POLL_MAX", 0.02)
+
+    sink = InMemoryQueueEventSink()
+    backend = InMemoryQueueBackend()
+    reservation_ref = f"{EXTERNAL_DISPATCH_RESERVATION_PREFIX}9999999999:tok-stuck"
+
+    async with QueueService(
+        QueueConfig(
+            worker=WorkerConfig(placement="external"),
+            queue_backend="memory",
+            execution_backend="cloudrun",
+            events=QueueEventsConfig(delivery=EventDeliveryConfig(sinks=(sink,), buffer=None)),
+        ),
+        queue_backend=backend,
+    ) as service:
+        record = await backend.enqueue(run_job.name, execution_backend="cloudrun")
+        assert await backend.reserve_external_dispatch(record.id, "cloudrun", reservation_ref) is not None
+
+        exit_code = await consume_one(service, record.id)
+
+    assert exit_code == TaskExitCode.CLAIM_LOST
+    claim_lost = [event for event in sink.events if event.type == "task.claim_lost"]
+    assert len(claim_lost) == 1
+    assert claim_lost[0].payload["phase"] == "claim"
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "stale_reservation",
+        "future_scheduled",
+        "moved_to_running",
+        "moved_to_terminal",
+        "retry_count_changed",
+        "explicit_expected_ref",
+    ],
+)
+async def test_consume_one_does_not_wait_on_ineligible_reservation_states(
+    monkeypatch: "pytest.MonkeyPatch", case: "str"
+) -> "None":
+    """Stale, future-scheduled, moved, and explicitly-fenced reservations return CLAIM_LOST without sleeping."""
+
+    @task("tasks.consumer_reservation_no_wait")
+    async def run_job() -> "None":
+        return None
+
+    sleep_calls: "list[float]" = []
+
+    async def fail_if_slept(delay: "float") -> "None":
+        sleep_calls.append(delay)
+
+    monkeypatch.setattr(asyncio, "sleep", fail_if_slept)
+
+    sink = InMemoryQueueEventSink()
+    backend = _AfterClaimMemoryBackend()
+    scheduled_at = datetime.now(UTC) + timedelta(minutes=5) if case == "future_scheduled" else None
+    expected_execution_ref = "executions/expected" if case == "explicit_expected_ref" else None
+
+    async with QueueService(
+        QueueConfig(
+            worker=WorkerConfig(placement="external"),
+            queue_backend="memory",
+            execution_backend="cloudrun",
+            events=QueueEventsConfig(delivery=EventDeliveryConfig(sinks=(sink,), buffer=None)),
+        ),
+        queue_backend=backend,
+    ) as service:
+        record = await backend.enqueue(run_job.name, execution_backend="cloudrun", scheduled_at=scheduled_at)
+        reservation_ref = (
+            f"{EXTERNAL_DISPATCH_RESERVATION_PREFIX}1:stale"
+            if case == "stale_reservation"
+            else f"{EXTERNAL_DISPATCH_RESERVATION_PREFIX}9999999999:active"
+        )
+        await backend.set_execution_ref(record.id, "cloudrun", reservation_ref)
+
+        if case == "moved_to_running":
+
+            def move_to_live_running(task_id: "UUID") -> "None":
+                backend._records[task_id].status = "running"
+                backend._records[task_id].heartbeat_at = datetime.now(UTC)
+
+            backend.after_claim = move_to_live_running
+        elif case == "moved_to_terminal":
+            backend.after_claim = lambda task_id: setattr(backend._records[task_id], "status", "cancelled")
+        elif case == "retry_count_changed":
+
+            def bump(task_id: "UUID") -> "None":
+                backend._records[task_id].retry_count += 1
+
+            backend.after_claim = bump
+
+        exit_code = await consume_one(service, record.id, expected_execution_ref=expected_execution_ref)
+
+    assert exit_code == TaskExitCode.CLAIM_LOST
+    assert sleep_calls == []
+    assert len([event for event in sink.events if event.type == "task.claim_lost"]) == 1
