@@ -73,7 +73,9 @@ async def test_sqlspec_backend_coordination_is_not_process_local(tmp_path: "Path
         await second.close()
 
 
-def _postgres_advisory_config(adapter_name: "str", postgres_service: "PostgresService") -> "Any":
+def _postgres_advisory_config(
+    adapter_name: "str", postgres_service: "PostgresService", *, max_size: "int" = 4
+) -> "Any":
     if adapter_name == "asyncpg":
         pytest.importorskip("asyncpg")
         from sqlspec.adapters.asyncpg import AsyncpgConfig
@@ -85,6 +87,8 @@ def _postgres_advisory_config(adapter_name: "str", postgres_service: "PostgresSe
                 "user": postgres_service.user,
                 "password": postgres_service.password,
                 "database": postgres_service.database,
+                "min_size": 1,
+                "max_size": max_size,
             }
         )
     if adapter_name == "psycopg_async":
@@ -99,7 +103,7 @@ def _postgres_advisory_config(adapter_name: "str", postgres_service: "PostgresSe
                 "password": postgres_service.password,
                 "dbname": postgres_service.database,
                 "min_size": 1,
-                "max_size": 4,
+                "max_size": max_size,
             }
         )
     if adapter_name == "psycopg_sync":
@@ -114,7 +118,7 @@ def _postgres_advisory_config(adapter_name: "str", postgres_service: "PostgresSe
                 "password": postgres_service.password,
                 "dbname": postgres_service.database,
                 "min_size": 1,
-                "max_size": 4,
+                "max_size": max_size,
             }
         )
     pytest.importorskip("psqlpy")
@@ -127,6 +131,7 @@ def _postgres_advisory_config(adapter_name: "str", postgres_service: "PostgresSe
             "username": postgres_service.user,
             "password": postgres_service.password,
             "db_name": postgres_service.database,
+            "max_db_pool_size": max_size,
         }
     )
 
@@ -277,3 +282,47 @@ async def test_sqlspec_advisory_lock_renews_returns_released_and_unlocks_on_comm
         assert await backend.release_maintenance("sweep", "tok-1") is False
     finally:
         await backend.close()
+
+
+@pytest.mark.parametrize("adapter_name", ["asyncpg", "psycopg_async", "psycopg_sync", "psqlpy"])
+async def test_sqlspec_postgres_advisory_lock_multiplexes_four_worker_locks_on_small_pool(
+    adapter_name: "str", postgres_service: "PostgresService", request: "pytest.FixtureRequest"
+) -> "None":
+    """All four periodic worker locks share one advisory session, leaving headroom on a max_size=2 pool."""
+    queue_table = table_name_for_test("lq_adv_mux", adapter_name, request.node.nodeid)
+    first = SQLSpecQueueBackend(
+        backend_config=SQLSpecBackendConfig(
+            sqlspec_config=_postgres_advisory_config(adapter_name, postgres_service, max_size=2),
+            queue_table_name=queue_table,
+            maintenance_coordination="advisory_lock",
+            worker_wakeups=None,
+        )
+    )
+    second = SQLSpecQueueBackend(
+        backend_config=SQLSpecBackendConfig(
+            sqlspec_config=_postgres_advisory_config(adapter_name, postgres_service, max_size=2),
+            queue_table_name=queue_table,
+            maintenance_coordination="advisory_lock",
+            worker_wakeups=None,
+        )
+    )
+    await first.open()
+    await first.create_schema()
+    await second.open()
+    try:
+        assert await first.acquire_worker_lock("stale_recovery", ttl=timedelta(seconds=30)) is True
+        assert await first.acquire_worker_lock("expiry_sweep", ttl=timedelta(seconds=30)) is True
+        assert await first.acquire_worker_lock("external_reconcile", ttl=timedelta(seconds=30)) is True
+        assert await first.acquire_worker_lock("terminal_cleanup", ttl=timedelta(seconds=30)) is True
+
+        assert await second.acquire_worker_lock("stale_recovery", ttl=timedelta(seconds=30)) is False
+        assert await second.acquire_worker_lock("terminal_cleanup", ttl=timedelta(seconds=30)) is False
+
+        record = await first.enqueue("multiplexed_work")
+        claimed = await first.claim_task(record.id)
+        assert claimed is not None
+        assert claimed.id == record.id
+    finally:
+        await first.close()
+        await _drop_advisory_test_tables(second, queue_table)
+        await second.close()

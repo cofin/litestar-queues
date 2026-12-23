@@ -45,7 +45,7 @@ API reference for the authoritative queue storage contract (`BaseQueueBackend`),
 
 ## SQLSpec Backend
 
-Set `SQLSpecBackendConfig(maintenance_coordination="advisory_lock")` (default `"table"`) on PostgreSQL adapters (`asyncpg`, `psycopg`, `psqlpy`) to replace `queue_maintenance` table rows with session advisory locks and omit `queue_maintenance` DDL across `create_schema()`, schema reconciliation, and `0001_create_queue_tasks`. Other adapters (CockroachDB, SQLite, MySQL, Oracle, Spanner, DuckDB, MSSQL, ADBC, Arrow ODBC) raise `QueueConfigurationError`. Because each held advisory lock pins one pooled connection until release or TTL expiry, size pools accordingly and keep the default `"table"` coordination when running behind PgBouncer transaction pooling.
+Set `SQLSpecBackendConfig(maintenance_coordination="advisory_lock")` (default `"table"`) on PostgreSQL adapters (`asyncpg`, `psycopg`, `psqlpy`) to replace `queue_maintenance` table rows with session advisory locks and omit `queue_maintenance` DDL across `create_schema()`, schema reconciliation, and `0001_create_queue_tasks`. Other adapters (CockroachDB, SQLite, MySQL, Oracle, Spanner, DuckDB, MSSQL, ADBC, Arrow ODBC) raise `QueueConfigurationError`. All active advisory locks on one `SQLSpecQueueBackend` instance share a single multiplexed session that closes when the last lock releases or expires; size worker pools with `max_size >= 2` and keep the default `"table"` coordination when running behind PgBouncer transaction pooling.
 
 ::: litestar_queues.backends.sqlspec.SQLSpecBackendConfig
     options:

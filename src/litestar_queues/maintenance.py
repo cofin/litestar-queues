@@ -532,7 +532,9 @@ class QueueMaintenanceService:
             expired = await self._service.expire_overdue_tasks(limit=self._config.expire_limit)
             return len(expired)
         if phase == "external":
-            return await self._service.reconcile_external_result(limit=self._config.external_limit)
+            return await self._service.reconcile_external_result(
+                limit=self._config.external_limit, include_resident_only=False
+            )
         if phase == "stale":
             return await self._service.recover_stale_tasks(
                 stale_after=timedelta(seconds=cast("float", self._config.stale_after)),

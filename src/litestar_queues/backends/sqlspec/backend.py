@@ -79,6 +79,7 @@ from litestar_queues.models import (
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Callable, Generator, Iterator, Mapping, Sequence
     from types import ModuleType
+    from typing import Literal
 
     from litestar_queues.backends.base import ThreadedHeartbeater
     from litestar_queues.backends.sqlspec._typing import (
@@ -148,6 +149,8 @@ class SQLSpecQueueBackend(BaseQueueBackend):
     __slots__ = (
         "_adapter_name_cached",
         "_advisory_cleanup_tasks",
+        "_advisory_driver",
+        "_advisory_exit_stack",
         "_advisory_lock_guard",
         "_advisory_locks",
         "_column_map",
@@ -294,6 +297,8 @@ class SQLSpecQueueBackend(BaseQueueBackend):
     def _init_advisory_locking(self, maintenance_coordination: "object") -> "None":
         self._maintenance_coordination = validate_maintenance_coordination(maintenance_coordination)
         self._advisory_locks: "dict[str, _AdvisoryLockEntry]" = {}
+        self._advisory_driver: "SQLSpecDriver | None" = None
+        self._advisory_exit_stack: "AsyncExitStack | None" = None
         self._advisory_lock_guard = asyncio.Lock()
         self._advisory_cleanup_tasks: "set[asyncio.Task[None]]" = set()
 
@@ -1177,14 +1182,22 @@ class SQLSpecQueueBackend(BaseQueueBackend):
         return claimed
 
     async def complete_task(
-        self, task_id: "UUID", *, result: "Any" = None, expected_retry_count: "int | None" = None
+        self,
+        task_id: "UUID",
+        *,
+        result: "Any" = None,
+        expected_retry_count: "int | None" = None,
+        expected_execution_ref: "str | None" = None,
     ) -> "QueuedTaskRecord | None":
         """Transition a running task attempt to ``completed``."""
         now = _utc_now()
         store = self._get_store()
         if not type(store).supports_dml_returning:
             return await self._complete_task_without_returning(
-                task_id, result=result, expected_retry_count=expected_retry_count
+                task_id,
+                result=result,
+                expected_retry_count=expected_retry_count,
+                expected_execution_ref=expected_execution_ref,
             )
         parameters: "dict[str, Any]" = {
             "id": store.serialize_id(task_id),
@@ -1193,7 +1206,11 @@ class SQLSpecQueueBackend(BaseQueueBackend):
         }
         if expected_retry_count is not None:
             parameters["expected_retry_count"] = expected_retry_count
-        sql_text = store.complete_returning_sql(fence_retry_count=expected_retry_count is not None)
+        if expected_execution_ref is not None:
+            parameters["expected_execution_ref"] = expected_execution_ref
+        sql_text = store.complete_returning_sql(
+            fence_retry_count=expected_retry_count is not None, fence_execution_ref=expected_execution_ref is not None
+        )
         with self._observe_queue_operation("complete", task_id=str(task_id)):
             async with self._session() as driver:
                 row = await self._select_one_row(driver, sql_text, parameters)
@@ -1201,23 +1218,34 @@ class SQLSpecQueueBackend(BaseQueueBackend):
         completed = self._record_from_row(row) if row is not None else None
         if completed is not None:
             self._increment_queue_metric("complete")
-        elif expected_retry_count is not None:
+        elif expected_retry_count is not None or expected_execution_ref is not None:
             self._increment_queue_metric("claim_lost")
         return completed
 
     async def _complete_task_without_returning(
-        self, task_id: "UUID", *, result: "Any" = None, expected_retry_count: "int | None" = None
+        self,
+        task_id: "UUID",
+        *,
+        result: "Any" = None,
+        expected_retry_count: "int | None" = None,
+        expected_execution_ref: "str | None" = None,
     ) -> "QueuedTaskRecord | None":
         now = _utc_now()
         store = self._get_store()
         supports_reliable_rowcount = self._get_sqlspec_config().supports_reliable_rowcount
         completed: "QueuedTaskRecord | None" = None
+        fenced = expected_retry_count is not None or expected_execution_ref is not None
         with self._observe_queue_operation("complete", task_id=str(task_id)):
             async with self._session() as driver, _transaction(driver):
-                if not supports_reliable_rowcount and expected_retry_count is not None:
+                if not supports_reliable_rowcount and fenced:
                     before_row = await self._select_task(driver, task_id)
                     before = self._record_from_row(before_row) if before_row is not None else None
-                    if before is None or before.status != "running" or before.retry_count != expected_retry_count:
+                    if (
+                        before is None
+                        or before.status != "running"
+                        or (expected_retry_count is not None and before.retry_count != expected_retry_count)
+                        or (expected_execution_ref is not None and before.execution_ref != expected_execution_ref)
+                    ):
                         self._increment_queue_metric("claim_lost")
                         return None
                 updated = await driver.execute(
@@ -1227,19 +1255,22 @@ class SQLSpecQueueBackend(BaseQueueBackend):
                         heartbeat_at=None,
                         result_json=store.serialize_json("result_json", result),
                         expected_retry_count=expected_retry_count,
+                        expected_execution_ref=expected_execution_ref,
                     )
                 )
                 rows_affected = self._resolve_rows_affected(updated)
                 row = await self._select_task(driver, task_id) if rows_affected == 1 or rows_affected < 0 else None
                 if row is not None:
                     candidate = self._record_from_row(row)
-                    if candidate.status == "completed" and (
-                        expected_retry_count is None or candidate.retry_count == expected_retry_count
+                    if (
+                        candidate.status == "completed"
+                        and (expected_retry_count is None or candidate.retry_count == expected_retry_count)
+                        and (expected_execution_ref is None or candidate.execution_ref == expected_execution_ref)
                     ):
                         completed = candidate
         if completed is not None:
             self._increment_queue_metric("complete")
-        elif expected_retry_count is not None:
+        elif fenced:
             self._increment_queue_metric("claim_lost")
         return completed
 
@@ -1252,6 +1283,9 @@ class SQLSpecQueueBackend(BaseQueueBackend):
         expected_retry_count: "int | None" = None,
         retry_at: "datetime | None" = None,
         queued_at: "datetime | None" = None,
+        expected_execution_ref: "str | None" = None,
+        expected_status: 'Literal["running", "unclaimed"]' = "running",
+        clear_execution_ref: "bool" = False,
     ) -> "QueuedTaskRecord | None":
         """Record a task failure and either schedule a retry or mark it ``failed``."""
         store = self._get_store()
@@ -1263,6 +1297,9 @@ class SQLSpecQueueBackend(BaseQueueBackend):
                 expected_retry_count=expected_retry_count,
                 retry_at=retry_at,
                 queued_at=queued_at,
+                expected_execution_ref=expected_execution_ref,
+                expected_status=expected_status,
+                clear_execution_ref=clear_execution_ref,
             )
         now = _utc_now()
         stored_error = store.serialize_error(error)
@@ -1276,7 +1313,14 @@ class SQLSpecQueueBackend(BaseQueueBackend):
         }
         if expected_retry_count is not None:
             parameters["expected_retry_count"] = expected_retry_count
-        sql_text = store.fail_returning_sql(fence_retry_count=expected_retry_count is not None)
+        if expected_execution_ref is not None:
+            parameters["expected_execution_ref"] = expected_execution_ref
+        sql_text = store.fail_returning_sql(
+            fence_retry_count=expected_retry_count is not None,
+            fence_execution_ref=expected_execution_ref is not None,
+            expected_status=expected_status,
+            clear_execution_ref=clear_execution_ref,
+        )
         with self._observe_queue_operation("fail", task_id=str(task_id), retry=retry):
             async with self._session() as driver:
                 row = await self._select_one_row(driver, sql_text, parameters)
@@ -1299,9 +1343,13 @@ class SQLSpecQueueBackend(BaseQueueBackend):
         expected_retry_count: "int | None" = None,
         retry_at: "datetime | None" = None,
         queued_at: "datetime | None" = None,
+        expected_execution_ref: "str | None" = None,
+        expected_status: 'Literal["running", "unclaimed"]' = "running",
+        clear_execution_ref: "bool" = False,
     ) -> "QueuedTaskRecord | None":
         updated_record: "QueuedTaskRecord | None" = None
         metric = "fail"
+        allowed_statuses = _DUE_STATUSES if expected_status == "unclaimed" else ("running",)
         with self._observe_queue_operation("fail", task_id=str(task_id), retry=retry):
             async with self._session() as driver, _transaction(driver) as tx:
                 store = self._get_store()
@@ -1312,13 +1360,16 @@ class SQLSpecQueueBackend(BaseQueueBackend):
                     return None
 
                 record = self._record_from_row(row)
-                if record.status != "running" or (
-                    expected_retry_count is not None and record.retry_count != expected_retry_count
+                if (
+                    record.status not in allowed_statuses
+                    or (expected_retry_count is not None and record.retry_count != expected_retry_count)
+                    or (expected_execution_ref is not None and record.execution_ref != expected_execution_ref)
                 ):
                     self._increment_queue_metric("claim_lost")
                     return None
                 retry_fence = expected_retry_count if expected_retry_count is not None else record.retry_count
-                if retry and attempts_consumed(record) < record.max_retries:
+                retrying = retry and attempts_consumed(record) < record.max_retries
+                if retrying:
                     effective_queued_at = queued_at or _utc_now()
                     serialized_retry = self._serialize_datetime(retry_at)
                     serialized_queued = self._serialize_datetime(effective_queued_at)
@@ -1330,12 +1381,13 @@ class SQLSpecQueueBackend(BaseQueueBackend):
                             expected_retry_count=retry_fence,
                             retry_at=serialized_retry,
                             queued_at=serialized_queued,
+                            expected_execution_ref=expected_execution_ref,
+                            expected_status=expected_status,
+                            clear_execution_ref=clear_execution_ref,
                         )
                     )
                     metric = "retry"
-                    expected_status = (
-                        "scheduled" if _is_future_retry(serialized_retry, serialized_queued) else "pending"
-                    )
+                    target_status = "scheduled" if _is_future_retry(serialized_retry, serialized_queued) else "pending"
                     expected_retry_after_update = record.retry_count + 1
                 else:
                     now = _utc_now()
@@ -1346,9 +1398,11 @@ class SQLSpecQueueBackend(BaseQueueBackend):
                             heartbeat_at=None,
                             error=stored_error,
                             expected_retry_count=retry_fence,
+                            expected_execution_ref=expected_execution_ref,
+                            expected_status=expected_status,
                         )
                     )
-                    expected_status = "failed"
+                    target_status = "failed"
                     expected_retry_after_update = record.retry_count
 
                 rows_affected = self._resolve_rows_affected(updated)
@@ -1361,10 +1415,16 @@ class SQLSpecQueueBackend(BaseQueueBackend):
                             if stored_error == "" and store._data_dictionary_dialect_name() == "oracle"  # noqa: SLF001
                             else stored_error
                         )
+                        ref_matches = (
+                            candidate.execution_ref is None
+                            if retrying and clear_execution_ref
+                            else expected_execution_ref is None or candidate.execution_ref == expected_execution_ref
+                        )
                         if (
-                            candidate.status == expected_status
+                            candidate.status == target_status
                             and candidate.retry_count == expected_retry_after_update
                             and candidate.error == expected_error
+                            and ref_matches
                         ):
                             updated_record = candidate
         if updated_record is not None:
@@ -1445,7 +1505,12 @@ class SQLSpecQueueBackend(BaseQueueBackend):
         return record
 
     async def cancel_task(
-        self, task_id: "UUID", *, include_running: "bool" = False, expected_retry_count: "int | None" = None
+        self,
+        task_id: "UUID",
+        *,
+        include_running: "bool" = False,
+        expected_retry_count: "int | None" = None,
+        expected_execution_ref: "str | None" = None,
     ) -> "bool":
         """Cancel a pending, scheduled, or optionally running task."""
         store = self._get_store()
@@ -1457,6 +1522,7 @@ class SQLSpecQueueBackend(BaseQueueBackend):
                 task_id,
                 include_running=include_running,
                 expected_retry_count=expected_retry_count,
+                expected_execution_ref=expected_execution_ref,
                 supports_reliable_rowcount=supports_reliable_rowcount,
             )
 
@@ -1468,6 +1534,7 @@ class SQLSpecQueueBackend(BaseQueueBackend):
         *,
         include_running: "bool",
         expected_retry_count: "int | None",
+        expected_execution_ref: "str | None",
         supports_reliable_rowcount: "bool",
     ) -> "bool":
         before_row = await self._select_task(driver, task_id) if not supports_reliable_rowcount else None
@@ -1477,6 +1544,7 @@ class SQLSpecQueueBackend(BaseQueueBackend):
                 completed_at=self._serialize_datetime(_utc_now()),
                 include_running=include_running,
                 expected_retry_count=expected_retry_count,
+                expected_execution_ref=expected_execution_ref,
             )
         )
         rows_affected = self._resolve_rows_affected(result)
@@ -1490,8 +1558,10 @@ class SQLSpecQueueBackend(BaseQueueBackend):
             return (
                 before.status in eligible_statuses
                 and (expected_retry_count is None or before.retry_count == expected_retry_count)
+                and (expected_execution_ref is None or before.execution_ref == expected_execution_ref)
                 and record.status == "cancelled"
                 and (expected_retry_count is None or record.retry_count == expected_retry_count)
+                and (expected_execution_ref is None or record.execution_ref == expected_execution_ref)
             )
         return rows_affected == 1
 
@@ -1542,6 +1612,7 @@ class SQLSpecQueueBackend(BaseQueueBackend):
                         task_id,
                         include_running=include_running,
                         expected_retry_count=None,
+                        expected_execution_ref=None,
                         supports_reliable_rowcount=supports_reliable_rowcount,
                     ):
                         cancelled += 1
@@ -1828,6 +1899,7 @@ class SQLSpecQueueBackend(BaseQueueBackend):
                                 priority=retry_priority,
                                 retry_at=self._serialize_datetime(retry_at),
                                 queued_at=self._serialize_datetime(queued_at),
+                                clear_execution_ref=True,
                             )
                         )
                         rows_affected = self._resolve_rows_affected(updated)
@@ -2804,37 +2876,127 @@ class SQLSpecQueueBackend(BaseQueueBackend):
             raise
         return driver, stack
 
-    async def _unlock_and_close_advisory_entry(
-        self, entry: "_AdvisoryLockEntry", *, suppress_errors: "bool" = False
+    async def _ensure_advisory_session(self) -> "tuple[SQLSpecDriver, bool]":
+        if self._advisory_driver is not None:
+            return self._advisory_driver, True
+        driver, stack = await self._open_advisory_session()
+        self._advisory_driver = driver
+        self._advisory_exit_stack = stack
+        return driver, False
+
+    async def _close_advisory_session(self, *, suppress_errors: "bool" = False) -> "None":
+        stack = self._advisory_exit_stack
+        self._advisory_exit_stack = None
+        self._advisory_driver = None
+        if stack is None:
+            return
+        try:
+            await stack.aclose()
+        except BaseException as exc:
+            if suppress_errors and isinstance(exc, Exception):
+                self._logger.warning("Failed to close shared PostgreSQL advisory-lock session.", exc_info=True)
+            else:
+                raise
+
+    async def _reset_broken_advisory_session(self) -> "None":
+        for entry in self._advisory_locks.values():
+            if entry.timer_handle is not None:
+                entry.timer_handle.cancel()
+                entry.timer_handle = None
+        self._advisory_locks.clear()
+        await self._close_advisory_session(suppress_errors=True)
+
+    async def _rollback_and_unlock_advisory_key(self, driver: "SQLSpecDriver", classid: "int", objid: "int") -> "None":
+        cleanup_ok = True
+        try:
+            await driver.rollback()
+        except Exception:
+            cleanup_ok = False
+        try:
+            await self._select_one_row(
+                driver, "SELECT pg_advisory_unlock(:classid, :objid) AS released", {"classid": classid, "objid": objid}
+            )
+            await _commit_single_statement(driver)
+        except Exception:
+            cleanup_ok = False
+        if not cleanup_ok:
+            await self._reset_broken_advisory_session()
+        elif not self._advisory_locks:
+            await self._close_advisory_session(suppress_errors=True)
+
+    async def _try_acquire_advisory_key(self, classid: "int", objid: "int") -> "bool":
+        for attempt in range(2):
+            driver, reused = await self._ensure_advisory_session()
+            acquired = False
+            try:
+                row = await self._select_one_row(
+                    driver,
+                    "SELECT pg_try_advisory_lock(:classid, :objid) AS acquired",
+                    {"classid": classid, "objid": objid},
+                )
+                acquired = bool(row and row.get("acquired"))
+                await _commit_single_statement(driver)
+                if not acquired:
+                    if not self._advisory_locks:
+                        await self._close_advisory_session(suppress_errors=True)
+                    return False
+            except BaseException as exc:
+                if acquired:
+                    await self._rollback_and_unlock_advisory_key(driver, classid, objid)
+                    raise
+                if reused and attempt == 0 and isinstance(exc, Exception):
+                    self._logger.warning(
+                        "Shared PostgreSQL advisory-lock session failed before acquisition; resetting session.",
+                        exc_info=True,
+                    )
+                    await self._reset_broken_advisory_session()
+                    continue
+                if not self._advisory_locks:
+                    await self._close_advisory_session(suppress_errors=True)
+                else:
+                    await self._reset_broken_advisory_session()
+                raise
+            else:
+                return True
+        return False
+
+    async def _unlock_advisory_entry(
+        self, entry: "_AdvisoryLockEntry", *, close_if_empty: "bool" = True, suppress_errors: "bool" = False
     ) -> "bool":
         if entry.timer_handle is not None:
             entry.timer_handle.cancel()
             entry.timer_handle = None
+        driver = self._advisory_driver
+        if driver is None:
+            return False
         released = False
         unlock_error: BaseException | None = None
+        session_broken = False
         try:
             row = await self._select_one_row(
-                entry.driver,
+                driver,
                 "SELECT pg_advisory_unlock(:classid, :objid) AS released",
                 {"classid": entry.classid, "objid": entry.objid},
             )
             released = bool(row and row.get("released"))
-            await _commit_single_statement(entry.driver)
+            await _commit_single_statement(driver)
         except BaseException as exc:
+            session_broken = True
             if suppress_errors and isinstance(exc, Exception):
                 self._logger.warning("Failed to release PostgreSQL advisory lock %r.", entry.name, exc_info=True)
             else:
                 unlock_error = exc
         finally:
-            try:
-                await entry.exit_stack.aclose()
-            except BaseException as close_exc:
-                if suppress_errors and isinstance(close_exc, Exception):
-                    self._logger.warning("Failed to close advisory lock session for %r.", entry.name, exc_info=True)
-                elif unlock_error is None:
-                    unlock_error = close_exc
-                else:
-                    unlock_error = _select_lifecycle_error((unlock_error, close_exc)) or unlock_error
+            if session_broken:
+                await self._reset_broken_advisory_session()
+            elif close_if_empty and not self._advisory_locks:
+                try:
+                    await self._close_advisory_session(suppress_errors=suppress_errors)
+                except BaseException as close_exc:
+                    if unlock_error is None:
+                        unlock_error = close_exc
+                    else:
+                        unlock_error = _select_lifecycle_error((unlock_error, close_exc)) or unlock_error
         if unlock_error is not None:
             raise unlock_error
         return released
@@ -2842,9 +3004,14 @@ class SQLSpecQueueBackend(BaseQueueBackend):
     async def _prune_expired_advisory_locks(self) -> "None":
         now = time.monotonic()
         expired_names = [name for name, entry in self._advisory_locks.items() if now >= entry.expires_at]
+        if not expired_names:
+            return
         for name in expired_names:
-            entry = self._advisory_locks.pop(name)
-            await self._unlock_and_close_advisory_entry(entry, suppress_errors=True)
+            entry = self._advisory_locks.pop(name, None)
+            if entry is not None:
+                await self._unlock_advisory_entry(entry, close_if_empty=False, suppress_errors=True)
+        if not self._advisory_locks:
+            await self._close_advisory_session(suppress_errors=True)
 
     def _schedule_advisory_expiry(self, name: "str", token: "str") -> "None":
         if not self._opened:
@@ -2867,7 +3034,7 @@ class SQLSpecQueueBackend(BaseQueueBackend):
                     entry.timer_handle = loop.call_later(remaining, self._schedule_advisory_expiry, name, token)
                 return
             self._advisory_locks.pop(name, None)
-            await self._unlock_and_close_advisory_entry(entry, suppress_errors=True)
+            await self._unlock_advisory_entry(entry, suppress_errors=True)
 
     async def _acquire_advisory_maintenance(self, name: "str", token: "str", *, ttl: "timedelta") -> "bool":
         async with self._advisory_lock_guard:
@@ -2888,54 +3055,19 @@ class SQLSpecQueueBackend(BaseQueueBackend):
                 return True
             namespace = self.config.names.root if self.config is not None else "litestar_queues"
             classid, objid = advisory_lock_keys(namespace, name)
-            driver, stack = await self._open_advisory_session()
-            acquired = False
-            registered = False
-            try:
-                row = await self._select_one_row(
-                    driver,
-                    "SELECT pg_try_advisory_lock(:classid, :objid) AS acquired",
-                    {"classid": classid, "objid": objid},
+            if any(entry.classid == classid and entry.objid == objid for entry in self._advisory_locks.values()):
+                return False
+            if not await self._try_acquire_advisory_key(classid, objid):
+                return False
+            delay = max(0.0, ttl.total_seconds())
+            expires_at = time.monotonic() + delay
+            entry = _AdvisoryLockEntry(name=name, token=token, classid=classid, objid=objid, expires_at=expires_at)
+            if self._opened:
+                entry.timer_handle = asyncio.get_running_loop().call_later(
+                    delay, self._schedule_advisory_expiry, name, token
                 )
-                acquired = bool(row and row.get("acquired"))
-                await _commit_single_statement(driver)
-                if not acquired:
-                    return False
-                delay = max(0.0, ttl.total_seconds())
-                expires_at = time.monotonic() + delay
-                entry = _AdvisoryLockEntry(
-                    name=name,
-                    token=token,
-                    classid=classid,
-                    objid=objid,
-                    expires_at=expires_at,
-                    driver=driver,
-                    exit_stack=stack,
-                )
-                if self._opened:
-                    entry.timer_handle = asyncio.get_running_loop().call_later(
-                        delay, self._schedule_advisory_expiry, name, token
-                    )
-                self._advisory_locks[name] = entry
-                registered = True
-            except BaseException:
-                if acquired:
-                    with suppress(Exception):
-                        await driver.rollback()
-                    with suppress(Exception):
-                        await self._select_one_row(
-                            driver,
-                            "SELECT pg_advisory_unlock(:classid, :objid) AS released",
-                            {"classid": classid, "objid": objid},
-                        )
-                        await _commit_single_statement(driver)
-                raise
-            else:
-                return True
-            finally:
-                if not registered:
-                    with suppress(Exception):
-                        await stack.aclose()
+            self._advisory_locks[name] = entry
+            return True
 
     async def _release_advisory_maintenance(self, name: "str", token: "str") -> "bool":
         async with self._advisory_lock_guard:
@@ -2944,7 +3076,7 @@ class SQLSpecQueueBackend(BaseQueueBackend):
             if entry is None or entry.token != token:
                 return False
             self._advisory_locks.pop(name, None)
-            return await self._unlock_and_close_advisory_entry(entry)
+            return await self._unlock_advisory_entry(entry)
 
     async def _release_all_advisory_locks(self) -> "None":
         for entry in self._advisory_locks.values():
@@ -2959,7 +3091,8 @@ class SQLSpecQueueBackend(BaseQueueBackend):
             entries = list(self._advisory_locks.values())
             self._advisory_locks.clear()
             for entry in entries:
-                await self._unlock_and_close_advisory_entry(entry, suppress_errors=True)
+                await self._unlock_advisory_entry(entry, close_if_empty=False, suppress_errors=True)
+            await self._close_advisory_session(suppress_errors=True)
 
     @asynccontextmanager
     async def _session(self) -> "AsyncIterator[SQLSpecDriver]":

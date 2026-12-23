@@ -13,11 +13,10 @@ from litestar_queues.backends.sqlspec.stores.factory import _adapter_store_type
 
 if TYPE_CHECKING:
     import asyncio
-    from contextlib import AsyncExitStack
 
     from sqlspec.builder import Delete, Insert, Select, Update
 
-    from litestar_queues.backends.sqlspec._typing import DatetimeParam, SQLSpecDriver, SQLSpecStoreConfig
+    from litestar_queues.backends.sqlspec._typing import DatetimeParam, SQLSpecStoreConfig
 
 __all__ = (
     "SQLSpecMaintenanceStore",
@@ -30,7 +29,7 @@ __all__ = (
 
 @dataclass(slots=True)
 class _AdvisoryLockEntry:
-    """Active PostgreSQL session advisory lock pinned to a pooled SQLSpec session."""
+    """Active PostgreSQL session advisory lock held on the backend's shared session."""
 
     name: "str"
     """Logical maintenance lock name."""
@@ -46,12 +45,6 @@ class _AdvisoryLockEntry:
 
     expires_at: "float"
     """Monotonic clock deadline in seconds when the lock expires."""
-
-    driver: "SQLSpecDriver"
-    """Pinned SQLSpec driver holding the PostgreSQL session."""
-
-    exit_stack: "AsyncExitStack"
-    """Exit stack owning the pinned session context and any sync executor."""
 
     timer_handle: "asyncio.TimerHandle | None" = None
     """Scheduled event-loop callback that triggers TTL expiry cleanup."""

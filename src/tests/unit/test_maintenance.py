@@ -125,6 +125,7 @@ class _StubService:
         self._event_log = event_log
         self.expire_calls: "list[int | None]" = []
         self.reconcile_calls: "list[int | None]" = []
+        self.reconcile_resident_flags: "list[bool]" = []
         self.recover_calls: "list[tuple[timedelta, int | None]]" = []
         self.recover_resident_flags: "list[bool]" = []
         self.schedules_calls: "list[int | None]" = []
@@ -204,7 +205,10 @@ class _StubService:
             raise self.schedules_error
         return self.schedules_result
 
-    async def reconcile_external_result(self, *, limit: "int") -> "ExternalReconciliationResult":
+    async def reconcile_external_result(
+        self, *, limit: "int", include_resident_only: "bool" = True
+    ) -> "ExternalReconciliationResult":
+        self.reconcile_resident_flags.append(include_resident_only)
         reconciled = await self.reconcile_external(limit=limit)
         return ExternalReconciliationResult(repair=self.repair_result, reconciled=reconciled)
 
@@ -846,3 +850,14 @@ def test_maintenance_config_from_cloud_tasks_inherits_and_overrides() -> "None":
     assert overridden.oidc_service_account_email == "maint@example-project.iam.gserviceaccount.com"
     assert overridden.opt == {"override": True}
     assert overridden.expire_limit == 50
+
+
+async def test_external_phase_passes_include_resident_only_false() -> "None":
+    backend = _StubBackend()
+    stub = _StubService(backend=backend, is_external=True)
+
+    summary = await _run(stub, QueueMaintenanceConfig(external_limit=15), phases=["external"])
+
+    assert summary.outcome == "completed"
+    assert stub.reconcile_calls == [15]
+    assert stub.reconcile_resident_flags == [False]

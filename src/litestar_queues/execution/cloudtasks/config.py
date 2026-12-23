@@ -1,7 +1,6 @@
 """Configuration for Google Cloud Tasks managed HTTP execution dispatch."""
 
 import math
-import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
@@ -100,18 +99,6 @@ def _normalize_utc(value: "datetime | None") -> "datetime | None":
     if value is None:
         return None
     return _ensure_utc_datetime(value)
-
-
-def _dispatch_reservation_is_stale(execution_ref: "str", *, prefix: "str") -> "bool":
-    """Return whether a dispatch reservation lease has elapsed."""
-    payload = execution_ref.removeprefix(prefix)
-    deadline, separator, _ = payload.partition(":")
-    if not separator:
-        return True
-    try:
-        return float(deadline) <= time.time()
-    except ValueError:
-        return True
 
 
 @dataclass(slots=True)

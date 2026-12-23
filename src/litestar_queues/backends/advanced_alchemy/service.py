@@ -52,6 +52,7 @@ from litestar_queues.models import (
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+    from typing import Literal
 
     from litestar_queues.backends.advanced_alchemy.mixins import (
         QueueEventHistoryModelMixin,
@@ -1042,14 +1043,23 @@ class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
         return expired
 
     async def complete_task(
-        self, task_id: "UUID", *, result: "Any" = None, expected_retry_count: "int | None" = None
+        self,
+        task_id: "UUID",
+        *,
+        result: "Any" = None,
+        expected_retry_count: "int | None" = None,
+        expected_execution_ref: "str | None" = None,
     ) -> "QueuedTaskRecord | None":
         """Transition a task attempt to ``completed``."""
         now = _utc_now()
         model_type = self.model_type
         criteria = [model_type.id == task_id]
+        if expected_retry_count is not None or expected_execution_ref is not None:
+            criteria.append(model_type.status == "running")
         if expected_retry_count is not None:
-            criteria.extend((model_type.status == "running", model_type.retry_count == expected_retry_count))
+            criteria.append(model_type.retry_count == expected_retry_count)
+        if expected_execution_ref is not None:
+            criteria.append(model_type.execution_ref == expected_execution_ref)
         return await self._update_and_fetch(
             task_id,
             criteria=criteria,
@@ -1072,18 +1082,30 @@ class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
         expected_retry_count: "int | None" = None,
         retry_at: "datetime | None" = None,
         queued_at: "datetime | None" = None,
+        expected_execution_ref: "str | None" = None,
+        expected_status: 'Literal["running", "unclaimed"]' = "running",
+        clear_execution_ref: "bool" = False,
     ) -> "QueuedTaskRecord | None":
         """Record a task failure and either schedule a retry or mark it ``failed``."""
         model = await self._select_task(task_id)
         if model is None:
             return None
-        if str(model.status) != "running":
+        allowed_statuses = _DUE_STATUSES if expected_status == "unclaimed" else ("running",)
+        if str(model.status) not in allowed_statuses:
             return None
         if expected_retry_count is not None and int(model.retry_count) != expected_retry_count:
             return None
+        if expected_execution_ref is not None and model.execution_ref != expected_execution_ref:
+            return None
         model_type = self.model_type
         retry_fence = expected_retry_count if expected_retry_count is not None else int(model.retry_count)
-        criteria = [model_type.id == task_id, model_type.status == "running", model_type.retry_count == retry_fence]
+        criteria = [
+            model_type.id == task_id,
+            model_type.status.in_(allowed_statuses),
+            model_type.retry_count == retry_fence,
+        ]
+        if expected_execution_ref is not None:
+            criteria.append(model_type.execution_ref == expected_execution_ref)
         if retry and attempts_consumed(self.record_from_model(model)) < int(model.max_retries):
             now = queued_at or _utc_now()
             values: "dict[str, Any]" = {
@@ -1095,6 +1117,8 @@ class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
                 "retry_count": retry_fence + 1,
                 "error": error,
             }
+            if clear_execution_ref:
+                values["execution_ref"] = None
             update_now: "datetime | None" = None
         else:
             now = _utc_now()
@@ -1164,7 +1188,12 @@ class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
         )
 
     async def cancel_task(
-        self, task_id: "UUID", *, include_running: "bool" = False, expected_retry_count: "int | None" = None
+        self,
+        task_id: "UUID",
+        *,
+        include_running: "bool" = False,
+        expected_retry_count: "int | None" = None,
+        expected_execution_ref: "str | None" = None,
     ) -> "bool":
         """Cancel a pending, scheduled, or optionally running task."""
         model_type = self.model_type
@@ -1174,6 +1203,8 @@ class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
         stmt = update(model_type).where(model_type.id == task_id, model_type.status.in_(cancellable_statuses))
         if expected_retry_count is not None:
             stmt = stmt.where(model_type.retry_count == expected_retry_count)
+        if expected_execution_ref is not None:
+            stmt = stmt.where(model_type.execution_ref == expected_execution_ref)
 
         result = await self.repository.session.execute(
             stmt.values(
@@ -1431,6 +1462,7 @@ class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
                                 "scheduled_at": retry_at,
                                 "started_at": None,
                                 "heartbeat_at": None,
+                                "execution_ref": None,
                                 "retry_count": int(model.retry_count) + 1,
                                 "priority": stale_requeue_priority(int(model.priority), priority_policy),
                                 "error": stale_requeue_error(model.error),

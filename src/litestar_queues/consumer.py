@@ -14,6 +14,7 @@ import contextlib
 import logging
 import os
 import threading
+import time
 from datetime import UTC, datetime, timedelta
 from enum import IntEnum
 from importlib import import_module
@@ -21,7 +22,7 @@ from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID
 
 from litestar_queues._environment import CONFIG_FACTORY_ENV, TASK_ID_ENV
-from litestar_queues.backends.base import is_external_dispatch_reservation
+from litestar_queues.backends.base import is_dispatch_reservation_stale, is_external_dispatch_reservation
 from litestar_queues.config import QueueConfig
 from litestar_queues.events import bind_beat_sink
 from litestar_queues.exceptions import QueueConfigurationError
@@ -42,6 +43,9 @@ if TYPE_CHECKING:
 __all__ = ("TaskExitCode", "consume_one", "main", "run_task")
 _UNCLAIMED_STATUSES = frozenset({"pending", "scheduled"})
 _NEAR_DUE_CLAIM_WINDOW = timedelta(seconds=5)
+_DISPATCH_RESERVATION_WAIT_TIMEOUT = 5.0
+_DISPATCH_RESERVATION_POLL_INITIAL = 0.05
+_DISPATCH_RESERVATION_POLL_MAX = 0.5
 logger = logging.getLogger("queues.consumer")
 
 
@@ -88,8 +92,16 @@ async def consume_one(
     if record is None:
         return TaskExitCode.MISSING_RECORD
 
+    initial_now = datetime.now(UTC)
     initial_retry_count = record.retry_count
-    initial_near_due = _is_scheduled_within_window(record, now=datetime.now(UTC))
+    initial_near_due = _is_scheduled_within_window(record, now=initial_now)
+    initial_dispatch_reservation = _has_active_dispatch_reservation(
+        record,
+        initial_retry_count=initial_retry_count,
+        expected_retry_count=expected_retry_count,
+        expected_execution_ref=expected_execution_ref,
+        now=initial_now,
+    )
     claimed, expired, unseal_failed = await queue._claim_task_with_outcome(  # noqa: SLF001
         record.id,
         expected_retry_count=expected_retry_count,
@@ -106,6 +118,7 @@ async def consume_one(
             queue,
             record,
             initial_near_due=initial_near_due,
+            initial_dispatch_reservation=initial_dispatch_reservation,
             initial_retry_count=initial_retry_count,
             expected_retry_count=expected_retry_count,
             expected_execution_ref=expected_execution_ref,
@@ -584,16 +597,36 @@ async def _handle_unclaimed_record(
     record: "QueuedTaskRecord",
     *,
     initial_near_due: "bool",
+    initial_dispatch_reservation: "bool",
     initial_retry_count: "int",
     expected_retry_count: "int | None",
     expected_execution_ref: "str | None",
 ) -> "QueuedTaskRecord | TaskExitCode":
-    """Resolve a missed claim by recovering a stale run or classifying claim loss.
+    """Resolve a missed claim by waiting on dispatch finalization, recovering stale runs, or classifying claim loss.
 
     Returns:
         A newly claimed record, or the exit code to return to the caller.
     """
     current = await queue.get_task(record.id)
+    if initial_dispatch_reservation or _has_active_dispatch_reservation(
+        current,
+        initial_retry_count=initial_retry_count,
+        expected_retry_count=expected_retry_count,
+        expected_execution_ref=expected_execution_ref,
+        now=datetime.now(UTC),
+    ):
+        claimed, reservation_exit, current = await _wait_for_dispatch_reservation(
+            queue,
+            record,
+            current=current,
+            initial_retry_count=initial_retry_count,
+            expected_retry_count=expected_retry_count,
+            expected_execution_ref=expected_execution_ref,
+        )
+        if reservation_exit is not None:
+            return reservation_exit
+        if claimed is not None:
+            return claimed
     if current is not None and current.status == "running":
         claimed, recovered_exit = await _recover_and_claim_stale_record(
             queue,
@@ -619,6 +652,90 @@ async def _handle_unclaimed_record(
         return TaskExitCode.CLAIM_LOST
     await queue.publish_claim_lost(record, phase="claim")
     return TaskExitCode.CLAIM_LOST
+
+
+def _has_active_dispatch_reservation(
+    record: "QueuedTaskRecord | None",
+    *,
+    initial_retry_count: "int",
+    expected_retry_count: "int | None",
+    expected_execution_ref: "str | None",
+    now: "datetime",
+) -> "bool":
+    """Return whether ``record`` is due and held by an active external dispatch reservation."""
+    if (
+        record is None
+        or expected_execution_ref is not None
+        or record.status not in _UNCLAIMED_STATUSES
+        or record.retry_count != initial_retry_count
+    ):
+        return False
+    if expected_retry_count is not None and record.retry_count != expected_retry_count:
+        return False
+    if record.scheduled_at is not None and _ensure_utc_datetime(record.scheduled_at) > now:
+        return False
+    return is_external_dispatch_reservation(record.execution_ref) and not is_dispatch_reservation_stale(
+        record.execution_ref
+    )
+
+
+async def _wait_for_dispatch_reservation(
+    queue: "QueueService",
+    record: "QueuedTaskRecord",
+    *,
+    current: "QueuedTaskRecord | None",
+    initial_retry_count: "int",
+    expected_retry_count: "int | None",
+    expected_execution_ref: "str | None",
+) -> "tuple[QueuedTaskRecord | None, TaskExitCode | None, QueuedTaskRecord | None]":
+    """Wait briefly for an active dispatch reservation to finalize or clear, then reclaim.
+
+    Returns:
+        A tuple of ``(claimed_record, exit_code, latest_record)`` where at most
+        one of ``claimed_record`` and ``exit_code`` is non-``None``.
+    """
+    deadline = time.monotonic() + max(0.0, _DISPATCH_RESERVATION_WAIT_TIMEOUT)
+    delay = max(0.0, _DISPATCH_RESERVATION_POLL_INITIAL)
+    max_delay = max(delay, _DISPATCH_RESERVATION_POLL_MAX)
+    while _has_active_dispatch_reservation(
+        current,
+        initial_retry_count=initial_retry_count,
+        expected_retry_count=expected_retry_count,
+        expected_execution_ref=expected_execution_ref,
+        now=datetime.now(UTC),
+    ):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            break
+        await asyncio.sleep(min(delay, remaining))
+        delay = min(delay * 2.0, max_delay) if delay > 0.0 else max_delay
+        current = await queue.get_task(record.id)
+
+    now = datetime.now(UTC)
+    if (
+        current is None
+        or current.status not in _UNCLAIMED_STATUSES
+        or current.retry_count != initial_retry_count
+        or (expected_retry_count is not None and current.retry_count != expected_retry_count)
+        or (current.scheduled_at is not None and _ensure_utc_datetime(current.scheduled_at) > now)
+        or is_external_dispatch_reservation(current.execution_ref)
+    ):
+        return None, None, current
+
+    claimed, expired, unseal_failed = await queue._claim_task_with_outcome(  # noqa: SLF001
+        record.id,
+        expected_retry_count=expected_retry_count,
+        expected_execution_ref=expected_execution_ref,
+        propagate_dispatch_error=True,
+        include_resident_only=False,
+    )
+    if unseal_failed:
+        return None, TaskExitCode.FAILURE, current
+    if expired is not None:
+        return None, TaskExitCode.CLAIM_LOST, current
+    if claimed is not None:
+        return claimed, None, current
+    return None, None, await queue.get_task(record.id)
 
 
 def _is_scheduled_within_window(record: "QueuedTaskRecord", *, now: "datetime") -> "bool":

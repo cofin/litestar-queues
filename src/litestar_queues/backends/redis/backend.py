@@ -57,6 +57,7 @@ from litestar_queues.models import _ensure_utc_datetime as _as_utc
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping, Sequence
+    from typing import Literal
 
     from litestar_queues.backends._protocol import ClientLike, PubSubLike
     from litestar_queues.config import QueueConfig
@@ -691,6 +692,7 @@ local result_json = ARGV[5]
 local channel = ARGV[6]
 local completed_score = ARGV[7]
 local terminal_ttl_ms = tonumber(ARGV[8]) or 0
+local expected_ref = ARGV[9] or ''
 
 local status = redis.call('HGET', hkey, 'status')
 if status ~= 'running' then
@@ -699,6 +701,12 @@ end
 if expected ~= '' then
     local retry_count = redis.call('HGET', hkey, 'retry_count')
     if retry_count ~= expected then
+        return {0}
+    end
+end
+if expected_ref ~= '' then
+    local cur_ref = redis.call('HGET', hkey, 'execution_ref') or ''
+    if cur_ref ~= expected_ref then
         return {0}
     end
 end
@@ -736,15 +744,26 @@ local retry_score = ARGV[10]
 local queued_at = ARGV[11]
 local queued_ms = tonumber(ARGV[12]) or 0
 local terminal_ttl_ms = tonumber(ARGV[13]) or 0
+local expected_ref = ARGV[14] or ''
+local expected_status = ARGV[15] or 'running'
+local clear_ref = ARGV[16] or '0'
 
 local fields = redis.call('HMGET', hkey, 'status', 'retry_count', 'max_retries', 'metadata', 'priority',
     'execution_ref', 'created_score', 'expires_score')
 local status = fields[1]
-if status ~= 'running' then
+if expected_status == 'unclaimed' then
+    if status ~= 'pending' and status ~= 'scheduled' then
+        return {0, ''}
+    end
+elseif status ~= 'running' then
     return {0, ''}
 end
 local retry_count = tonumber(fields[2]) or 0
 if expected ~= '' and tostring(retry_count) ~= expected then
+    return {0, ''}
+end
+local execution_ref = fields[6] or ''
+if expected_ref ~= '' and execution_ref ~= expected_ref then
     return {0, ''}
 end
 redis.call('HSET', hkey, 'error', error)
@@ -771,11 +790,14 @@ if retry == '1' and math.max(0, retry_count - interruptions) < max_retries then
     redis.call('HSET', hkey, 'status', retry_status, 'retry_count', new_retry_count,
         'queued_at', queued_at, 'ready_score', ready_score, 'scheduled_at', retry_at,
         'started_at', '', 'started_score', '0', 'heartbeat_at', '', 'heartbeat_score', '0')
-    redis.call('SREM', prefix .. ':status:running', task_id)
+    if clear_ref == '1' then
+        redis.call('HSET', hkey, 'execution_ref', '')
+        execution_ref = ''
+    end
+    redis.call('SREM', prefix .. ':status:' .. status, task_id)
     redis.call('SADD', prefix .. ':status:' .. retry_status, task_id)
     redis.call('ZREM', prefix .. ':maintenance:running', task_id)
     clear_terminal_meta(prefix, hkey, task_id)
-    local execution_ref = fields[6]
     local expires_score = tonumber(fields[8]) or 0
     if execution_ref and execution_ref ~= '' then
         local created_score = fields[7] or '0'
@@ -802,10 +824,13 @@ end
 remove_dispatch_repair(hkey, task_id)
 redis.call('HSET', hkey, 'status', 'failed', 'completed_at', completed_at,
     'completed_score', completed_score, 'heartbeat_at', '', 'heartbeat_score', '0')
-redis.call('SREM', prefix .. ':status:running', task_id)
+redis.call('SREM', prefix .. ':status:' .. status, task_id)
 redis.call('SADD', prefix .. ':status:failed', task_id)
+redis.call('ZREM', ready, task_id)
+redis.call('ZREM', KEYS[3], task_id)
 redis.call('ZREM', prefix .. ':maintenance:running', task_id)
 redis.call('ZREM', prefix .. ':maintenance:external', task_id)
+redis.call('ZREM', prefix .. ':maintenance:expiry', task_id)
 record_terminal_meta(prefix, hkey, task_id, 'failed', completed_score, terminal_ttl_ms)
 if channel ~= '' then
     redis.call('PUBLISH', channel, task_id)
@@ -914,6 +939,7 @@ local expected_worker = ARGV[10]
 local terminal_ttl_ms = tonumber(ARGV[11]) or 0
 local max_heartbeat_score = ARGV[12]
 local require_empty_ref = ARGV[13]
+local expected_ref = ARGV[14] or ''
 
 local status = redis.call('HGET', hkey, 'status')
 if not status then
@@ -949,14 +975,20 @@ if require_empty_ref == '1' then
         return {0}
     end
 end
+if expected_ref ~= '' then
+    local cur_ref = redis.call('HGET', hkey, 'execution_ref') or ''
+    if cur_ref ~= expected_ref then
+        return {0}
+    end
+end
 local previous_repair_key = redis.call('HGET', hkey, 'repair_index_key')
 if new_status ~= '' then
     redis.call('SREM', prefix .. ':status:' .. status, task_id)
     redis.call('SADD', prefix .. ':status:' .. new_status, task_id)
     redis.call('HSET', hkey, 'status', new_status)
 end
-if #ARGV >= 14 then
-    redis.call('HSET', hkey, unpack(ARGV, 14))
+if #ARGV >= 15 then
+    redis.call('HSET', hkey, unpack(ARGV, 15))
 end
 if zset_action == 'ready' then
     redis.call('ZADD', ready, score, task_id)
@@ -1764,7 +1796,12 @@ class RedisQueueBackend(BaseQueueBackend):
         return claimed, expired
 
     async def complete_task(
-        self, task_id: "UUID", *, result: "Any" = None, expected_retry_count: "int | None" = None
+        self,
+        task_id: "UUID",
+        *,
+        result: "Any" = None,
+        expected_retry_count: "int | None" = None,
+        expected_execution_ref: "str | None" = None,
     ) -> "QueuedTaskRecord | None":
         """Mark a task as completed via a single fenced script.
 
@@ -1786,6 +1823,7 @@ class RedisQueueBackend(BaseQueueBackend):
                 self._completion_channel if self._notifications else "",
                 repr(_scheduled_score(now)),
                 str(self._terminal_ttl_ms),
+                "" if expected_execution_ref is None else expected_execution_ref,
             ],
         )
         if not outcome or int(outcome[0]) != 1:
@@ -1801,6 +1839,9 @@ class RedisQueueBackend(BaseQueueBackend):
         expected_retry_count: "int | None" = None,
         retry_at: "datetime | None" = None,
         queued_at: "datetime | None" = None,
+        expected_execution_ref: "str | None" = None,
+        expected_status: 'Literal["running", "unclaimed"]' = "running",
+        clear_execution_ref: "bool" = False,
     ) -> "QueuedTaskRecord | None":
         """Mark a task as failed or retry it via a single fenced script.
 
@@ -1828,6 +1869,9 @@ class RedisQueueBackend(BaseQueueBackend):
                 _serialize_datetime(queue_time),
                 repr(_scheduled_score(queue_time)),
                 str(self._terminal_ttl_ms),
+                "" if expected_execution_ref is None else expected_execution_ref,
+                expected_status,
+                "1" if clear_execution_ref else "0",
             ],
         )
         if not outcome or int(outcome[0]) != 1:
@@ -1912,7 +1956,12 @@ class RedisQueueBackend(BaseQueueBackend):
         return await self.get_task(task_id) if committed else None
 
     async def cancel_task(
-        self, task_id: "UUID", *, include_running: "bool" = False, expected_retry_count: "int | None" = None
+        self,
+        task_id: "UUID",
+        *,
+        include_running: "bool" = False,
+        expected_retry_count: "int | None" = None,
+        expected_execution_ref: "str | None" = None,
     ) -> "bool":
         """Cancel a task via a single fenced script, retrying across allowed state changes.
 
@@ -1924,7 +1973,11 @@ class RedisQueueBackend(BaseQueueBackend):
             record = await self.get_task(task_id)
             if record is None or record.status not in cancellable_statuses:
                 return False
-            if await self._commit_cancel(record, expected_retry_count=expected_retry_count):
+            if expected_execution_ref is not None and record.execution_ref != expected_execution_ref:
+                return False
+            if await self._commit_cancel(
+                record, expected_retry_count=expected_retry_count, expected_execution_ref=expected_execution_ref
+            ):
                 return True
             if expected_retry_count is not None and record.retry_count != expected_retry_count:
                 return False
@@ -1959,13 +2012,20 @@ class RedisQueueBackend(BaseQueueBackend):
                 cancelled += 1
         return cancelled
 
-    async def _commit_cancel(self, record: "QueuedTaskRecord", expected_retry_count: "int | None" = None) -> "bool":
+    async def _commit_cancel(
+        self,
+        record: "QueuedTaskRecord",
+        expected_retry_count: "int | None" = None,
+        *,
+        expected_execution_ref: "str | None" = None,
+    ) -> "bool":
         now = _utc_now()
         return await self._commit_transition(
             record.id,
             expected_status=record.status,
             new_status="cancelled",
             expected_retry_count=expected_retry_count,
+            expected_execution_ref=expected_execution_ref,
             patch={
                 "completed_at": _serialize_datetime(now),
                 "completed_score": repr(_scheduled_score(now)),
@@ -2096,6 +2156,7 @@ class RedisQueueBackend(BaseQueueBackend):
         record.priority = stale_requeue_priority(record.priority, self._stale_requeue_priority_policy())
         record.started_at = None
         record.heartbeat_at = None
+        record.execution_ref = None
         record.error = stale_requeue_error(record.error)
         record.retry_count += 1
         zset_action, score = self._index_action(record)
@@ -2111,6 +2172,7 @@ class RedisQueueBackend(BaseQueueBackend):
                 "started_score": "0",
                 "heartbeat_at": "",
                 "heartbeat_score": "0",
+                "execution_ref": "",
                 "error": record.error or "",
                 "retry_count": str(record.retry_count),
                 "queued_at": _serialize_datetime(queued_at),
@@ -2945,6 +3007,7 @@ class RedisQueueBackend(BaseQueueBackend):
         publish_payload: "str" = "",
         max_heartbeat_score: "datetime | None" = None,
         require_empty_execution_ref: "bool" = False,
+        expected_execution_ref: "str | None" = None,
     ) -> "list[str]":
         args = [
             self._key_prefix,
@@ -2960,6 +3023,7 @@ class RedisQueueBackend(BaseQueueBackend):
             str(self._terminal_ttl_ms),
             "" if max_heartbeat_score is None else repr(_scheduled_score(max_heartbeat_score)),
             "1" if require_empty_execution_ref else "",
+            "" if expected_execution_ref is None else expected_execution_ref,
         ]
         if patch:
             if "execution_backend" in patch:
@@ -2984,6 +3048,7 @@ class RedisQueueBackend(BaseQueueBackend):
         publish_payload: "str" = "",
         max_heartbeat_score: "datetime | None" = None,
         require_empty_execution_ref: "bool" = False,
+        expected_execution_ref: "str | None" = None,
     ) -> "bool":
         client = await self._get_client()
         args = self._transition_args(
@@ -2999,6 +3064,7 @@ class RedisQueueBackend(BaseQueueBackend):
             publish_payload=publish_payload,
             max_heartbeat_score=max_heartbeat_score,
             require_empty_execution_ref=require_empty_execution_ref,
+            expected_execution_ref=expected_execution_ref,
         )
         outcome = await _eval_script(
             client, _TRANSITION_SCRIPT, [self._task_key(task_id), self._ready_key, self._scheduled_key], args

@@ -11,10 +11,12 @@ from litestar_queues.backends import BaseQueueBackend
 from litestar_queues.backends import base as base_backend_module
 from litestar_queues.backends._notification_wait import PendingNativeRead
 from litestar_queues.backends.base import (
+    EXTERNAL_DISPATCH_RESERVATION_PREFIX,
     VALID_TASK_STATUSES,
     ThreadedHeartbeater,
     attempts_consumed,
     interruption_count,
+    is_dispatch_reservation_stale,
     normalize_task_list_query,
     normalize_task_statuses,
     record_matches_filters,
@@ -411,3 +413,20 @@ async def test_pending_native_read_does_not_clear_newer_task_after_aclose() -> "
     assert completed_second is second_task
     assert completed_second.result() == "second"
     assert pending._task is None
+
+
+@pytest.mark.parametrize(
+    ("execution_ref", "expected"),
+    [
+        pytest.param(None, False, id="none"),
+        pytest.param("executions/run-1", False, id="non_reservation"),
+        pytest.param(f"{EXTERNAL_DISPATCH_RESERVATION_PREFIX}9999999999:tok", False, id="future"),
+        pytest.param(f"{EXTERNAL_DISPATCH_RESERVATION_PREFIX}1:tok", True, id="expired"),
+        pytest.param(f"{EXTERNAL_DISPATCH_RESERVATION_PREFIX}no-separator", True, id="missing_colon"),
+        pytest.param(f"{EXTERNAL_DISPATCH_RESERVATION_PREFIX}not-a-float:tok", True, id="bad_float"),
+        pytest.param(f"{EXTERNAL_DISPATCH_RESERVATION_PREFIX}nan:tok", True, id="nan_deadline"),
+        pytest.param(f"{EXTERNAL_DISPATCH_RESERVATION_PREFIX}inf:tok", True, id="inf_deadline"),
+    ],
+)
+def test_is_dispatch_reservation_stale(execution_ref: "str | None", expected: "bool") -> "None":
+    assert is_dispatch_reservation_stale(execution_ref) is expected

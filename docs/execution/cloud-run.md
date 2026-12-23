@@ -68,6 +68,12 @@ ENTRYPOINT ["python", "-m", "litestar_queues.consumer"]
 
 Before calling `run_job()`, `CloudRunExecutionBackend.dispatch()` reserves the record with `__litestar_queues_dispatching__:<expiry_epoch>:<uuid>` (`EXTERNAL_DISPATCH_RESERVATION_PREFIX`) via `reserve_external_dispatch()`. It then passes `QUEUES_TASK_ID=<uuid>` (`TASK_ID_ENV`, exported from `litestar_queues`) and any static `CloudRunExecutionConfig.extra_env` entries in the container overrides. Task arguments and metadata stay in storage; `run-task` reads `QUEUES_TASK_ID` and claims the record by ID.
 
+If a fast-starting Cloud Run container reaches `consume_one()` before `finalize_external_dispatch()` replaces the active dispatch reservation, `consume_one()` polls with exponential backoff for up to 5 seconds and claims the record as soon as the reservation finalizes or clears.
+
+## Reconciliation and lifecycle parity
+
+`CloudRunExecutionBackend.reconcile()` probes Cloud Run executions for both `running` tasks and pre-claim (`pending` or `scheduled`) tasks whose execution failed, was cancelled, or exited successfully without claiming the record. All transitions are fenced on status, `retry_count`, and `execution_ref` and routed through `QueueService` so reconciled outcomes publish `task.failed`, `task.cancelled`, and `task.completed` events, run `on_final_failure` hooks and `error_sanitizer`, reschedule recurring schedules, apply `retry_backoff`, and dispatch retries immediately when `schedules_on_enqueue=True`. Both terminal transitions and requeued retries count toward `QueueService.reconcile_external()` and `QueueMaintenanceService` results.
+
 ## Execution Profiles & Hardware Sizing
 
 Map logical profile names to distinct Cloud Run Job resources (for example standard CPU vs high-memory vs GPU jobs) using `CloudRunExecutionConfig.profiles`. When resolving which Cloud Run Job to launch for a `QueuedTaskRecord`, `resolve_job_name()` evaluates in strict order:

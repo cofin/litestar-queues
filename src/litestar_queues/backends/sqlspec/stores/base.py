@@ -458,18 +458,20 @@ class SQLSpecQueueStore:
         """Return a tagged expiry-and-claim statement for capable stores."""
         raise NotImplementedError
 
-    def complete_returning_sql(self, *, fence_retry_count: "bool") -> "str":
+    def complete_returning_sql(self, *, fence_retry_count: "bool", fence_execution_ref: "bool" = False) -> "str":
         """Return a cached fenced ``UPDATE ... RETURNING`` that completes a running task.
 
         Returns:
             A fenced ``UPDATE ... RETURNING`` statement.
         """
-        cache_key = f"complete_returning:{int(fence_retry_count)}"
+        cache_key = f"complete_returning:{int(fence_retry_count)}:{int(fence_execution_ref)}"
 
         def build() -> "str":
             where = f"{self._quoted_col('id')} = :id AND {self._quoted_col('status')} = 'running'"
             if fence_retry_count:
                 where += f" AND {self._quoted_col('retry_count')} = :expected_retry_count"
+            if fence_execution_ref:
+                where += f" AND {self._quoted_col('execution_ref')} = :expected_execution_ref"
             return (
                 f"UPDATE {self._quoted_table_name()} SET "  # noqa: S608
                 f"{self._quoted_col('status')} = 'completed', "
@@ -482,13 +484,23 @@ class SQLSpecQueueStore:
 
         return self._cached(cache_key, build)
 
-    def fail_returning_sql(self, *, fence_retry_count: "bool") -> "str":
+    def fail_returning_sql(
+        self,
+        *,
+        fence_retry_count: "bool",
+        fence_execution_ref: "bool" = False,
+        expected_status: 'Literal["running", "unclaimed"]' = "running",
+        clear_execution_ref: "bool" = False,
+    ) -> "str":
         """Return a cached fenced ``UPDATE ... RETURNING`` handling retry and terminal fail in one statement.
 
         Returns:
             A fenced CASE-based ``UPDATE ... RETURNING`` statement.
         """
-        cache_key = f"fail_returning:{int(fence_retry_count)}"
+        cache_key = (
+            f"fail_returning:{int(fence_retry_count)}:{int(fence_execution_ref)}:"
+            f"{expected_status}:{int(clear_execution_ref)}"
+        )
 
         def build() -> "str":
             retry_count_col = self._quoted_col("retry_count")
@@ -500,9 +512,22 @@ class SQLSpecQueueStore:
                 f":retry = TRUE AND GREATEST({retry_count_col} - {self.interruptions_expression()}, 0) "
                 f"< {max_retries_col}"
             )
-            where = f"{self._quoted_col('id')} = :id AND {self._quoted_col('status')} = 'running'"
+            status_predicate = (
+                f"{self._quoted_col('status')} IN ('pending', 'scheduled')"
+                if expected_status == "unclaimed"
+                else f"{self._quoted_col('status')} = 'running'"
+            )
+            where = f"{self._quoted_col('id')} = :id AND {status_predicate}"
             if fence_retry_count:
                 where += f" AND {retry_count_col} = :expected_retry_count"
+            if fence_execution_ref:
+                where += f" AND {self._quoted_col('execution_ref')} = :expected_execution_ref"
+            execution_ref_assignment = (
+                f", {self._quoted_col('execution_ref')} = CASE WHEN {can_retry} THEN NULL "
+                f"ELSE {self._quoted_col('execution_ref')} END"
+                if clear_execution_ref
+                else ""
+            )
             return (
                 f"UPDATE {self._quoted_table_name()} SET "  # noqa: S608
                 f"{self._quoted_col('error')} = :error, "
@@ -518,7 +543,8 @@ class SQLSpecQueueStore:
                 f"ELSE {self._quoted_col('started_at')} END, "
                 f"{self._quoted_col('completed_at')} = CASE WHEN {can_retry} THEN NULL "
                 f"ELSE CAST(:completed_at AS {timestamp_type}) END, "
-                f"{self._quoted_col('heartbeat_at')} = NULL "
+                f"{self._quoted_col('heartbeat_at')} = NULL"
+                f"{execution_ref_assignment} "
                 f"WHERE {where} RETURNING {self._returning_columns_sql()}"
             )
 
@@ -770,6 +796,7 @@ class SQLSpecQueueStore:
         heartbeat_at: "DatetimeParam | None" = None,
         result_json: "Any",
         expected_retry_count: "int | None" = None,
+        expected_execution_ref: "str | None" = None,
     ) -> "Update":
         """Return an UPDATE statement that completes a task."""
         del heartbeat_at
@@ -787,10 +814,12 @@ class SQLSpecQueueStore:
             )
             .where_eq(self._col("id"), self.serialize_id(task_id))
         )
+        if expected_retry_count is not None or expected_execution_ref is not None:
+            statement = statement.where_eq(self._col("status"), "running")
         if expected_retry_count is not None:
-            statement = statement.where_eq(self._col("status"), "running").where_eq(
-                self._col("retry_count"), expected_retry_count
-            )
+            statement = statement.where_eq(self._col("retry_count"), expected_retry_count)
+        if expected_execution_ref is not None:
+            statement = statement.where_eq(self._col("execution_ref"), expected_execution_ref)
         return statement
 
     def retry_task(
@@ -804,9 +833,12 @@ class SQLSpecQueueStore:
         priority: "int | None" = None,
         retry_at: "DatetimeParam | None" = None,
         queued_at: "DatetimeParam | None" = None,
+        expected_execution_ref: "str | None" = None,
+        expected_status: 'Literal["running", "unclaimed"]' = "running",
+        clear_execution_ref: "bool" = False,
     ) -> "Update":
         """Return an UPDATE statement that schedules a retry."""
-        values = {
+        values: "dict[str, Any]" = {
             "status": "scheduled" if _is_future_retry(retry_at, queued_at) else "pending",
             "retry_count": retry_count,
             "queued_at": queued_at,
@@ -817,15 +849,23 @@ class SQLSpecQueueStore:
         }
         if priority is not None:
             values["priority"] = priority
+        if clear_execution_ref:
+            values["execution_ref"] = None
         statement = (
             sql
             .update(self.table_name)
             .set(**self._mapped_values(values))
             .where_eq(self._col("id"), self.serialize_id(task_id))
-            .where_eq(self._col("status"), "running")
+        )
+        statement = (
+            statement.where_in(self._col("status"), _DUE_STATUSES)
+            if expected_status == "unclaimed"
+            else statement.where_eq(self._col("status"), "running")
         )
         if expected_retry_count is not None:
             statement = statement.where_eq(self._col("retry_count"), expected_retry_count)
+        if expected_execution_ref is not None:
+            statement = statement.where_eq(self._col("execution_ref"), expected_execution_ref)
         if heartbeat_cutoff is not None:
             statement = statement.where(
                 f"{self._col('heartbeat_at')} IS NULL OR {self._col('heartbeat_at')} < :heartbeat_cutoff",
@@ -842,6 +882,8 @@ class SQLSpecQueueStore:
         error: "str",
         expected_retry_count: "int | None" = None,
         heartbeat_cutoff: "DatetimeParam | None" = None,
+        expected_execution_ref: "str | None" = None,
+        expected_status: 'Literal["running", "unclaimed"]' = "running",
     ) -> "Update":
         """Return an UPDATE statement that permanently fails a task."""
         del heartbeat_at
@@ -857,10 +899,16 @@ class SQLSpecQueueStore:
                 })
             )
             .where_eq(self._col("id"), self.serialize_id(task_id))
-            .where_eq(self._col("status"), "running")
+        )
+        statement = (
+            statement.where_in(self._col("status"), _DUE_STATUSES)
+            if expected_status == "unclaimed"
+            else statement.where_eq(self._col("status"), "running")
         )
         if expected_retry_count is not None:
             statement = statement.where_eq(self._col("retry_count"), expected_retry_count)
+        if expected_execution_ref is not None:
+            statement = statement.where_eq(self._col("execution_ref"), expected_execution_ref)
         if heartbeat_cutoff is not None:
             statement = statement.where(
                 f"{self._col('heartbeat_at')} IS NULL OR {self._col('heartbeat_at')} < :heartbeat_cutoff",
@@ -920,6 +968,7 @@ class SQLSpecQueueStore:
         completed_at: "DatetimeParam",
         include_running: "bool" = False,
         expected_retry_count: "int | None" = None,
+        expected_execution_ref: "str | None" = None,
     ) -> "Update":
         """Return an UPDATE statement that cancels a due or running task."""
         statuses = (*_DUE_STATUSES, "running") if include_running else _DUE_STATUSES
@@ -932,6 +981,8 @@ class SQLSpecQueueStore:
         )
         if expected_retry_count is not None:
             stmt = stmt.where_eq(self._col("retry_count"), expected_retry_count)
+        if expected_execution_ref is not None:
+            stmt = stmt.where_eq(self._col("execution_ref"), expected_execution_ref)
         return stmt
 
     def cancel_tasks(

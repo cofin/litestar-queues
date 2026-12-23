@@ -4,6 +4,7 @@ import asyncio
 import logging
 import math
 import random
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -25,6 +26,7 @@ from litestar_queues.namespace import QueueNamespace
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping
     from types import TracebackType
+    from typing import Literal
     from uuid import UUID
 
     from litestar_queues.config import QueueConfig, StaleRequeuePriority
@@ -41,6 +43,7 @@ __all__ = (
     "ThreadedHeartbeater",
     "attempts_consumed",
     "interruption_count",
+    "is_dispatch_reservation_stale",
     "is_external_dispatch_reservation",
     "normalize_task_list_query",
     "normalize_task_statuses",
@@ -522,7 +525,12 @@ class BaseQueueBackend:
         return claimed, list(unique.values())
 
     async def complete_task(
-        self, task_id: "UUID", *, result: "Any" = None, expected_retry_count: "int | None" = None
+        self,
+        task_id: "UUID",
+        *,
+        result: "Any" = None,
+        expected_retry_count: "int | None" = None,
+        expected_execution_ref: "str | None" = None,
     ) -> "QueuedTaskRecord | None":
         """Mark a task as completed.
 
@@ -531,6 +539,8 @@ class BaseQueueBackend:
             result: Task result payload.
             expected_retry_count: When provided, update only if the record is
                 still running with this retry count.
+            expected_execution_ref: When provided, update only if the record is
+                still running with this execution reference.
         """
         raise NotImplementedError
 
@@ -543,6 +553,9 @@ class BaseQueueBackend:
         expected_retry_count: "int | None" = None,
         retry_at: "datetime | None" = None,
         queued_at: "datetime | None" = None,
+        expected_execution_ref: "str | None" = None,
+        expected_status: 'Literal["running", "unclaimed"]' = "running",
+        clear_execution_ref: "bool" = False,
     ) -> "QueuedTaskRecord | None":
         """Mark a task as failed or retry it.
 
@@ -550,15 +563,27 @@ class BaseQueueBackend:
             task_id: Queue record identifier.
             error: Error message to persist.
             retry: Whether retry policy may requeue the task.
-            expected_retry_count: When provided, update only if the record is
-                still running with this retry count.
+            expected_retry_count: When provided, update only if the record still
+                matches this retry count.
             retry_at: Scheduled eligibility timestamp for a delayed retry.
             queued_at: Queue ordering timestamp for the new retry attempt.
+            expected_execution_ref: When provided, update only if the record still
+                carries this execution reference.
+            expected_status: Status fence required for the transition: ``"running"``
+                for claimed attempts or ``"unclaimed"`` for ``pending``/``scheduled``
+                records whose external execution failed before claiming.
+            clear_execution_ref: When ``True`` and the task is requeued for retry,
+                atomically clear ``execution_ref`` in the same write.
         """
         raise NotImplementedError
 
     async def cancel_task(
-        self, task_id: "UUID", *, include_running: "bool" = False, expected_retry_count: "int | None" = None
+        self,
+        task_id: "UUID",
+        *,
+        include_running: "bool" = False,
+        expected_retry_count: "int | None" = None,
+        expected_execution_ref: "str | None" = None,
     ) -> "bool":
         """Cancel a task.
 
@@ -566,6 +591,8 @@ class BaseQueueBackend:
             task_id: ID of the task to cancel.
             include_running: Whether to cancel a task that is currently running.
             expected_retry_count: Only cancel if the task is still on this retry generation.
+            expected_execution_ref: Only cancel if the task still carries this
+                execution reference.
 
         Returns:
             True if the task was successfully cancelled, False otherwise.
@@ -658,6 +685,10 @@ class BaseQueueBackend:
         self, *, stale_after: "timedelta", limit: "int | None" = None
     ) -> "StaleTaskRecoveryResult":
         """Recover running tasks with stale heartbeats.
+
+        Tasks requeued for a fresh attempt clear ``execution_ref`` so external
+        dispatchers can schedule the retry and reconciliation does not probe
+        the previous attempt's execution.
 
         Args:
             stale_after: Heartbeat age past which a running task is stale.
@@ -1007,6 +1038,33 @@ class BaseQueueBackend:
 def is_external_dispatch_reservation(execution_ref: "str | None") -> "bool":
     """Return whether an execution reference is a temporary dispatch lease."""
     return execution_ref is not None and execution_ref.startswith(EXTERNAL_DISPATCH_RESERVATION_PREFIX)
+
+
+def is_dispatch_reservation_stale(execution_ref: "str | None") -> "bool":
+    """Return whether a temporary dispatch reservation lease has elapsed.
+
+    Non-reservation references and ``None`` return ``False``. A reservation
+    whose lease deadline is missing, malformed, non-finite, or at or before
+    the current wall clock returns ``True``.
+
+    Args:
+        execution_ref: Stored execution reference to inspect.
+
+    Returns:
+        ``True`` when ``execution_ref`` is a dispatch reservation whose lease
+        has elapsed or cannot be parsed; ``False`` otherwise.
+    """
+    if not is_external_dispatch_reservation(execution_ref) or execution_ref is None:
+        return False
+    payload = execution_ref.removeprefix(EXTERNAL_DISPATCH_RESERVATION_PREFIX)
+    deadline, separator, _ = payload.partition(":")
+    if not separator:
+        return True
+    try:
+        parsed = float(deadline)
+    except ValueError:
+        return True
+    return not math.isfinite(parsed) or parsed <= time.time()
 
 
 def validate_task_list_pagination(*, limit: "int" = 50, offset: "int" = 0) -> "tuple[int, int]":

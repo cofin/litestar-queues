@@ -12,7 +12,11 @@ from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
 from litestar_queues._environment import TASK_ID_ENV
-from litestar_queues.backends.base import EXTERNAL_DISPATCH_RESERVATION_PREFIX
+from litestar_queues.backends.base import (
+    EXTERNAL_DISPATCH_RESERVATION_PREFIX,
+    is_dispatch_reservation_stale,
+    is_external_dispatch_reservation,
+)
 from litestar_queues.events import QueueEvent
 from litestar_queues.events.sinks import _select_lifecycle_error
 from litestar_queues.exceptions import MissingDependencyError, QueueConfigurationError
@@ -27,12 +31,13 @@ from litestar_queues.execution.base import (
 from litestar_queues.execution.cloudrun.config import CloudRunExecutionConfig, _execution_config_from_queue_config
 from litestar_queues.execution.cloudtasks.config import (
     CLOUD_TASKS_MAX_SCHEDULE_HORIZON,
-    _dispatch_reservation_is_stale,
     _is_cloudtasks_wakeup_ref,
     _normalize_utc,
 )
 
 if TYPE_CHECKING:
+    from typing import Literal
+
     from litestar_queues.config import QueueConfig
     from litestar_queues.execution.cloudrun._typing import (
         CloudRunExecutionLike,
@@ -244,11 +249,7 @@ class CloudRunExecutionBackend(BaseExecutionBackend):
         current = await queue_backend.get_task(candidate.id)
         if current is None or current.status not in {"pending", "scheduled"}:
             return "unchanged"
-        if (
-            current.execution_ref is not None
-            and current.execution_ref.startswith(EXTERNAL_DISPATCH_RESERVATION_PREFIX)
-            and _dispatch_reservation_is_stale(current.execution_ref, prefix=EXTERNAL_DISPATCH_RESERVATION_PREFIX)
-        ):
+        if current.execution_ref is not None and is_dispatch_reservation_stale(current.execution_ref):
             current = await queue_backend.release_external_dispatch(
                 current.id,
                 current.execution_ref,
@@ -541,17 +542,23 @@ class CloudRunExecutionBackend(BaseExecutionBackend):
         """Reconcile a Cloud Run execution with the queue record.
 
         Returns:
-            The terminal queue record when reconciliation completed it.
+            The updated queue record when reconciliation transitioned it.
         """
         queue_backend = service.get_queue_backend()
         current = await queue_backend.get_task(record.id) or record
-        if current.is_terminal:
+        if current.is_terminal or current.retry_count != record.retry_count:
             return None
         execution_ref = current.execution_ref
         if execution_ref is None or _is_cloudtasks_wakeup_ref(execution_ref):
             return None
-        if execution_ref.startswith(EXTERNAL_DISPATCH_RESERVATION_PREFIX):
+        if is_external_dispatch_reservation(execution_ref):
             return await self._recover_dispatch_reservation(service, current)
+        if current.status == "running":
+            expected_status: 'Literal["running", "unclaimed"]' = "running"
+        elif current.status in {"pending", "scheduled"}:
+            expected_status = "unclaimed"
+        else:
+            return None
 
         runtime = service.observability_runtime
         attributes = _queue_observability_attributes("reconcile", current)
@@ -571,38 +578,42 @@ class CloudRunExecutionBackend(BaseExecutionBackend):
         if status.running:
             return None
 
-        expected_retry_count = current.retry_count if current.status == "running" else None
         if status.failed:
-            updated = await queue_backend.fail_task(
-                current.id, status.error or "Cloud Run execution failed", expected_retry_count=expected_retry_count
+            updated = await service._reconcile_failed_task(  # noqa: SLF001
+                current,
+                status.error or "Cloud Run execution failed",
+                expected_status=expected_status,
+                expected_execution_ref=execution_ref,
             )
             _record_reconcile_result(runtime, metric_attributes, updated)
-            if updated is not None and updated.status in {"pending", "scheduled"}:
-                return await queue_backend.set_execution_backend(
-                    updated.id, updated.execution_backend, execution_profile=updated.execution_profile
-                )
             return updated
 
         if status.cancelled:
-            if current.status != "running":
-                return None
-            cancelled = await queue_backend.cancel_task(
-                current.id, include_running=True, expected_retry_count=expected_retry_count
+            updated = await service._reconcile_cancelled_task(  # noqa: SLF001
+                current,
+                message=status.error or "Cloud Run execution cancelled",
+                expected_status=expected_status,
+                expected_execution_ref=execution_ref,
             )
-            updated = await queue_backend.get_task(current.id) if cancelled else None
             _record_reconcile_result(runtime, metric_attributes, updated)
             return updated
 
         if status.succeeded:
-            if current.status != "running":
-                return None
-            updated = await queue_backend.complete_task(
-                current.id,
-                result=current.result
-                if current.result is not None
-                else {"cloudrun_execution": execution_ref, "status": "succeeded"},
-                expected_retry_count=expected_retry_count,
-            )
+            if expected_status == "unclaimed":
+                updated = await service._reconcile_failed_task(  # noqa: SLF001
+                    current,
+                    "Cloud Run execution succeeded without claiming the task",
+                    expected_status="unclaimed",
+                    expected_execution_ref=execution_ref,
+                )
+            else:
+                updated = await service._reconcile_completed_task(  # noqa: SLF001
+                    current,
+                    result=current.result
+                    if current.result is not None
+                    else {"cloudrun_execution": execution_ref, "status": "succeeded"},
+                    expected_execution_ref=execution_ref,
+                )
             _record_reconcile_result(runtime, metric_attributes, updated)
             return updated
 
@@ -613,9 +624,7 @@ class CloudRunExecutionBackend(BaseExecutionBackend):
     ) -> "QueuedTaskRecord | None":
         """Release an elapsed dispatch lease and expire its task when overdue."""
         execution_ref = record.execution_ref
-        if execution_ref is None or not _dispatch_reservation_is_stale(
-            execution_ref, prefix=EXTERNAL_DISPATCH_RESERVATION_PREFIX
-        ):
+        if execution_ref is None or not is_dispatch_reservation_stale(execution_ref):
             return None
         released = await service.get_queue_backend().release_external_dispatch(
             record.id, execution_ref, record.execution_backend, execution_profile=record.execution_profile
