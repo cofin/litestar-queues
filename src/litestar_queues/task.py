@@ -1359,9 +1359,7 @@ def task(
     return cast("_TaskDecorator", decorator)
 
 
-def _validate_uniqueness(
-    *, name: "str", key: "str | None", unique_by: "TaskUniqueBy | None", unique_until: "TaskUniqueUntil"
-) -> "None":
+def _validate_uniqueness(*, name: "str", key: "str | None", unique_by: "object", unique_until: "object") -> "None":
     if unique_by is not None and unique_by not in {"task", "arguments"}:
         msg = f"Task {name!r} has invalid unique_by={unique_by!r}; expected 'task' or 'arguments'."
         raise ValueError(msg)

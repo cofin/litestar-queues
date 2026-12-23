@@ -49,7 +49,8 @@ class RabbitMQExecutionConfig:
         if self.dispatch_stale_after <= 0 or self.api_timeout <= 0:
             msg = "dispatch_stale_after and api_timeout must be positive."
             raise QueueConfigurationError(msg)
-        if self.delayed_retry_type not in {"disabled", "all", "failed", "returned"}:
+        delayed_retry_type: "object" = self.delayed_retry_type
+        if delayed_retry_type not in {"disabled", "all", "failed", "returned"}:
             msg = "delayed_retry_type must be disabled, all, failed, or returned."
             raise QueueConfigurationError(msg)
         if self.delayed_retry_min_ms <= 0 or self.delayed_retry_max_ms < self.delayed_retry_min_ms:

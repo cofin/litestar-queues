@@ -8,6 +8,7 @@ Notable changes to Litestar Queues are recorded here. Entries focus on user-visi
 
 - Add keyword-only `expected_execution_ref`, `expected_status`, and `clear_execution_ref` parameters to `BaseQueueBackend.fail_task`, and `expected_execution_ref` to `BaseQueueBackend.complete_task` and `BaseQueueBackend.cancel_task`, across all five built-in storage backends so external reconciliation fences writes to the exact execution attempt. Custom `BaseQueueBackend` subclasses overriding those methods must accept the new keyword arguments. Also export `is_dispatch_reservation_stale` from `litestar_queues.backends.base`.
 - Count requeued retries alongside terminal transitions in `QueueService.reconcile_external`, `Worker.reconcile_external`, and `ExternalReconciliationResult.reconciled`, and add `include_resident_only` (default `True`) to `QueueService.reconcile_external_result` so `QueueMaintenanceService` skips rescheduling `resident_only` schedules during the `external` phase.
+- Update locked dependencies from [#249](https://github.com/cofin/litestar-queues/pull/249) (`aio-pika` 10.2.7, `mypy` 2.5.0, `prometheus-client` 0.27.0, and `redis` 8.2.1) and keep runtime `Literal` validation checks compatible with `mypy` 2.5.0.
 
 **Fixed:**
 

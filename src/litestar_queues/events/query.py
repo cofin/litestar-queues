@@ -116,7 +116,8 @@ class QueueEventQuery:
         entity = self.entity
         if entity is not None and not isinstance(entity, str):
             object.__setattr__(self, "entity", event_entity_key(entity))
-        if self.order not in {"asc", "desc"}:
+        order: "object" = self.order
+        if order not in {"asc", "desc"}:
             msg = f"QueueEventQuery.order must be 'asc' or 'desc', got {self.order!r}."
             raise QueueConfigurationError(msg)
         if self.limit is not None and (

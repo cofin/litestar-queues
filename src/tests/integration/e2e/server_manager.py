@@ -132,7 +132,8 @@ class ExampleServer:
         if example_name not in EXAMPLE_APPS:
             message = f"Unsupported browser example: {example_name!r}"
             raise ValueError(message)
-        if mode not in {"dev", "production"}:
+        resolved_mode: object = mode
+        if resolved_mode not in {"dev", "production"}:
             message = f"Unsupported example mode: {mode!r}"
             raise ValueError(message)
 
