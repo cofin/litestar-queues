@@ -167,6 +167,8 @@ The root `litestar_queues` package also exports `TASK_ID_ENV` (`"QUEUES_TASK_ID"
 
 `QueueMaintenanceConfig.opt: dict[str, Any] | None = None` merges extra Litestar route-handler metadata over the default `{"exclude_from_csrf": True, "exclude_from_auth": True}` dictionary on the mounted HTTP maintenance endpoint (`mount_route=True`).
 
+::: litestar_queues.maintenance.MaintenanceCompleteHandler
+
 ::: litestar_queues.maintenance.QueueMaintenanceConfig
     options:
       inherited_members: false

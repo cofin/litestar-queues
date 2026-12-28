@@ -4,7 +4,7 @@ import math
 import re
 from collections.abc import Mapping
 from hashlib import sha256
-from typing import Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 import sqlglot
 from sqlglot import exp
@@ -12,7 +12,17 @@ from sqlglot.errors import ParseError
 from sqlspec import sql
 from sqlspec.utils.text import split_qualified_identifier
 
-from litestar_queues.backends.sqlspec.stores.base import SQLSpecQueueStore
+from litestar_queues.backends.sqlspec.stores.base import (
+    _MAX_BULK_HEARTBEAT_CACHE_BATCH_SIZE,
+    _MAX_CACHED_SQL_ENTRIES,
+    BulkHeartbeatStatement,
+    SQLSpecQueueStore,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from litestar_queues.backends.sqlspec._typing import DatetimeParam
 
 __all__ = ("CockroachQueueStore", "MssqlQueueStore", "MySQLQueueStore", "PostgresQueueStore")
 
@@ -223,6 +233,7 @@ class PostgresQueueStore(SQLSpecQueueStore):
         "result_json",
     })
     supports_bulk_touch_heartbeats: "ClassVar[bool]" = True
+    supports_bulk_touch_skip_locked: "ClassVar[bool]" = True
     supports_dml_returning: "ClassVar[bool]" = True
     supports_returning_claim: "ClassVar[bool]" = True
     supports_combined_expiry_claim: "ClassVar[bool]" = True
@@ -436,6 +447,79 @@ class PostgresQueueStore(SQLSpecQueueStore):
     def _timestamp_type(self) -> "str":
         return "TIMESTAMPTZ"
 
+    def bulk_touch_heartbeats(
+        self, *, touches: "Sequence[Mapping[str, Any]]", heartbeat_at: "DatetimeParam"
+    ) -> "BulkHeartbeatStatement | None":
+        """Return one PostgreSQL bulk heartbeat UPDATE skipping locked rows in ID order."""
+        if not type(self).supports_bulk_touch_heartbeats or not touches:
+            return None
+        if not type(self).supports_bulk_touch_skip_locked:
+            return super().bulk_touch_heartbeats(touches=touches, heartbeat_at=heartbeat_at)
+
+        batch_size = len(touches)
+        parameters: "dict[str, Any]" = {"heartbeat_at": heartbeat_at}
+        for index, touch in enumerate(touches):
+            parameters[f"task_id_{index}"] = self.serialize_id(touch["task_id"])
+            parameters[f"expected_retry_count_{index}"] = touch["expected_retry_count"]
+            parameters[f"metadata_json_{index}"] = touch["metadata_json"]
+
+        def build() -> "str":
+            id_type = self._id_type()
+            integer_type = self._integer_type()
+            metadata_type = self._metadata_json_type("metadata_json")
+            timestamp_type = self._timestamp_type()
+            value_rows = [
+                (
+                    f"(CAST(:task_id_{index} AS {id_type}), "
+                    f"CAST(:expected_retry_count_{index} AS {integer_type}), "
+                    f"CAST(:metadata_json_{index} AS {metadata_type}))"
+                )
+                for index in range(batch_size)
+            ]
+            table_name = self._quoted_table_name()
+            target = "target"
+            source = "heartbeat_updates"
+            locked = "locked_targets"
+            id_col = self._quoted_col("id")
+            status_col = self._quoted_col("status")
+            retry_count_col = self._quoted_col("retry_count")
+            heartbeat_col = self._quoted_col("heartbeat_at")
+            metadata_col = self._quoted_col("metadata_json")
+            target_metadata = f"{target}.{metadata_col}"
+            locked_metadata = f"{locked}.metadata_json"
+            values_sql = ", ".join(value_rows)
+            return f"""
+WITH {source}(task_id, expected_retry_count, metadata_json) AS (
+    VALUES {values_sql}
+),
+{locked} AS (
+    SELECT {target}.{id_col} AS task_id,
+           {source}.metadata_json AS metadata_json
+    FROM {table_name} AS {target}
+    JOIN {source}
+      ON {target}.{id_col} = {source}.task_id
+    WHERE {target}.{status_col} = 'running'
+      AND ({source}.expected_retry_count IS NULL OR {target}.{retry_count_col} = {source}.expected_retry_count)
+    ORDER BY {target}.{id_col} ASC
+    FOR NO KEY UPDATE OF {target} SKIP LOCKED
+)
+UPDATE {table_name} AS {target}
+SET {heartbeat_col} = CAST(:heartbeat_at AS {timestamp_type}),
+    {metadata_col} = {
+                self._bulk_metadata_merge_expression(target_metadata=target_metadata, source_metadata=locked_metadata)
+            }
+FROM {locked}
+WHERE {target}.{id_col} = {locked}.task_id
+RETURNING {target}.{id_col} AS id
+""".strip()  # noqa: S608
+
+        sql_text = (
+            build()
+            if batch_size > _MAX_BULK_HEARTBEAT_CACHE_BATCH_SIZE or len(self._cached_sql) >= _MAX_CACHED_SQL_ENTRIES
+            else self._cached(f"bulk_touch_heartbeats:{batch_size}", build)
+        )
+        return BulkHeartbeatStatement(sql=sql_text, parameters=parameters)
+
     def _bulk_metadata_merge_expression(self, *, target_metadata: "str", source_metadata: "str") -> "str":
         return f"CASE WHEN {source_metadata} IS NULL THEN {target_metadata} ELSE {target_metadata} || {source_metadata} END"
 
@@ -447,6 +531,7 @@ class CockroachQueueStore(PostgresQueueStore):
 
     data_dictionary_dialect: "ClassVar[str | None]" = "cockroachdb"
     table_storage_parameters: "ClassVar[bool]" = False
+    supports_bulk_touch_skip_locked: "ClassVar[bool]" = False
     supports_returning_claim: "ClassVar[bool]" = False
     supports_combined_expiry_claim: "ClassVar[bool]" = False
 

@@ -686,3 +686,20 @@ async def test_claim_lost_does_not_unregister_reclaimed_newer_generation() -> "N
     assert seen == []
     assert task_id in manager._registrations
     assert manager._registrations[task_id].expected_retry_count == 2
+
+
+async def test_snapshot_touches_sorts_by_task_id() -> "None":
+    """Heartbeats are emitted in ascending task_id order regardless of registration order."""
+    high_id = UUID("ffffffff-ffff-ffff-ffff-ffffffffffff")
+    low_id = UUID("00000000-0000-0000-0000-000000000001")
+    mid_id = UUID("80000000-0000-0000-0000-000000000000")
+    backend = FakeBackend()
+    service = FakeService(backend)
+    manager = WorkerHeartbeatManager(service, interval=30, worker_id="worker-a", jitter_fraction=0)
+
+    manager.register(high_id, expected_retry_count=0)
+    manager.register(low_id, expected_retry_count=1)
+    manager.register(mid_id, expected_retry_count=2)
+    await manager._tick()
+
+    assert [touch.task_id for touch in backend.touch_calls[0]] == [low_id, mid_id, high_id]

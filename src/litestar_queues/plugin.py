@@ -237,7 +237,8 @@ class QueuePlugin(InitPlugin, CLIPlugin):
             channels_backend=self._auto_channels_backend, manage_channels_lifecycle=self._manage_channels_lifecycle
         )
         self._event_publisher_closed = False
-        app_config.dependencies.update(self._config.dependencies)
+        register_typed = sum(1 for plugin in app_config.plugins if isinstance(plugin, QueuePlugin)) <= 1
+        self._config._register_plugin_dependencies(app_config, register_typed=register_typed)  # noqa: SLF001
         app_config.signature_namespace.update(self._config.signature_namespace)
         state = {
             self._config.service_state_key: self._config,

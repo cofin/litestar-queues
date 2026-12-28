@@ -1,10 +1,18 @@
+import inspect
+import sys
+import types
+from typing import Any, get_args, get_origin
+
+import litestar
 import pytest
 from litestar import Litestar
 from litestar.config.app import AppConfig
+from litestar.datastructures import State
 from litestar.plugins import CLIPlugin, InitPlugin
 from litestar.testing import AsyncTestClient
 
 from litestar_queues import QueueConfig, QueuePlugin, QueueService, WorkerConfig
+from litestar_queues.events import NoopQueueEventSink, QueueEventProducer, QueueEventPublisher
 
 pytestmark = pytest.mark.anyio
 
@@ -168,3 +176,140 @@ async def test_plugin_worker_explicit_backoff_max_none_opts_out_to_fixed_polling
         worker = app.state["queue_worker"]
 
     assert worker._poll_backoff_max is None
+
+
+def _make_fake_v3_di_module() -> "types.ModuleType":
+    """Return a minimal Litestar 3 ``litestar.di`` stand-in with ``Provider`` and ``Dependency``."""
+    module = types.ModuleType("litestar.di")
+
+    class _FakeProvider:
+        def __init__(
+            self,
+            dependency: "Any",
+            *,
+            key: "Any" = None,
+            kind: "str" = "named",
+            scope: "str" = "handler",
+            sync_to_thread: "bool | None" = None,
+        ) -> "None":
+            self.dependency = dependency
+            self.key = key
+            self.kind = kind
+            self.scope = scope
+            self.sync_to_thread = sync_to_thread
+
+    class _FakeDependencyMarker:
+        def __init__(self, *, key: "Any" = None, kind: "str" = "named") -> "None":
+            self.key = key
+            self.kind = kind
+
+    def _fake_dependency(*, key: "Any" = None, kind: "str" = "named") -> "_FakeDependencyMarker":
+        return _FakeDependencyMarker(key=key, kind=kind)
+
+    module.Provider = _FakeProvider  # type: ignore[attr-defined]
+    module.Dependency = _fake_dependency  # type: ignore[attr-defined]
+    return module
+
+
+def test_litestar_v3_di_registers_named_and_typed_providers_with_sync_resolution(
+    monkeypatch: "pytest.MonkeyPatch",
+) -> "None":
+    """Under Litestar 3, a single QueuePlugin registers named and typed Provider bindings."""
+    fake_di = _make_fake_v3_di_module()
+    monkeypatch.setitem(sys.modules, "litestar.di", fake_di)
+    monkeypatch.setattr(litestar, "di", fake_di, raising=False)
+
+    config = QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory")
+    plugin = QueuePlugin(config=config)
+    app_config = AppConfig(plugins=[plugin])
+    plugin.on_app_init(app_config)
+
+    deps: "dict[Any, Any]" = app_config.dependencies
+    service_provider = deps[config.service_dependency_key]
+    events_provider = deps[config.events_dependency_key]
+    typed_service_provider = deps[QueueService]
+    typed_events_provider = deps[QueueEventProducer]
+
+    assert (service_provider.kind, service_provider.scope, service_provider.sync_to_thread) == ("named", "app", False)
+    assert (events_provider.kind, events_provider.scope, events_provider.sync_to_thread) == ("named", "app", False)
+    assert inspect.signature(service_provider.dependency).parameters["state"].annotation is State
+    assert inspect.signature(service_provider.dependency).return_annotation is QueueService
+    assert inspect.signature(events_provider.dependency).parameters["state"].annotation is State
+    assert inspect.signature(events_provider.dependency).return_annotation is QueueEventProducer
+
+    assert (typed_service_provider.kind, typed_service_provider.key, typed_service_provider.scope) == (
+        "type",
+        QueueService,
+        "app",
+    )
+    service_param = inspect.signature(typed_service_provider.dependency).parameters["value"]
+    assert get_origin(service_param.annotation) is not None
+    service_target, service_marker = get_args(service_param.annotation)
+    assert (service_target, service_marker.key, service_marker.kind) == (
+        QueueService,
+        config.service_dependency_key,
+        "named",
+    )
+
+    events_target, events_marker = get_args(
+        inspect.signature(typed_events_provider.dependency).parameters["value"].annotation
+    )
+    assert (typed_events_provider.kind, typed_events_provider.key, typed_events_provider.scope) == (
+        "type",
+        QueueEventProducer,
+        "app",
+    )
+    assert (events_target, events_marker.key, events_marker.kind) == (
+        QueueEventProducer,
+        config.events_dependency_key,
+        "named",
+    )
+
+    service = QueueService(config)
+    publisher = QueueEventPublisher(NoopQueueEventSink(), namespace=config.names)
+    state = State({config.service_state_key: service, config.event_publisher_state_key: publisher})
+    assert service_provider.dependency(state) is service
+    assert typed_service_provider.dependency(service) is service
+    resolved_producer = events_provider.dependency(state)
+    assert isinstance(resolved_producer, QueueEventProducer)
+    assert typed_events_provider.dependency(resolved_producer) is resolved_producer
+
+    standalone_deps = config.dependencies
+    service_key = config.service_dependency_key
+    assert service_key is not None
+    assert isinstance(standalone_deps[service_key], fake_di.Provider)
+    assert standalone_deps[service_key].scope == "handler"
+
+
+def test_litestar_v3_di_preserves_user_overrides_suppresses_multi_plugin_types_and_falls_back_scope(
+    monkeypatch: "pytest.MonkeyPatch",
+) -> "None":
+    """Litestar 3 DI respects user typed overrides, multi-plugin apps, and custom dependency_scopes."""
+    fake_di = _make_fake_v3_di_module()
+    monkeypatch.setitem(sys.modules, "litestar.di", fake_di)
+    monkeypatch.setattr(litestar, "di", fake_di, raising=False)
+
+    custom_override = object()
+    single_plugin = QueuePlugin(QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory"))
+    override_config = AppConfig(plugins=[single_plugin], dependencies={QueueService: custom_override})  # type: ignore[dict-item]
+    setattr(override_config, "dependency_scopes", ("handler",))
+    single_plugin.on_app_init(override_config)
+
+    override_deps: "dict[Any, Any]" = override_config.dependencies
+    assert override_deps[QueueService] is custom_override
+    assert isinstance(override_deps[QueueEventProducer], fake_di.Provider)
+    assert override_deps[single_plugin.config.service_dependency_key].scope == "handler"
+    assert override_deps[QueueEventProducer].scope == "handler"
+
+    alpha = QueuePlugin(
+        QueueConfig(namespace="alpha", worker=WorkerConfig(placement="external"), queue_backend="memory")
+    )
+    beta = QueuePlugin(QueueConfig(namespace="beta", worker=WorkerConfig(placement="external"), queue_backend="memory"))
+    multi_config = AppConfig(plugins=[alpha, beta])
+    alpha.on_app_init(multi_config)
+    beta.on_app_init(multi_config)
+
+    multi_deps: "dict[Any, Any]" = multi_config.dependencies
+    assert {"alpha_service", "alpha_events", "beta_service", "beta_events"} <= multi_deps.keys()
+    assert QueueService not in multi_deps
+    assert QueueEventProducer not in multi_deps

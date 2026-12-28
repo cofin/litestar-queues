@@ -113,6 +113,8 @@ backend_config = SQLSpecBackendConfig(
 )
 ```
 
+On PostgreSQL (`asyncpg`, `psycopg`, and `psqlpy`), `touch_heartbeats()` sorts batched task IDs in ascending order and locks eligible running rows with `ORDER BY id ASC FOR NO KEY UPDATE SKIP LOCKED`. When any requested row is omitted from the update, the backend runs a non-locking `id`, `status`, and `retry_count` lookup for omitted rows only: rows still `running` with the expected `retry_count` are left out of both `touched_task_ids` and `missed_task_ids` so temporary row locks do not trigger false claim loss and any pending `beat()` detail carries over to the next tick.
+
 ## Read Replicas & Multi-Tenant Configurations
 
 Queue task claims, worker heartbeats, maintenance sweeps, and schema reconciliation execute background read-write sessions outside HTTP request `TenantContext` scopes:

@@ -72,6 +72,33 @@ The route mounts with `opt={"exclude_from_csrf": True, "exclude_from_auth": True
 
 The HTTP endpoint returns `200 OK` for `"completed"`, `"partial"`, and `"already_running"`, and `503 Service Unavailable` for `"failed"`.
 
+### Post-Maintenance Hook (`on_maintenance_complete`)
+
+Pass a synchronous or asynchronous callable to `QueueMaintenanceConfig(on_maintenance_complete=...)` (typed as [`MaintenanceCompleteHandler`](../reference/execution-and-workers.md#litestar_queues.maintenance.MaintenanceCompleteHandler)) to inspect the [`QueueMaintenanceSummary`](../reference/execution-and-workers.md#litestar_queues.maintenance.QueueMaintenanceSummary) and Litestar `Request` after every HTTP maintenance request completes, including `"already_running"` passes.
+
+```python
+from typing import Any
+
+from litestar import Request
+from litestar_queues import QueueMaintenanceConfig, QueueMaintenanceSummary
+
+
+async def report_maintenance(
+    summary: QueueMaintenanceSummary,
+    request: Request[Any, Any, Any],
+) -> None:
+    ...
+
+
+maintenance = QueueMaintenanceConfig(
+    mount_route=True,
+    trust_platform_auth=True,
+    on_maintenance_complete=report_maintenance,
+)
+```
+
+Exceptions raised by `on_maintenance_complete` are logged with traceback details and never alter the HTTP status code or JSON summary returned to the caller.
+
 ### Reusing Cloud Tasks Route Settings
 
 Use `QueueMaintenanceConfig.from_cloud_tasks(cloud_tasks, ...)` to reuse route and OIDC settings from a `CloudTasksExecutionConfig`:
@@ -86,7 +113,7 @@ maintenance = QueueMaintenanceConfig.from_cloud_tasks(
 )
 ```
 
-It copies `mount_route`, `verify_oidc`, `trust_platform_auth`, `oidc_audience`, `oidc_service_account_email`, and `opt` (when `opt` is not passed explicitly). Because `guards` defaults to `()`, pass `guards=` explicitly when your Cloud Tasks route relies only on custom guards.
+It copies `mount_route`, `verify_oidc`, `trust_platform_auth`, `oidc_audience`, `oidc_service_account_email`, and `opt` (when `opt` is not passed explicitly), and forwards `on_maintenance_complete` when provided. Because `guards` defaults to `()`, pass `guards=` explicitly when your Cloud Tasks route relies only on custom guards.
 
 ## Recommended Scheduling Cadence & Launch Surfaces
 

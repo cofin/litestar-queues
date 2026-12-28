@@ -757,7 +757,7 @@ async def test_plugin_auto_binds_and_rebinds_dishka_container_from_app_state() -
     first_container = make_async_container(_LabeledProvider("first"))
     second_container = make_async_container(_LabeledProvider("second"))
     try:
-        first_app = Litestar(plugins=[QueuePlugin(shared_config)], logging_config=None)
+        first_app = Litestar(plugins=[QueuePlugin(shared_config)])
         setup_dishka(first_container, first_app)
         async with AsyncTestClient(app=first_app) as client:
             first_result = await client.app.state[shared_config.service_state_key].enqueue(auto_bind_task)
@@ -768,7 +768,7 @@ async def test_plugin_auto_binds_and_rebinds_dishka_container_from_app_state() -
         assert provider._bound_container is None
         assert provider._auto_bound_container is None
 
-        second_app = Litestar(plugins=[QueuePlugin(shared_config)], logging_config=None)
+        second_app = Litestar(plugins=[QueuePlugin(shared_config)])
         setup_dishka(second_container, second_app)
         async with AsyncTestClient(app=second_app) as client:
             second_result = await client.app.state[shared_config.service_state_key].enqueue(auto_bind_task)
@@ -814,7 +814,7 @@ async def test_plugin_preserves_explicit_dishka_container_over_app_state() -> "N
             task_dependency_provider=provider,
         )
     )
-    app = Litestar(plugins=[plugin], logging_config=None)
+    app = Litestar(plugins=[plugin])
     setup_dishka(app_container, app)
     try:
         async with AsyncTestClient(app=app) as client:

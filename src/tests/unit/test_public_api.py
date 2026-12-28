@@ -655,6 +655,7 @@ def test_worker_config_threaded_heartbeat_rejects_non_booleans(invalid_value: "o
         "QueueWarning",
         "QueueEventBufferFull",
         "StaleFailureHandler",
+        "MaintenanceCompleteHandler",
         "clear_task_registry",
     ],
 )

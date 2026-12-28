@@ -425,13 +425,14 @@ async def _execute_claimed_record_asyncio(
             with contextlib.suppress(asyncio.CancelledError):
                 await heartbeat_task
         finally:
-            await queue.get_queue_backend().null_heartbeats([claimed.id], expected_retry_count=expected_retry_count)
+            await _null_heartbeats_quietly(queue, claimed.id, expected_retry_count=expected_retry_count)
 
 
 async def _execute_claimed_record_threaded(
     queue: "QueueService", claimed: "QueuedTaskRecord", *, expected_retry_count: "int", beat_sink: "SingleTaskBeatSink"
 ) -> "TaskExitCode":
     interval = queue.config.worker.heartbeat_interval
+    miss_threshold = max(1, queue.config.worker.heartbeat_miss_threshold)
     heartbeater = queue.get_queue_backend().open_threaded_heartbeater()
     stop_event = threading.Event()
     claim_lost_event = asyncio.Event()
@@ -443,6 +444,7 @@ async def _execute_claimed_record_threaded(
             "task_id": claimed.id,
             "expected_retry_count": expected_retry_count,
             "interval": interval,
+            "miss_threshold": miss_threshold,
             "beat_sink": beat_sink,
             "stop_event": stop_event,
             "claim_lost_event": claim_lost_event,
@@ -477,7 +479,17 @@ async def _execute_claimed_record_threaded(
                 with contextlib.suppress(asyncio.CancelledError):
                     await claim_lost_task
             finally:
-                await queue.get_queue_backend().null_heartbeats([claimed.id], expected_retry_count=expected_retry_count)
+                await _null_heartbeats_quietly(queue, claimed.id, expected_retry_count=expected_retry_count)
+
+
+async def _null_heartbeats_quietly(queue: "QueueService", task_id: "UUID", *, expected_retry_count: "int") -> "None":
+    """Clear a task heartbeat during consumer teardown without masking the task outcome."""
+    try:
+        await queue.get_queue_backend().null_heartbeats([task_id], expected_retry_count=expected_retry_count)
+    except Exception:  # noqa: BLE001 - teardown cleanup must not mask task outcome or cancellation.
+        _runtime_logger(service=queue).warning(
+            "Clearing heartbeat during consumer teardown failed", exc_info=True, extra={"queue_task_id": str(task_id)}
+        )
 
 
 def _run_consumer_heartbeat_thread(
@@ -486,11 +498,14 @@ def _run_consumer_heartbeat_thread(
     task_id: "UUID",
     expected_retry_count: "int",
     interval: "float",
+    miss_threshold: "int" = 2,
     beat_sink: "SingleTaskBeatSink",
     stop_event: "threading.Event",
     claim_lost_event: "asyncio.Event",
     loop: "asyncio.AbstractEventLoop",
 ) -> "None":
+    threshold = max(1, miss_threshold)
+    consecutive_misses = 0
     try:
         while not stop_event.wait(timeout=interval):
             detail = beat_sink.peek_detail()
@@ -505,12 +520,17 @@ def _run_consumer_heartbeat_thread(
             except Exception:
                 logger.warning("Consumer threaded heartbeat touch failed", exc_info=True)
                 continue
-            if task_id not in result.touched_task_ids:
-                with contextlib.suppress(RuntimeError):
-                    if not loop.is_closed():
-                        loop.call_soon_threadsafe(claim_lost_event.set)
-                return
-            beat_sink.clear_detail()
+            if task_id in result.touched_task_ids:
+                consecutive_misses = 0
+                beat_sink.clear_detail()
+                continue
+            if task_id in result.missed_task_ids:
+                consecutive_misses += 1
+                if consecutive_misses >= threshold:
+                    with contextlib.suppress(RuntimeError):
+                        if not loop.is_closed():
+                            loop.call_soon_threadsafe(claim_lost_event.set)
+                    return
     finally:
         with contextlib.suppress(Exception):
             heartbeater.close()
@@ -520,6 +540,8 @@ async def _heartbeat_loop(
     queue: "QueueService", task_id: "UUID", *, expected_retry_count: "int", beat_sink: "SingleTaskBeatSink"
 ) -> "bool":
     interval = queue.config.worker.heartbeat_interval
+    threshold = max(1, queue.config.worker.heartbeat_miss_threshold)
+    consecutive_misses = 0
     while True:
         await asyncio.sleep(interval)
         detail = beat_sink.peek_detail()
@@ -534,9 +556,14 @@ async def _heartbeat_loop(
         except Exception:
             logger.warning("Consumer heartbeat touch failed", exc_info=True)
             continue
-        if task_id not in result.touched_task_ids:
-            return False
-        beat_sink.clear_detail()
+        if task_id in result.touched_task_ids:
+            consecutive_misses = 0
+            beat_sink.clear_detail()
+            continue
+        if task_id in result.missed_task_ids:
+            consecutive_misses += 1
+            if consecutive_misses >= threshold:
+                return False
 
 
 @contextlib.asynccontextmanager

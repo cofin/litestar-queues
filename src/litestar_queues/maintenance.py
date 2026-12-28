@@ -8,8 +8,11 @@ external-execution reconciliation, stale-running recovery, recurring-schedule
 assertion, terminal-task retention, and durable-event retention.
 """
 
+import logging
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from inspect import isawaitable
 from math import isfinite
 from time import perf_counter
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -25,7 +28,7 @@ from litestar_queues.models import StaleTaskRecoveryResult
 from litestar_queues.namespace import QueueNamespace
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection
+    from collections.abc import Awaitable, Collection
 
     from litestar.handlers import HTTPRouteHandler
     from litestar.types import Guard
@@ -37,6 +40,7 @@ if TYPE_CHECKING:
     from litestar_queues.service import QueueService
 
 __all__ = (
+    "MaintenanceCompleteHandler",
     "MaintenancePhase",
     "MaintenancePhaseStatus",
     "QueueMaintenanceConfig",
@@ -45,6 +49,11 @@ __all__ = (
     "QueueMaintenanceSummary",
     "build_maintenance_route",
 )
+
+MaintenanceCompleteHandler = Callable[
+    ["QueueMaintenanceSummary", "Request[Any, Any, Any]"], "object | Awaitable[object]"
+]
+"""Callback invoked after the HTTP maintenance endpoint completes a sweep."""
 
 MaintenancePhase = Literal["expire", "external", "stale", "schedules", "terminal", "events"]
 """One bounded maintenance phase, in fixed execution order."""
@@ -149,6 +158,9 @@ class QueueMaintenanceConfig:
     opt: "dict[str, Any] | None" = None
     """Litestar route-handler metadata merged over default CSRF and auth exclusions; ``None`` adds no extra metadata."""
 
+    on_maintenance_complete: "MaintenanceCompleteHandler | None" = None
+    """Optional callback invoked with ``(summary, request)`` after the HTTP maintenance endpoint completes a sweep."""
+
     def __post_init__(self) -> "None":
         """Validate durations, retention thresholds, limits, and route protection.
 
@@ -225,6 +237,7 @@ class QueueMaintenanceConfig:
         oidc_service_account_email: "str | None" = None,
         oidc_audience: "str | None" = None,
         opt: "dict[str, Any] | None" = None,
+        on_maintenance_complete: "MaintenanceCompleteHandler | None" = None,
     ) -> "QueueMaintenanceConfig":
         """Build a maintenance config reusing route and OIDC settings from Cloud Tasks.
 
@@ -257,6 +270,7 @@ class QueueMaintenanceConfig:
             ),
             oidc_audience=cloud_tasks.audience if oidc_audience is None else oidc_audience,
             opt=resolved_opt,
+            on_maintenance_complete=on_maintenance_complete,
         )
 
     def resolve(self, namespace: "QueueNamespace | None" = None) -> "QueueMaintenanceConfig":
@@ -289,6 +303,10 @@ class QueueMaintenanceConfig:
             msg = "QueueMaintenanceConfig.oidc_audience is required when verify_oidc=True."
             raise QueueConfigurationError(msg)
         object.__setattr__(self, "opt", _validate_route_opt(self.opt, field_name="QueueMaintenanceConfig.opt"))
+        on_complete: "object" = self.on_maintenance_complete
+        if on_complete is not None and not callable(on_complete):
+            msg = "QueueMaintenanceConfig.on_maintenance_complete must be callable when set."
+            raise QueueConfigurationError(msg)
         if self.mount_route and not self.trust_platform_auth and not self.verify_oidc and not self.guards:
             msg = (
                 "QueueMaintenanceConfig(mount_route=True) requires route protection. "
@@ -624,7 +642,31 @@ def build_maintenance_route(queue_config: "QueueConfig") -> "HTTPRouteHandler":
         """
         service = queue_config.get_service(request.app.state)
         summary = await QueueMaintenanceService(service, config).run()
+        if config.on_maintenance_complete is not None:
+            await _invoke_maintenance_complete_hook(
+                config.on_maintenance_complete, summary, request, namespace=queue_config.names
+            )
         status_code = 503 if summary.outcome == "failed" else 200
         return Response(content=summary.to_payload(), status_code=status_code)
 
     return run_queue_maintenance
+
+
+async def _invoke_maintenance_complete_hook(
+    hook: "MaintenanceCompleteHandler",
+    summary: "QueueMaintenanceSummary",
+    request: "Request[Any, Any, Any]",
+    *,
+    namespace: "QueueNamespace",
+) -> "None":
+    """Run the post-maintenance callback, logging failures without altering the response."""
+    try:
+        result = hook(summary, request)
+        if isawaitable(result):
+            await result
+    except Exception:
+        logging.getLogger(namespace.logger("maintenance")).warning(
+            "Queue maintenance completion hook failed",
+            exc_info=True,
+            extra={"queue_maintenance_outcome": summary.outcome, "queue_maintenance_acquired": summary.acquired},
+        )

@@ -2037,3 +2037,84 @@ def test_fail_returning_sql_projections_cache_bound_and_reconcile_native_uuid_va
     context = types.SimpleNamespace(config=config, driver=driver, is_async_driver=True, extension_config={})
     with pytest.raises(MigrationError, match="native_uuid_id must be a bool"):
         reconcile(cast("Any", context))
+
+
+def test_postgres_bulk_touch_heartbeats_uses_sorted_for_no_key_update_skip_locked() -> "None":
+    """PostgresQueueStore locks eligible heartbeat rows in ID order with FOR NO KEY UPDATE SKIP LOCKED."""
+    from litestar_queues.backends.sqlspec.backend import _classify_omitted_bulk_touches
+    from litestar_queues.models import HeartbeatTouch
+
+    pg_store = create_queue_store(_fake_config("asyncpg", dialect="postgres"))
+    cockroach_store = create_queue_store(_fake_config("cockroach_asyncpg", dialect="cockroachdb"))
+
+    assert type(pg_store).supports_bulk_touch_skip_locked is True
+    assert type(cockroach_store).supports_bulk_touch_skip_locked is False
+
+    touches = [
+        {"task_id": "00000000-0000-0000-0000-000000000001", "expected_retry_count": 0, "metadata_json": None},
+        {"task_id": "00000000-0000-0000-0000-000000000002", "expected_retry_count": 1, "metadata_json": {"step": 2}},
+    ]
+    pg_stmt = pg_store.bulk_touch_heartbeats(touches=touches, heartbeat_at="2026-07-06T22:00:00Z")
+    crdb_stmt = cockroach_store.bulk_touch_heartbeats(touches=touches, heartbeat_at="2026-07-06T22:00:00Z")
+
+    assert pg_stmt is not None
+    assert 'ORDER BY target."id" ASC' in pg_stmt.sql
+    assert "FOR NO KEY UPDATE OF target SKIP LOCKED" in pg_stmt.sql
+    assert 'target."metadata" || locked_targets.metadata_json' in pg_stmt.sql
+    assert "bulk_touch_heartbeats:2" in pg_store._cached_sql
+
+    assert crdb_stmt is not None
+    assert "SKIP LOCKED" not in crdb_stmt.sql
+    assert 'target."metadata" || heartbeat_updates.metadata_json' in crdb_stmt.sql
+
+    mapped_store = create_queue_store(
+        _fake_config("asyncpg", dialect="postgres"),
+        column_map={"id": "job_id", "status": "job_status", "retry_count": "attempts"},
+        native_uuid_id=True,
+    )
+    high_id = UUID("ffffffff-ffff-ffff-ffff-ffffffffffff")
+    low_id = UUID("00000000-0000-0000-0000-000000000001")
+    ownership_stmt = mapped_store.select_heartbeat_ownership([high_id, low_id]).build(dialect="postgres")
+    assert '"job_id" AS "id"' in ownership_stmt.sql
+    assert '"job_status" AS "status"' in ownership_stmt.sql
+    assert '"attempts" AS "retry_count"' in ownership_stmt.sql
+    assert "FOR UPDATE" not in ownership_stmt.sql
+    assert all(isinstance(val, UUID) for val in ownership_stmt.parameters.values())
+
+    backend = SQLSpecQueueBackend(
+        backend_config=SQLSpecBackendConfig(sqlspec_config=_fake_config("asyncpg", dialect="postgres"))
+    )
+    prepared = backend._prepare_bulk_touch_heartbeats(
+        pg_store,
+        [
+            HeartbeatTouch(task_id=high_id, expected_retry_count=0),
+            HeartbeatTouch(task_id=low_id, expected_retry_count=1),
+        ],
+    )
+    assert prepared is not None
+    ordered_touches, ordered_stmt = prepared
+    assert [touch.task_id for touch in ordered_touches] == [low_id, high_id]
+    assert ordered_stmt.parameters["task_id_0"] == str(low_id)
+    assert ordered_stmt.parameters["task_id_1"] == str(high_id)
+
+    superseded_id = UUID("00000000-0000-0000-0000-000000000003")
+    completed_id = UUID("00000000-0000-0000-0000-000000000004")
+    missing_id = UUID("00000000-0000-0000-0000-000000000005")
+    classified = _classify_omitted_bulk_touches(
+        {low_id},
+        [
+            HeartbeatTouch(task_id=high_id, expected_retry_count=0),
+            HeartbeatTouch(task_id=superseded_id, expected_retry_count=0),
+            HeartbeatTouch(task_id=completed_id, expected_retry_count=0),
+            HeartbeatTouch(task_id=missing_id, expected_retry_count=0),
+        ],
+        [
+            {"id": high_id, "status": "running", "retry_count": 0},
+            {"id": superseded_id, "status": "running", "retry_count": 1},
+            {"id": completed_id, "status": "completed", "retry_count": 0},
+        ],
+    )
+    assert classified.touched_task_ids == {low_id}
+    assert classified.missed_task_ids == {superseded_id, completed_id, missing_id}
+    assert high_id not in classified.touched_task_ids
+    assert high_id not in classified.missed_task_ids

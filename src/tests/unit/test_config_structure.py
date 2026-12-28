@@ -33,6 +33,7 @@ _APPROVED_NESTED_IMPORTS = {
     "backends/sqlspec/stores/spanner.py": {"google.api_core.exceptions", "sqlspec.adapters.spanner"},
     "backends/valkey/backend.py": {"valkey"},
     "config.py": {
+        "litestar.datastructures",
         "litestar.di",
         "litestar_queues.backends",
         "litestar_queues.events",

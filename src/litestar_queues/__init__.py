@@ -95,6 +95,7 @@ if TYPE_CHECKING:
         list_execution_backends,
     )
     from litestar_queues.maintenance import (
+        MaintenanceCompleteHandler,
         QueueMaintenanceConfig,
         QueueMaintenancePhaseResult,
         QueueMaintenanceService,
@@ -163,6 +164,7 @@ __all__ = (
     "KafkaExecutionBackend",
     "KafkaExecutionConfig",
     "LocalExecutionBackend",
+    "MaintenanceCompleteHandler",
     "MissingDependencyError",
     "NonRetryableError",
     "NoopQueueEventSink",
@@ -289,6 +291,7 @@ _EXPORTS = {
     "InMemoryQueueBackend": "litestar_queues.backends",
     "InMemoryQueueEventSink": "litestar_queues.events",
     "LocalExecutionBackend": "litestar_queues.execution",
+    "MaintenanceCompleteHandler": "litestar_queues.maintenance",
     "MissingDependencyError": "litestar_queues.exceptions",
     "JobCancelledError": "litestar_queues.exceptions",
     "NonRetryableError": "litestar_queues.exceptions",

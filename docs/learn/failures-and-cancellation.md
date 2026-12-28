@@ -12,7 +12,7 @@
 
 ## Retries and Exponential Backoff
 
-Configure `retries` (maximum retry attempts after the initial attempt fails), `retry_backoff`, and `non_retryable` on `@task`:
+Configure `retries` (maximum retry attempts after the initial attempt fails), `retry_backoff`, and `non_retryable` on `@task`, or set a shared `retry_backoff` default on `QueueConfig`. Per-call `enqueue(..., retry_backoff=...)` overrides `Task.using(retry_backoff=...)` and `@task(retry_backoff=...)`, which override `QueueConfig.retry_backoff`; pass `retry_backoff=0` at any level to opt out of delayed retries.
 
 - **Constant Delay**: Pass a `float` in seconds (`retry_backoff=5.0`) to wait a fixed duration before every retry.
 - **Exponential Backoff with Optional Jitter**: Pass [`RetryBackoff(initial_delay=1.0, multiplier=2.0, max_delay=30.0, jitter=0.0)`](../reference/tasks-and-models.md#litestar_queues.task.RetryBackoff). `jitter` adds a uniform random delay in `[0, jitter]` seconds, capped at `max_delay` when `max_delay` is set. For zero-based `retry_count`, the base delay before jitter is:
@@ -110,3 +110,5 @@ def sanitize_task_error(exc: BaseException, record: QueuedTaskRecord) -> str:
 
 config = QueueConfig(queue_backend="memory", error_sanitizer=sanitize_task_error)
 ```
+
+`QueueService` logs failed task attempts at `ERROR` with `exc_info` attached for retryable and unexpected exceptions (omitting `exc_info` for explicit `NonRetryableError` stops). The structured log payload (`queue_task_event_payload`) includes the sanitized `error` message and `error_type` while keeping the `task.failed` event payload unchanged.
