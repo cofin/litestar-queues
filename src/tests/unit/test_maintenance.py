@@ -1,6 +1,7 @@
 """Unit tests for the bounded queue maintenance contract and orchestration."""
 
 import json
+import logging
 from datetime import UTC, datetime, timedelta
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, cast
@@ -861,3 +862,126 @@ async def test_external_phase_passes_include_resident_only_false() -> "None":
     assert summary.outcome == "completed"
     assert stub.reconcile_calls == [15]
     assert stub.reconcile_resident_flags == [False]
+
+
+def test_maintenance_config_rejects_non_callable_on_maintenance_complete() -> "None":
+    with pytest.raises(QueueConfigurationError, match="on_maintenance_complete"):
+        QueueMaintenanceConfig(on_maintenance_complete="not-a-callable")  # type: ignore[arg-type]
+
+
+def test_maintenance_config_forwards_and_resolves_on_maintenance_complete() -> "None":
+    from litestar_queues.namespace import QueueNamespace
+
+    def on_complete(summary: "QueueMaintenanceSummary", request: "Any") -> "None":
+        del summary, request
+
+    cloud_tasks = CloudTasksExecutionConfig(
+        project_id="example-project",
+        location="us-central1",
+        queue_id="queue-consumer",
+        service_url="https://consumer.example.run.app",
+        service_account_email="queues@example-project.iam.gserviceaccount.com",
+        trust_platform_auth=True,
+    )
+    inherited = QueueMaintenanceConfig.from_cloud_tasks(cloud_tasks, on_maintenance_complete=on_complete)
+    resolved = inherited.resolve(QueueNamespace("myapp"))
+
+    assert inherited.on_maintenance_complete is on_complete
+    assert resolved.on_maintenance_complete is on_complete
+
+
+@pytest.mark.parametrize("hook_mode", ["sync", "async"])
+@pytest.mark.parametrize("acquired", [True, False])
+async def test_maintenance_route_invokes_on_maintenance_complete_hook(hook_mode: "str", acquired: "bool") -> "None":
+    from litestar import Litestar, Request
+    from litestar.testing import AsyncTestClient
+
+    from litestar_queues import QueueConfig, QueuePlugin, WorkerConfig
+    from litestar_queues.backends import InMemoryQueueBackend
+
+    seen: "list[tuple[QueueMaintenanceSummary, str]]" = []
+
+    def sync_hook(summary: "QueueMaintenanceSummary", request: "Request[Any, Any, Any]") -> "None":
+        seen.append((summary, request.url.path))
+
+    async def async_hook(summary: "QueueMaintenanceSummary", request: "Request[Any, Any, Any]") -> "None":
+        seen.append((summary, request.url.path))
+
+    class _OwnershipControlledBackend(InMemoryQueueBackend):
+        async def acquire_maintenance(self, name: "str", token: "str", *, ttl: "timedelta") -> "bool":
+            if not acquired:
+                return False
+            return await super().acquire_maintenance(name, token, ttl=ttl)
+
+    config = QueueConfig(
+        queue_backend="memory",
+        execution_backend="local",
+        worker=WorkerConfig(placement="external"),
+        maintenance=QueueMaintenanceConfig(
+            mount_route=True,
+            trust_platform_auth=True,
+            on_maintenance_complete=sync_hook if hook_mode == "sync" else async_hook,
+        ),
+    )
+    plugin = QueuePlugin(config)
+    app = Litestar(plugins=[plugin])
+    async with AsyncTestClient(app=app) as client:
+        service = app.state[config.service_state_key]
+        service._queue_backend = _OwnershipControlledBackend()
+        await service._queue_backend.open()
+        response = await client.post("/_litestar-queues/maintenance")
+        assert response.status_code == 200
+        body = response.json()
+
+    expected_outcome = "completed" if acquired else "already_running"
+    assert body["outcome"] == expected_outcome
+    assert body["acquired"] is acquired
+    assert len(seen) == 1
+    assert seen[0][0].outcome == expected_outcome
+    assert seen[0][0].acquired is acquired
+    assert seen[0][1] == "/_litestar-queues/maintenance"
+
+
+@pytest.mark.parametrize("hook_mode", ["sync", "async"])
+async def test_maintenance_route_logs_and_isolates_hook_exceptions(
+    hook_mode: "str", caplog: "pytest.LogCaptureFixture"
+) -> "None":
+    from litestar import Litestar
+    from litestar.testing import AsyncTestClient
+
+    from litestar_queues import QueueConfig, QueuePlugin, WorkerConfig
+
+    def sync_fail(summary: "QueueMaintenanceSummary", request: "Any") -> "None":
+        del summary, request
+        msg = "hook sync failure"
+        raise RuntimeError(msg)
+
+    async def async_fail(summary: "QueueMaintenanceSummary", request: "Any") -> "None":
+        del summary, request
+        msg = "hook async failure"
+        raise RuntimeError(msg)
+
+    config = QueueConfig(
+        queue_backend="memory",
+        execution_backend="local",
+        worker=WorkerConfig(placement="external"),
+        maintenance=QueueMaintenanceConfig(
+            mount_route=True,
+            trust_platform_auth=True,
+            on_maintenance_complete=sync_fail if hook_mode == "sync" else async_fail,
+        ),
+    )
+    app = Litestar(plugins=[QueuePlugin(config)])
+    with caplog.at_level(logging.WARNING, logger=config.names.logger("maintenance")):
+        async with AsyncTestClient(app=app) as client:
+            response = await client.post("/_litestar-queues/maintenance")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["outcome"] == "completed"
+    assert body["acquired"] is True
+    hook_logs = [
+        record for record in caplog.records if "Queue maintenance completion hook failed" in record.getMessage()
+    ]
+    assert len(hook_logs) == 1
+    assert hook_logs[0].exc_info is not None

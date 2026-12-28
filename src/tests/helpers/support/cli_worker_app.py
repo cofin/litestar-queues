@@ -13,11 +13,12 @@ backend config registers its own migrations through the
 """
 
 import asyncio
+import inspect
 import os
 import tempfile
 from inspect import isawaitable
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from litestar import Litestar
 from sqlspec.adapters.aiosqlite import AiosqliteConfig
@@ -74,7 +75,10 @@ def _migrate(config: "QueueConfig") -> "None":
 def create_app() -> "Litestar":
     config = _queue_config()
     _migrate(config)
-    return Litestar(plugins=[QueuePlugin(config)], logging_config=None)
+    app_kwargs: "dict[str, Any]" = (
+        {"logging_config": None} if "logging_config" in inspect.signature(Litestar.__init__).parameters else {}
+    )
+    return Litestar(plugins=[QueuePlugin(config)], **app_kwargs)
 
 
 app = create_app()

@@ -325,7 +325,7 @@ async def test_dishka_resolves_the_same_running_queue_service_in_a_request_and_t
         return str(result.result)
 
     container = make_async_container(QueueServiceProvider(plugin))
-    app = Litestar(route_handlers=[enqueue], plugins=[plugin], logging_config=None)
+    app = Litestar(route_handlers=[enqueue], plugins=[plugin])
     setup_dishka(container, app)
     provider.bind(container)
     try:
@@ -597,7 +597,7 @@ async def test_plugin_lifespan_cleans_up_service_when_startup_fails(monkeypatch:
             task_dependency_provider=_FailingOpenProvider(),
         )
     )
-    failing_app = Litestar(plugins=[failing_plugin], logging_config=None)
+    failing_app = Litestar(plugins=[failing_plugin])
     with pytest.raises((QueueConfigurationError, ExceptionGroup)) as open_exc:
         async with failing_app.lifespan():
             pass
@@ -621,7 +621,7 @@ async def test_plugin_lifespan_cleans_up_service_when_startup_fails(monkeypatch:
         msg = "schedule init failed"
         raise RuntimeError(msg)
 
-    app = Litestar(plugins=[schedule_plugin], logging_config=None)
+    app = Litestar(plugins=[schedule_plugin])
     monkeypatch.setattr(QueueService, "initialize_schedules", boom_schedules)
     with pytest.raises((RuntimeError, ExceptionGroup)) as sched_exc:
         async with app.lifespan():

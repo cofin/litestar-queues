@@ -491,7 +491,9 @@ def test_postgres_and_duckdb_stores_build_bulk_heartbeat_updates() -> "None":
     assert 'RETURNING target."id" AS id' in postgres_statement.sql
     assert 'RETURNING target."id" AS id' in duckdb_statement.sql
     assert "CAST(:expected_retry_count_0 AS INTEGER)" in postgres_statement.sql
-    assert 'target."metadata" || heartbeat_updates.metadata_json' in postgres_statement.sql
+    assert 'ORDER BY target."id" ASC' in postgres_statement.sql
+    assert "FOR NO KEY UPDATE OF target SKIP LOCKED" in postgres_statement.sql
+    assert 'target."metadata" || locked_targets.metadata_json' in postgres_statement.sql
     assert "CAST(? AS INTEGER)" in duckdb_statement.sql
     assert "json_group_object(combined.key, combined.value)" in duckdb_statement.sql
     assert isinstance(postgres_statement.parameters, dict)
@@ -3416,4 +3418,143 @@ async def test_sqlspec_postgres_native_uuid_id_round_trip(
         assert cancelled is not None
         assert cancelled.status == "cancelled"
     finally:
+        await backend.close()
+
+
+async def _run_heartbeat_touches(
+    backend: "SQLSpecQueueBackend", heartbeater: "Any", touches: "list[HeartbeatTouch]"
+) -> "Any":
+    if heartbeater is not None:
+        return await asyncio.wait_for(asyncio.to_thread(heartbeater.touch_heartbeats, touches), timeout=2.0)
+    return await asyncio.wait_for(backend.touch_heartbeats(touches), timeout=2.0)
+
+
+def _build_heartbeat_pool_config(
+    mode: "str", postgres_service: "PostgresService", connection_config: "dict[str, Any]"
+) -> "Any":
+    if mode == "threaded-async":
+        from sqlspec.adapters.asyncpg import AsyncpgConfig
+
+        return AsyncpgConfig(connection_config=dict(connection_config))
+    if mode == "threaded-sync":
+        pytest.importorskip("psycopg")
+        from sqlspec.adapters.psycopg import PsycopgSyncConfig
+
+        psycopg_dsn = (
+            f"postgresql://{postgres_service.user}:{postgres_service.password}"
+            f"@{postgres_service.host}:{postgres_service.port}/{postgres_service.database}"
+        )
+        return PsycopgSyncConfig(connection_config={"conninfo": psycopg_dsn})
+    return None
+
+
+@pytest.mark.parametrize(
+    ("mode", "native_uuid_id", "column_map"),
+    [
+        pytest.param("async", False, None, id="async-default"),
+        pytest.param(
+            "async", True, {"id": "job_id", "status": "job_status", "retry_count": "attempts"}, id="async-uuid-mapped"
+        ),
+        pytest.param("threaded-async", False, None, id="threaded-async"),
+        pytest.param("threaded-sync", False, None, id="threaded-sync"),
+    ],
+)
+async def test_sqlspec_postgres_touch_heartbeats_skips_locked_rows_without_false_misses(
+    postgres_service: "PostgresService",
+    request: "FixtureRequest",
+    mode: "str",
+    native_uuid_id: "bool",
+    column_map: "dict[str, str] | None",
+) -> "None":
+    """PostgreSQL bulk heartbeat updates skip FOR SHARE locked rows without reporting false misses."""
+    asyncpg = pytest.importorskip("asyncpg")
+    from sqlspec.adapters.asyncpg import AsyncpgConfig
+
+    table_name = table_name_for_test("lq_hb_skip_locked", "asyncpg", request.node.nodeid)
+    connection_config: "dict[str, Any]" = {
+        "host": postgres_service.host,
+        "port": postgres_service.port,
+        "user": postgres_service.user,
+        "password": postgres_service.password,
+        "database": postgres_service.database,
+    }
+    heartbeat_pool_config = _build_heartbeat_pool_config(mode, postgres_service, connection_config)
+    backend = SQLSpecQueueBackend(
+        backend_config=SQLSpecBackendConfig(
+            sqlspec_config=AsyncpgConfig(connection_config=connection_config),
+            heartbeat_pool_config=heartbeat_pool_config,
+            queue_table_name=table_name,
+            native_uuid_id=native_uuid_id,
+            column_map=column_map or {},
+            worker_wakeups=None,
+        )
+    )
+    await backend.open()
+    await backend.create_schema()
+    locker = await asyncpg.connect(**connection_config)
+    heartbeater = backend.open_threaded_heartbeater() if heartbeat_pool_config is not None else None
+    try:
+        locked_claim = await backend.claim_task((await backend.enqueue("tasks.hb.locked")).id)
+        unlocked_claim = await backend.claim_task((await backend.enqueue("tasks.hb.unlocked")).id)
+        superseded_claim = await backend.claim_task((await backend.enqueue("tasks.hb.superseded")).id)
+        missing_id = uuid4()
+        assert locked_claim is not None and unlocked_claim is not None and superseded_claim is not None
+
+        id_col = column_map["id"] if column_map else "id"
+        lock_param: "Any" = locked_claim.id if native_uuid_id else str(locked_claim.id)
+        tx = locker.transaction()
+        await tx.start()
+        try:
+            await locker.fetchrow(
+                f'SELECT "{id_col}" FROM "{table_name.lower()}" WHERE "{id_col}" = $1 FOR SHARE', lock_param
+            )
+            result = await _run_heartbeat_touches(
+                backend,
+                heartbeater,
+                [
+                    HeartbeatTouch(
+                        task_id=locked_claim.id,
+                        expected_retry_count=locked_claim.retry_count,
+                        metadata_patch={"progress_detail": "pending-unlock"},
+                    ),
+                    HeartbeatTouch(
+                        task_id=unlocked_claim.id,
+                        expected_retry_count=unlocked_claim.retry_count,
+                        metadata_patch={"progress_detail": "sibling-ok"},
+                    ),
+                    HeartbeatTouch(task_id=superseded_claim.id, expected_retry_count=superseded_claim.retry_count + 1),
+                    HeartbeatTouch(task_id=missing_id, expected_retry_count=0),
+                ],
+            )
+        finally:
+            await tx.rollback()
+
+        assert result.touched_task_ids == {unlocked_claim.id}
+        assert result.missed_task_ids == {superseded_claim.id, missing_id}
+        assert locked_claim.id not in result.touched_task_ids | result.missed_task_ids
+
+        unlocked_after = await backend.get_task(unlocked_claim.id)
+        locked_before = await backend.get_task(locked_claim.id)
+        assert unlocked_after is not None and unlocked_after.metadata.get("progress_detail") == "sibling-ok"
+        assert locked_before is not None and locked_before.metadata.get("progress_detail") is None
+
+        after_unlock = await _run_heartbeat_touches(
+            backend,
+            heartbeater,
+            [
+                HeartbeatTouch(
+                    task_id=locked_claim.id,
+                    expected_retry_count=locked_claim.retry_count,
+                    metadata_patch={"progress_detail": "flushed-after-unlock"},
+                )
+            ],
+        )
+        assert after_unlock.touched_task_ids == {locked_claim.id}
+        assert after_unlock.missed_task_ids == set()
+        locked_after = await backend.get_task(locked_claim.id)
+        assert locked_after is not None and locked_after.metadata.get("progress_detail") == "flushed-after-unlock"
+    finally:
+        if heartbeater is not None:
+            await asyncio.to_thread(heartbeater.close)
+        await locker.close()
         await backend.close()

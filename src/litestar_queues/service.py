@@ -53,10 +53,12 @@ from litestar_queues.execution.base import (
 )
 from litestar_queues.models import ScheduleAssertionResult, TaskListPage, TaskRequest, _ensure_utc_datetime
 from litestar_queues.task import (
+    RetryBackoff,
     ScheduleConfig,
     Task,
     TaskResult,
     _coerce_interval,
+    _coerce_retry_backoff,
     _is_async_callable,
     _is_finite_number,
     _run_sync_callable,
@@ -488,6 +490,7 @@ class QueueService:
         queue: "str | None" = None,
         priority: "int | None" = None,
         retries: "int | None" = None,
+        retry_backoff: "float | RetryBackoff | None" = None,
         timeout: "float | None" = None,
         execution_backend: "str | None" = None,
         execution_profile: "str | None" = None,
@@ -515,6 +518,7 @@ class QueueService:
             queue=queue,
             priority=priority,
             retries=retries,
+            retry_backoff=retry_backoff,
             timeout=timeout,
             execution_backend=execution_backend,
             execution_profile=execution_profile,
@@ -539,6 +543,7 @@ class QueueService:
         queue: "str | None" = None,
         priority: "int | None" = None,
         retries: "int | None" = None,
+        retry_backoff: "float | RetryBackoff | None" = None,
         timeout: "float | None" = None,
         execution_backend: "str | None" = None,
         execution_profile: "str | None" = None,
@@ -563,6 +568,7 @@ class QueueService:
             queue=queue,
             priority=priority,
             retries=retries,
+            retry_backoff=retry_backoff,
             timeout=timeout,
             execution_backend=execution_backend,
             execution_profile=execution_profile,
@@ -681,6 +687,7 @@ class QueueService:
         queue: "str | None",
         priority: "int | None",
         retries: "int | None",
+        retry_backoff: "float | RetryBackoff | None",
         timeout: "float | None",
         execution_backend: "str | None",
         execution_profile: "str | None",
@@ -715,6 +722,8 @@ class QueueService:
             log_level=log_level,
             log_success=log_success,
             requeue_on_stale=requeue_on_stale,
+            retry_backoff=retry_backoff,
+            default_retry_backoff=self._config.retry_backoff,
             timeout=metadata_timeout,
         )
         effective_metadata.setdefault("log_success", self._config.log_success)
@@ -769,6 +778,13 @@ class QueueService:
                 else self._config.log_success
             )
             metadata.setdefault("log_success", default_log_success)
+            default_retry_backoff = (
+                registered.retry_backoff
+                if registered is not None and registered.retry_backoff is not None
+                else self._config.retry_backoff
+            )
+            if default_retry_backoff is not None:
+                metadata.setdefault("retry_backoff", _coerce_retry_backoff(default_retry_backoff).as_metadata())
             raw_timeout = metadata.get("timeout")
             _validate_task_timeout(raw_timeout)
             task_timeout = registered.timeout if registered is not None else None
@@ -1243,7 +1259,10 @@ class QueueService:
         context = _task_execution_context(updated, worker_id=worker_id, event_publisher=self.get_event_publisher())
         await context.lifecycle("task.failed", message=INTERRUPTION_LIMIT_ERROR, payload=payload)
         self._log_task_event(
-            "Queue task exceeded its shutdown interruption budget", updated, level=logging.ERROR, payload=payload
+            "Queue task exceeded its shutdown interruption budget",
+            updated,
+            level=logging.ERROR,
+            payload={**payload, "error": INTERRUPTION_LIMIT_ERROR},
         )
         if updated.status == "failed":
             await self._invoke_final_failure_hook(updated, RuntimeError(INTERRUPTION_LIMIT_ERROR))
@@ -1693,8 +1712,13 @@ class QueueService:
         if will_retry:
             payload["retry_delay"] = retry_delay
             payload["retry_at"] = retry_at.isoformat() if retry_at is not None else None
+        log_payload: "dict[str, Any]" = {**payload, "error": error_message, "error_type": type(exc).__name__}
         self._log_task_event(
-            log_message, updated, level=logging.WARNING if will_retry else logging.ERROR, payload=payload
+            log_message,
+            updated,
+            level=logging.WARNING if will_retry else logging.ERROR,
+            payload=log_payload,
+            exc_info=None if isinstance(exc, NonRetryableError) else exc,
         )
         try:
             await task_context.lifecycle("task.failed", message=error_message, payload=payload)
@@ -1861,7 +1885,10 @@ class QueueService:
             payload["retry_delay"] = retry_delay
             payload["retry_at"] = retry_at.isoformat() if retry_at is not None else None
         self._log_task_event(
-            "Queue task failed", updated, level=logging.WARNING if will_retry else logging.ERROR, payload=payload
+            "Queue task failed",
+            updated,
+            level=logging.WARNING if will_retry else logging.ERROR,
+            payload={**payload, "error": sanitized_error},
         )
         try:
             await self.get_event_publisher().publish(
@@ -2558,6 +2585,8 @@ class QueueService:
         """
         metadata = task_obj.metadata({"schedule": schedule_metadata})
         metadata.setdefault("log_success", self._config.log_success)
+        if self._config.retry_backoff is not None:
+            metadata.setdefault("retry_backoff", _coerce_retry_backoff(self._config.retry_backoff).as_metadata())
         _validate_task_timeout(task_obj.timeout)
         initial_execution = task_obj.execution_backend or execution_backend_name(self._config.execution_backend)
         self._prepare_cloud_tasks_routing(
@@ -2752,13 +2781,23 @@ class QueueService:
         self._log_task_event("Queue task completed", record, level=level)
 
     def _log_task_event(
-        self, message: "str", record: "QueuedTaskRecord", *, level: "int", payload: "Mapping[str, object] | None" = None
+        self,
+        message: "str",
+        record: "QueuedTaskRecord",
+        *,
+        level: "int",
+        payload: "Mapping[str, object] | None" = None,
+        exc_info: "BaseException | bool | None" = None,
     ) -> "None":
         if not self._logger.isEnabledFor(level):
             return
+        formatted_exc_info = (
+            (type(exc_info), exc_info, exc_info.__traceback__) if isinstance(exc_info, BaseException) else exc_info
+        )
         self._logger.log(
             level,
             message,
+            exc_info=formatted_exc_info,
             extra={
                 "queue_task_id": str(record.id),
                 "queue_task_name": record.task_name,
@@ -2894,6 +2933,8 @@ def _task_metadata(
     log_level: "str | None",
     log_success: "bool | None",
     requeue_on_stale: "bool | None",
+    retry_backoff: "float | RetryBackoff | None",
+    default_retry_backoff: "float | RetryBackoff | None",
     timeout: "float | None",
 ) -> "dict[str, Any]":
     effective_metadata = task_obj.metadata(metadata)
@@ -2906,6 +2947,10 @@ def _task_metadata(
     ):
         if value is not None:
             effective_metadata[key] = value
+    if retry_backoff is not None:
+        effective_metadata["retry_backoff"] = _coerce_retry_backoff(retry_backoff).as_metadata()
+    elif default_retry_backoff is not None:
+        effective_metadata.setdefault("retry_backoff", _coerce_retry_backoff(default_retry_backoff).as_metadata())
     _validate_task_timeout(effective_metadata.get("timeout"))
     return effective_metadata
 

@@ -2,6 +2,25 @@
 
 Notable changes to Litestar Queues are recorded here. Entries focus on user-visible behavior, public API changes, and operational fixes.
 
+## 0.21.0 - 2026-12-28
+
+**Added:**
+
+- `QueueMaintenanceConfig.on_maintenance_complete` (`MaintenanceCompleteHandler`, exported from the package root and forwarded by `QueueMaintenanceConfig.from_cloud_tasks`) runs a sync or async `(summary, request)` hook after every HTTP maintenance sweep, including `"already_running"` passes, while logging hook exceptions without changing the HTTP response ([#252](https://github.com/cofin/litestar-queues/issues/252)). See [Bounded Queue Maintenance](execution/maintenance.md).
+- `QueueConfig.retry_backoff` sets a default retry delay policy applied whenever `@task`, `Task.using()`, and `QueueService.enqueue()` (including `enqueue_many` and recurring schedules) omit `retry_backoff` ([#255](https://github.com/cofin/litestar-queues/issues/255)). Per-call `retry_backoff` overrides `@task` and `Task.using()`, which override `QueueConfig.retry_backoff`, and `retry_backoff=0` opts out at any level. See [Failures, Retries & Cancellation](learn/failures-and-cancellation.md).
+- Dual Litestar 2.25+ and Litestar 3 dependency injection support in `QueueConfig` and `QueuePlugin` (related to [#197](https://github.com/cofin/litestar-queues/issues/197)). When `litestar.di.Provider` is available, `QueuePlugin.on_app_init` registers app-scoped named and typed `Provider` bindings for `QueueService` and `QueueEventProducer` (skipping typed aliases when multiple `QueuePlugin` instances are mounted and preserving user overrides), while continuing to register `Provide` bindings on Litestar 2.
+
+**Changed:**
+
+- Update locked dependencies and pre-commit hooks, including `sqlspec` 0.77.1, `croniter` 8.0.1, `ruff` 0.17.8, `zensical` 0.1.7, `uvicorn` 0.58.0, `mssql-python` 1.20.0, and `opentelemetry-api` / `opentelemetry-sdk` 1.46.2.
+
+**Fixed:**
+
+- Attach `exc_info` (except for `NonRetryableError`) and include sanitized `error` and `error_type` fields in `QueueService` failure log payloads without altering the `task.failed` event payload shape ([#251](https://github.com/cofin/litestar-queues/issues/251)). Reconciled and interruption-budget failure logs also include the persisted error string. See [Failures, Retries & Cancellation](learn/failures-and-cancellation.md).
+- Honor `WorkerConfig.heartbeat_miss_threshold` and `HeartbeatTouchResult.missed_task_ids` across both the async and threaded heartbeat loops in `consume_one` ([#253](https://github.com/cofin/litestar-queues/issues/253)). Consecutive misses reset on a confirmed touch, and rows absent from both `touched_task_ids` and `missed_task_ids` leave the miss counter and pending `beat()` detail intact for the next tick.
+- Catch and log `null_heartbeats` exceptions in `consume_one` teardown instead of masking the task exit code or `asyncio.CancelledError` ([#254](https://github.com/cofin/litestar-queues/issues/254)).
+- Sort batched heartbeat touches by `task_id` across `WorkerHeartbeatManager` and `SQLSpecQueueBackend`, and update `PostgresQueueStore.bulk_touch_heartbeats` to lock eligible rows with `ORDER BY id ASC FOR NO KEY UPDATE SKIP LOCKED` followed by a non-locking ownership check for omitted rows ([#256](https://github.com/cofin/litestar-queues/issues/256)). Rows temporarily locked by another transaction are omitted from both `touched_task_ids` and `missed_task_ids` instead of blocking the heartbeat pool or triggering false claim loss. See [SQLSpec Backend](backends/sqlspec.md).
+
 ## 0.20.0 - 2026-12-23
 
 **Changed:**

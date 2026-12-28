@@ -122,6 +122,7 @@ _ENQUEUE_OPTION_NAMES = frozenset({
     "queue",
     "requeue_on_stale",
     "retries",
+    "retry_backoff",
     "run_after",
     "scheduled_at",
     "timeout",
@@ -623,11 +624,7 @@ class Task(Generic[P, T_co]):
         self._queue = queue
         self._priority = priority
         self._retries = retries
-        self._retry_backoff = (
-            retry_backoff
-            if retry_backoff is None or isinstance(retry_backoff, RetryBackoff)
-            else RetryBackoff(initial_delay=retry_backoff)
-        )
+        self._retry_backoff = _coerce_retry_backoff(retry_backoff)
         self._timeout = timeout
         self._execution_backend = execution_backend
         self._execution_profile = execution_profile
@@ -1436,6 +1433,20 @@ def _derive_task_name(func: "object") -> "str":
     if isinstance(name, str) and name:
         return name
     return type(target).__name__
+
+
+@overload
+def _coerce_retry_backoff(value: "None") -> "None": ...
+
+
+@overload
+def _coerce_retry_backoff(value: "float | RetryBackoff") -> "RetryBackoff": ...
+
+
+def _coerce_retry_backoff(value: "float | RetryBackoff | None") -> "RetryBackoff | None":
+    if value is None or isinstance(value, RetryBackoff):
+        return value
+    return RetryBackoff(initial_delay=value)
 
 
 def _coerce_interval(value: "float | timedelta | None") -> "timedelta | None":

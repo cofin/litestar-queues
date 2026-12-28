@@ -9,17 +9,24 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequenc
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, cast, get_args, runtime_checkable
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal, Protocol, cast, get_args, runtime_checkable
 
 from litestar_queues.events.sinks import _call_optional_lifecycle, _raise_lifecycle_errors
 from litestar_queues.exceptions import QueueConfigurationError
 from litestar_queues.namespace import DEFAULT_NAMESPACE, QueueNamespace
-from litestar_queues.task import _is_finite_number, get_default_service, set_default_service
+from litestar_queues.task import (
+    RetryBackoff,
+    _coerce_retry_backoff,
+    _is_finite_number,
+    get_default_service,
+    set_default_service,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
     from types import TracebackType
 
+    from litestar.config.app import AppConfig
     from litestar.datastructures import State
 
     from litestar_queues.backends import BaseQueueBackend
@@ -671,6 +678,9 @@ class QueueConfig:
     stale_requeue_priority: "StaleRequeuePriority" = STALE_REQUEUE_PRIORITY
     """Priority applied to stale-recovered work; see `StaleRequeuePriority`."""
 
+    retry_backoff: "float | RetryBackoff | None" = None
+    """Default retry delay policy applied when a task or enqueue call omits ``retry_backoff``."""
+
     decode_arguments: "bool" = False
     """Whether task argument decoding is enabled when reading persisted arguments."""
 
@@ -710,6 +720,7 @@ class QueueConfig:
             self.worker = WorkerConfig(placement=self._default_worker_placement())
         self._validate_task_dependencies()
         self._validate_stale_requeue_priority()
+        self._validate_retry_backoff()
         self._validate_placement()
 
     def resolved_execution_backends(self) -> "dict[str, ExecutionBackendConfig]":
@@ -846,26 +857,133 @@ class QueueConfig:
         package's lazy-import boundary and charged applications for extras they
         never selected.
         """
-        from litestar.di import NamedDependency
+        import litestar.di as _litestar_di
+
+        from litestar_queues.events import QueueEventProducer
+        from litestar_queues.service import QueueService
+
+        namespace: "dict[str, Any]" = {"QueueEventProducer": QueueEventProducer, "QueueService": QueueService}
+        named_dependency = getattr(_litestar_di, "NamedDependency", None)
+        if named_dependency is not None:
+            namespace["NamedDependency"] = named_dependency
+        return namespace
+
+    @property
+    def dependencies(self) -> "dict[str, Any]":
+        """Dependency providers for Litestar's DI system."""
+        return self._build_named_dependencies(scope="handler")
+
+    def _register_plugin_dependencies(self, app_config: "AppConfig", *, register_typed: "bool") -> "None":
+        """Register Litestar 2 Provide or Litestar 3 Provider bindings on ``app_config``."""
+        configured_scopes = getattr(app_config, "dependency_scopes", None)
+        app_scope = "app" if configured_scopes is None or "app" in configured_scopes else "handler"
+        dependencies = cast("dict[Any, Any]", app_config.dependencies)
+        dependencies.update(self._build_named_dependencies(scope=app_scope))
+        if register_typed:
+            for target_type, provider in self._build_v3_type_dependencies(scope=app_scope).items():
+                dependencies.setdefault(target_type, provider)
+
+    def _build_named_dependencies(self, *, scope: "str") -> "dict[str, Any]":
+        import litestar.di as _litestar_di
+
+        service_key = cast("str", self.service_dependency_key)
+        events_key = cast("str", self.events_dependency_key)
+        provider_cls: "Any" = getattr(_litestar_di, "Provider", None)
+        if provider_cls is None:
+            provide_cls = _litestar_di.Provide
+            return {
+                service_key: provide_cls(self.provide_service_dependency),
+                events_key: provide_cls(self.provide_event_producer_dependency),
+            }
+        from litestar.datastructures import State
+
+        return {
+            service_key: provider_cls(
+                self._build_service_sync_provider(State),
+                key=service_key,
+                kind="named",
+                scope=scope,
+                sync_to_thread=False,
+            ),
+            events_key: provider_cls(
+                self._build_event_producer_sync_provider(State),
+                key=events_key,
+                kind="named",
+                scope=scope,
+                sync_to_thread=False,
+            ),
+        }
+
+    def _build_v3_type_dependencies(self, *, scope: "str") -> "dict[Any, Any]":
+        import litestar.di as _litestar_di
+
+        provider_cls: "Any" = getattr(_litestar_di, "Provider", None)
+        dependency_fn: "Any" = getattr(_litestar_di, "Dependency", None)
+        if provider_cls is None or dependency_fn is None:
+            return {}
 
         from litestar_queues.events import QueueEventProducer
         from litestar_queues.service import QueueService
 
         return {
-            "NamedDependency": NamedDependency,
-            "QueueEventProducer": QueueEventProducer,
-            "QueueService": QueueService,
+            QueueService: _build_v3_type_alias_provider(
+                provider_cls,
+                dependency_fn,
+                named_key=cast("str", self.service_dependency_key),
+                target_type=QueueService,
+                scope=scope,
+            ),
+            QueueEventProducer: _build_v3_type_alias_provider(
+                provider_cls,
+                dependency_fn,
+                named_key=cast("str", self.events_dependency_key),
+                target_type=QueueEventProducer,
+                scope=scope,
+            ),
         }
 
-    @property
-    def dependencies(self) -> "dict[str, Any]":
-        """Dependency providers for Litestar's DI system."""
-        from litestar.di import Provide
+    def _build_service_sync_provider(self, state_cls: "type[State]") -> "Callable[[State], QueueService]":
+        from litestar_queues.service import QueueService
 
-        return {
-            cast("str", self.service_dependency_key): Provide(self.provide_service_dependency),
-            cast("str", self.events_dependency_key): Provide(self.provide_event_producer_dependency),
-        }
+        config = self
+
+        def provide_service(state: "State") -> "Any":
+            return config.get_service(state)
+
+        provide_service.__signature__ = inspect.Signature(  # type: ignore[attr-defined]
+            parameters=[inspect.Parameter("state", inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=state_cls)],
+            return_annotation=QueueService,
+        )
+        provide_service.__annotations__ = {"state": state_cls, "return": QueueService}
+        return provide_service
+
+    def _build_event_producer_sync_provider(self, state_cls: "type[State]") -> "Callable[[State], QueueEventProducer]":
+        from litestar_queues.events import QueueEventProducer
+
+        config = self
+
+        def provide_event_producer(state: "State") -> "Any":
+            return config._resolve_event_producer(state)
+
+        provide_event_producer.__signature__ = inspect.Signature(  # type: ignore[attr-defined]
+            parameters=[inspect.Parameter("state", inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=state_cls)],
+            return_annotation=QueueEventProducer,
+        )
+        provide_event_producer.__annotations__ = {"state": state_cls, "return": QueueEventProducer}
+        return provide_event_producer
+
+    def _resolve_event_producer(self, state: "State") -> "QueueEventProducer":
+        from litestar_queues.events import QueueEventProducer
+
+        state_key = self.event_publisher_state_key
+        if state_key not in state:
+            msg = (
+                "Queue event publisher is not available in app state under "
+                f"{state_key!r}; ensure QueuePlugin startup has completed before "
+                "resolving queue events."
+            )
+            raise RuntimeError(msg)
+        return QueueEventProducer(state[state_key])
 
     @property
     def service_state_key(self) -> "str":
@@ -1029,17 +1147,7 @@ class QueueConfig:
 
     async def provide_event_producer_dependency(self, state: "State") -> "AsyncIterator[QueueEventProducer]":
         """Yield the application-scoped QueueEventProducer for Litestar dependency injection."""
-        from litestar_queues.events import QueueEventProducer
-
-        state_key = self.event_publisher_state_key
-        if state_key not in state:
-            msg = (
-                "Queue event publisher is not available in app state under "
-                f"{state_key!r}; ensure QueuePlugin startup has completed before "
-                "resolving queue events."
-            )
-            raise RuntimeError(msg)
-        yield QueueEventProducer(state[state_key])
+        yield self._resolve_event_producer(state)
 
     def _validate_task_modules(self) -> "None":
         raw_modules: "object" = self.task_modules
@@ -1120,3 +1228,35 @@ class QueueConfig:
                 f"or a callable mapping the old priority to the new one, not {policy!r}."
             )
             raise QueueConfigurationError(msg)
+
+    def _validate_retry_backoff(self) -> "None":
+        """Validate and normalize the default retry backoff policy.
+
+        Raises:
+            QueueConfigurationError: If ``retry_backoff`` is not a valid delay or ``RetryBackoff``.
+        """
+        if self.retry_backoff is None:
+            return
+        try:
+            self.retry_backoff = _coerce_retry_backoff(self.retry_backoff)
+        except (TypeError, ValueError) as exc:
+            msg = f"QueueConfig.retry_backoff is invalid: {exc}"
+            raise QueueConfigurationError(msg) from exc
+
+
+def _build_v3_type_alias_provider(
+    provider_cls: "Any", dependency_fn: "Any", *, named_key: "str", target_type: "type[Any]", scope: "str"
+) -> "Any":
+    """Create a Litestar 3 typed ``Provider`` delegating to an existing named dependency key."""
+    target_any: "Any" = target_type
+    value_annotation = Annotated[target_any, dependency_fn(key=named_key, kind="named")]
+
+    def provide_by_type(value: "Any") -> "Any":
+        return value
+
+    provide_by_type.__signature__ = inspect.Signature(  # type: ignore[attr-defined]
+        parameters=[inspect.Parameter("value", inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=value_annotation)],
+        return_annotation=target_type,
+    )
+    provide_by_type.__annotations__ = {"value": value_annotation, "return": target_type}
+    return provider_cls(provide_by_type, key=target_type, kind="type", scope=scope, sync_to_thread=False)

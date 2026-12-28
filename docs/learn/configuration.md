@@ -17,7 +17,7 @@
 
 When `worker` is omitted, `QueueConfig` chooses `"external"` for `"immediate"` and self-scheduling execution backends (`cloudtasks` and `cloudrun` when `schedules_on_enqueue` is enabled), `"asgi"` for `queue_backend="memory"`, and `"server"` otherwise. Passing `worker=WorkerConfig(...)` explicitly keeps all placement validation checks active.
 
-`task_modules` accepts any `Sequence[str]` (normalized to a `tuple`) and rejects bare `str` or `bytes` values. Set `decode_arguments=True` to opt in to converting stored JSON arguments into annotated task parameter types via `msgspec.convert(..., strict=False, str_keys=True)`.
+`task_modules` accepts any `Sequence[str]` (normalized to a `tuple`) and rejects bare `str` or `bytes` values. Set `decode_arguments=True` to opt in to converting stored JSON arguments into annotated task parameter types via `msgspec.convert(..., strict=False, str_keys=True)`. Set `retry_backoff` on `QueueConfig` (a non-negative delay in seconds or a [`RetryBackoff`](../reference/tasks-and-models.md#litestar_queues.task.RetryBackoff)) to apply a shared retry delay policy whenever `@task`, `Task.using()`, and `enqueue()` omit `retry_backoff`.
 
 ## Complete Production Configuration Example
 

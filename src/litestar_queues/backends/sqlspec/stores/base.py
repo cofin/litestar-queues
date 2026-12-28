@@ -112,6 +112,7 @@ class SQLSpecQueueStore:
     skip_explicit_begin: "ClassVar[bool]" = False
     skip_cleanup_rollback: "ClassVar[bool]" = False
     supports_bulk_touch_heartbeats: "ClassVar[bool]" = False
+    supports_bulk_touch_skip_locked: "ClassVar[bool]" = False
     auto_native_json_columns: "ClassVar[frozenset[str]]" = frozenset()
     bind_datetime_as_text: "ClassVar[bool]" = False
     bind_datetime_as_naive_utc: "ClassVar[bool]" = False
@@ -573,6 +574,15 @@ class SQLSpecQueueStore:
         ``running`` in the same transaction, preserving candidate order.
         """
         return self._select_all().where_in(self._col("id"), [self.serialize_id(task_id) for task_id in task_ids])
+
+    def select_heartbeat_ownership(self, task_ids: "Sequence[UUID | str]") -> "Select":
+        """Return a non-locking SELECT of id, status, and retry_count for omitted heartbeat rows."""
+        return (
+            sql
+            .select(self._select_column("id"), self._select_column("status"), self._select_column("retry_count"))
+            .from_(self.table_name)
+            .where_in(self._col("id"), [self.serialize_id(task_id) for task_id in task_ids])
+        )
 
     def list_pending(
         self, *, now: "DatetimeParam", limit: "int", queue: "str | None" = None, execution_backend: "str | None" = None

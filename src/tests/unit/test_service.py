@@ -18,6 +18,7 @@ from litestar_queues import (
     InMemoryQueueEventSink,
     QueueConfig,
     QueueService,
+    RetryBackoff,
     TaskExecutionContext,
     TaskListPage,
     WorkerConfig,
@@ -4438,3 +4439,219 @@ async def test_service_close_closes_lazily_registered_execution_backend() -> "No
     service._execution_backends["lazy"] = _LazyCloseBackend()
     await service.close()
     assert closed == ["lazy"]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        (lambda: RuntimeError("transient boom"), 2, (), True, "RuntimeError", logging.WARNING, "transient boom"),
+        (lambda: ValueError("terminal boom"), 0, (), True, "ValueError", logging.ERROR, "terminal boom"),
+        (lambda: KeyError("missing key"), 2, (KeyError,), True, "KeyError", logging.ERROR, "missing key"),
+        (lambda: NonRetryableError("expected stop"), 2, (), False, "NonRetryableError", logging.ERROR, "expected stop"),
+    ],
+)
+async def test_fail_record_logs_exc_info_and_error_details_without_changing_event_payload(
+    caplog: "pytest.LogCaptureFixture",
+    case: "tuple[Callable[[], Exception], int, tuple[type[Exception], ...], bool, str, int, str]",
+) -> "None":
+    exc_factory, retries, non_retryable, expect_exc_info, expected_error_type, expected_level, expected_text = case
+    clear_task_registry()
+    sink = InMemoryQueueEventSink()
+
+    @task("tasks.fail_logging", retries=retries, non_retryable=non_retryable)
+    async def failing_task() -> "None":
+        raise exc_factory()
+
+    config = QueueConfig(
+        worker=WorkerConfig(placement="external"),
+        queue_backend="memory",
+        execution_backend="local",
+        events=QueueEventsConfig(delivery=EventDeliveryConfig()),
+    )
+    async with QueueService(config, event_publisher=QueueEventPublisher(sink)) as service:
+        result = await service.enqueue(failing_task)
+        claimed = await service.get_queue_backend().claim_task(result.id)
+        assert claimed is not None
+        with caplog.at_level(logging.WARNING, logger=config.names.logger("service")):
+            await service.execute_record(claimed)
+
+    failed_logs = [record for record in caplog.records if record.getMessage() == "Queue task failed"]
+    assert len(failed_logs) == 1
+    log_record = failed_logs[0]
+    assert log_record.levelno == expected_level
+    if expect_exc_info:
+        assert isinstance(log_record.exc_info, tuple)
+        assert log_record.exc_info[0] is not None
+        assert log_record.exc_info[0].__name__ == expected_error_type
+    else:
+        assert log_record.exc_info is None
+
+    log_payload = cast("dict[str, Any]", cast("Any", log_record).queue_task_event_payload)
+    assert log_payload["error_type"] == expected_error_type
+    assert isinstance(log_payload["error"], str)
+    assert expected_text in log_payload["error"]
+
+    failed_event = next(event for event in sink.events if event.type == "task.failed")
+    assert "error" not in failed_event.payload
+    assert "error_type" not in failed_event.payload
+
+
+async def test_fail_record_logs_sanitized_error_and_reconcile_interrupt_logs_include_error(
+    caplog: "pytest.LogCaptureFixture",
+) -> "None":
+    clear_task_registry()
+
+    def sanitize_error(exc: "BaseException", record: "QueuedTaskRecord") -> "str":
+        return f"{record.task_name}:{type(exc).__name__}:sanitized"
+
+    @task("tasks.fail_log_sanitized", retries=0)
+    async def sanitized_task() -> "None":
+        msg = "super-secret-token"
+        raise RuntimeError(msg)
+
+    backend = InMemoryQueueBackend()
+    config = QueueConfig(
+        worker=WorkerConfig(placement="external"),
+        queue_backend="memory",
+        execution_backend="local",
+        error_sanitizer=sanitize_error,
+    )
+    async with QueueService(config, queue_backend=backend) as service:
+        result = await service.enqueue(sanitized_task)
+        claimed = await backend.claim_task(result.id)
+        assert claimed is not None
+        with caplog.at_level(logging.ERROR, logger=config.names.logger("service")):
+            await service.execute_record(claimed)
+
+        failed_logs = [record for record in caplog.records if record.getMessage() == "Queue task failed"]
+        assert len(failed_logs) == 1
+        log_payload = cast("dict[str, Any]", cast("Any", failed_logs[0]).queue_task_event_payload)
+        assert log_payload["error"] == "tasks.fail_log_sanitized:RuntimeError:sanitized"
+        assert "super-secret-token" not in str(log_payload)
+
+        caplog.clear()
+        reconcile_record = await backend.enqueue("tasks.reconcile_log_error", max_retries=0)
+        reconcile_claimed = await backend.claim_task(reconcile_record.id)
+        assert reconcile_claimed is not None
+        reconcile_claimed.execution_ref = "ext-reconcile-1"
+        with caplog.at_level(logging.ERROR, logger=config.names.logger("service")):
+            await service._reconcile_failed_task(
+                reconcile_claimed,
+                "external execution failed",
+                expected_status="running",
+                expected_execution_ref="ext-reconcile-1",
+            )
+        reconcile_logs = [record for record in caplog.records if record.getMessage() == "Queue task failed"]
+        assert len(reconcile_logs) == 1
+        reconcile_payload = cast("dict[str, Any]", cast("Any", reconcile_logs[0]).queue_task_event_payload)
+        assert reconcile_payload["error"] == "tasks.reconcile_log_error:RuntimeError:sanitized"
+
+        caplog.clear()
+        interrupt_record = await backend.enqueue("tasks.interrupt_log_error", max_retries=0)
+        interrupt_claimed = await backend.claim_task(interrupt_record.id)
+        assert interrupt_claimed is not None
+        assert await backend.assign_worker(
+            interrupt_claimed.id, worker_id="w-interrupt", expected_retry_count=interrupt_claimed.retry_count
+        )
+        with caplog.at_level(logging.ERROR, logger=config.names.logger("service")):
+            await service.interrupt_task(interrupt_claimed, worker_id="w-interrupt", max_interruptions=0)
+        interrupt_logs = [
+            record
+            for record in caplog.records
+            if record.getMessage() == "Queue task exceeded its shutdown interruption budget"
+        ]
+        assert len(interrupt_logs) == 1
+        interrupt_payload = cast("dict[str, Any]", cast("Any", interrupt_logs[0]).queue_task_event_payload)
+        assert interrupt_payload["error"] == "Interrupted during shutdown"
+
+
+@pytest.mark.parametrize("invalid_backoff", [-1.0, True, float("nan"), float("inf"), "fast"])
+def test_queue_config_rejects_invalid_retry_backoff(invalid_backoff: "Any") -> "None":
+    with pytest.raises(QueueConfigurationError, match="retry_backoff"):
+        QueueConfig(retry_backoff=invalid_backoff)
+
+
+@pytest.mark.parametrize(
+    ("config_backoff", "task_backoff", "using_backoff", "call_backoff", "expected_delay"),
+    [
+        (RetryBackoff(initial_delay=4.0, multiplier=2.0, max_delay=30.0), None, None, None, 4.0),
+        (5.0, None, None, None, 5.0),
+        (RetryBackoff(initial_delay=4.0), RetryBackoff(initial_delay=1.5), None, None, 1.5),
+        (RetryBackoff(initial_delay=4.0), 0.0, None, None, 0.0),
+        (RetryBackoff(initial_delay=4.0), RetryBackoff(initial_delay=1.5), 7.0, None, 7.0),
+        (RetryBackoff(initial_delay=4.0), RetryBackoff(initial_delay=1.5), 0.0, None, 0.0),
+        (RetryBackoff(initial_delay=4.0), RetryBackoff(initial_delay=1.5), 7.0, 2.5, 2.5),
+        (RetryBackoff(initial_delay=4.0), RetryBackoff(initial_delay=1.5), 7.0, 0.0, 0.0),
+    ],
+)
+async def test_queue_config_retry_backoff_precedence(
+    config_backoff: "float | RetryBackoff | None",
+    task_backoff: "float | RetryBackoff | None",
+    using_backoff: "float | RetryBackoff | None",
+    call_backoff: "float | RetryBackoff | None",
+    expected_delay: "float",
+) -> "None":
+    clear_task_registry()
+    sink = InMemoryQueueEventSink()
+
+    @task("tasks.config_backoff_precedence", retries=2, retry_backoff=task_backoff)
+    async def precedence_task() -> "None":
+        msg = "retry me"
+        raise RuntimeError(msg)
+
+    target = precedence_task.using(retry_backoff=using_backoff) if using_backoff is not None else precedence_task
+    config = QueueConfig(
+        worker=WorkerConfig(placement="external"),
+        queue_backend="memory",
+        retry_backoff=config_backoff,
+        events=QueueEventsConfig(delivery=EventDeliveryConfig()),
+    )
+    async with QueueService(config, event_publisher=QueueEventPublisher(sink)) as service:
+        result = await service.enqueue(target, retry_backoff=call_backoff)
+        claimed = await service.get_queue_backend().claim_task(result.id)
+        assert claimed is not None
+        updated = await service.execute_record(claimed)
+
+    failed_event = next(event for event in sink.events if event.type == "task.failed")
+    assert failed_event.payload["retry_delay"] == expected_delay
+    assert updated.status == ("pending" if expected_delay == 0.0 else "scheduled")
+
+
+async def test_queue_config_retry_backoff_applies_to_named_enqueue_many_and_schedules() -> "None":
+    clear_task_registry()
+    default_backoff = RetryBackoff(initial_delay=3.0, multiplier=2.0, max_delay=30.0)
+
+    @task("tasks.named_backoff_default", retries=1)
+    async def named_default() -> "None":
+        return None
+
+    @task("tasks.schedule_backoff_default", interval=60, retries=1)
+    async def schedule_default() -> "None":
+        return None
+
+    @task("tasks.schedule_backoff_zero", interval=60, retries=1, retry_backoff=0)
+    async def schedule_zero() -> "None":
+        return None
+
+    config = QueueConfig(
+        worker=WorkerConfig(placement="external"), queue_backend="memory", retry_backoff=default_backoff
+    )
+    async with QueueService(config) as service:
+        by_name = await service.enqueue("tasks.named_backoff_default")
+        by_name_override = await service.enqueue("tasks.named_backoff_default", retry_backoff=9.0)
+        bulk = await service.enqueue_many([TaskRequest(task_name="tasks.named_backoff_default")])
+        scheduled = await service.initialize_schedules()
+
+    assert by_name.record is not None
+    assert by_name.record.metadata["retry_backoff"] == default_backoff.as_metadata()
+    assert by_name_override.record is not None
+    assert by_name_override.record.metadata["retry_backoff"] == RetryBackoff(initial_delay=9.0).as_metadata()
+    assert bulk[0].metadata["retry_backoff"] == default_backoff.as_metadata()
+    scheduled_by_name = {record.task_name: record for record in scheduled}
+    assert (
+        scheduled_by_name["tasks.schedule_backoff_default"].metadata["retry_backoff"] == default_backoff.as_metadata()
+    )
+    assert (
+        scheduled_by_name["tasks.schedule_backoff_zero"].metadata["retry_backoff"]
+        == RetryBackoff(initial_delay=0.0).as_metadata()
+    )

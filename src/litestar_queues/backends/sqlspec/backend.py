@@ -1677,12 +1677,13 @@ class SQLSpecQueueBackend(BaseQueueBackend):
         *,
         sqlspec_config: "SQLSpecConfig | None" = None,
     ) -> "HeartbeatTouchResult":
+        ordered_touches = sorted(touches, key=lambda touch: touch.task_id)
         async with _transaction(driver):
-            bulk_result = await self._touch_heartbeats_bulk(driver, store, touches)
+            bulk_result = await self._touch_heartbeats_bulk(driver, store, ordered_touches)
             return (
                 bulk_result
                 if bulk_result is not None
-                else await self._touch_heartbeats_loop(driver, store, touches, sqlspec_config=sqlspec_config)
+                else await self._touch_heartbeats_loop(driver, store, ordered_touches, sqlspec_config=sqlspec_config)
             )
 
     def _run_touch_heartbeats_sync(
@@ -1693,6 +1694,7 @@ class SQLSpecQueueBackend(BaseQueueBackend):
         *,
         sqlspec_config: "SQLSpecConfig",
     ) -> "HeartbeatTouchResult":
+        ordered_touches = sorted(touches, key=lambda touch: touch.task_id)
         if _adapter_name(sqlspec_config) == "adbc" and store.data_dictionary_dialect == "sqlite":
             timeout = driver.select_one_or_none("PRAGMA busy_timeout")
             if timeout is None or int(timeout["timeout"]) <= 0:
@@ -1702,11 +1704,11 @@ class SQLSpecQueueBackend(BaseQueueBackend):
             if callable(begin):
                 begin()
         try:
-            bulk_result = self._touch_heartbeats_bulk_sync(driver, store, touches)
+            bulk_result = self._touch_heartbeats_bulk_sync(driver, store, ordered_touches)
             result = (
                 bulk_result
                 if bulk_result is not None
-                else self._touch_heartbeats_loop_sync(driver, store, touches, sqlspec_config=sqlspec_config)
+                else self._touch_heartbeats_loop_sync(driver, store, ordered_touches, sqlspec_config=sqlspec_config)
             )
             driver.commit()
         except Exception:
@@ -1718,15 +1720,16 @@ class SQLSpecQueueBackend(BaseQueueBackend):
 
     def _prepare_bulk_touch_heartbeats(
         self, store: "SQLSpecQueueStore", touches: "Sequence[HeartbeatTouch]"
-    ) -> "tuple[list[UUID], Any] | None":
+    ) -> "tuple[list[HeartbeatTouch], Any] | None":
         if not getattr(type(store), "supports_bulk_touch_heartbeats", False):
             return None
-        task_ids = [touch.task_id for touch in touches]
+        ordered_touches = sorted(touches, key=lambda touch: touch.task_id)
+        task_ids = [touch.task_id for touch in ordered_touches]
         if len(set(task_ids)) != len(task_ids):
             return None
 
         bulk_touches: "list[dict[str, Any]]" = []
-        for touch in touches:
+        for touch in ordered_touches:
             metadata_json = None
             if touch.metadata_patch:
                 metadata_json = store.serialize_json("metadata_json", touch.metadata_patch)
@@ -1741,7 +1744,7 @@ class SQLSpecQueueBackend(BaseQueueBackend):
         )
         if statement is None:
             return None
-        return task_ids, statement
+        return ordered_touches, statement
 
     def _build_single_touch_statement(
         self, store: "SQLSpecQueueStore", touch: "HeartbeatTouch", row: "dict[str, Any] | None"
@@ -1791,9 +1794,25 @@ class SQLSpecQueueBackend(BaseQueueBackend):
         prepared = self._prepare_bulk_touch_heartbeats(store, touches)
         if prepared is None:
             return None
-        task_ids, statement = prepared
+        ordered_touches, statement = prepared
         touched_rows = await driver.select(statement.sql, statement.parameters)
-        return _bulk_touch_result_from_rows(task_ids, cast("list[dict[str, Any]]", touched_rows))
+        touched_task_ids = {UUID(str(row["id"])) for row in cast("list[dict[str, Any]]", touched_rows)}
+        omitted = [touch for touch in ordered_touches if touch.task_id not in touched_task_ids]
+        if not omitted:
+            return HeartbeatTouchResult(touched_task_ids=touched_task_ids)
+        if not getattr(type(store), "supports_bulk_touch_skip_locked", False):
+            return HeartbeatTouchResult(
+                touched_task_ids=touched_task_ids, missed_task_ids={touch.task_id for touch in omitted}
+            )
+        ownership_rows: "list[dict[str, Any]]" = []
+        omitted_ids = [touch.task_id for touch in omitted]
+        for start in range(0, len(omitted_ids), _QUERY_CHUNK_SIZE):
+            ownership_rows.extend(
+                await self._select_rows(
+                    driver, store.select_heartbeat_ownership(omitted_ids[start : start + _QUERY_CHUNK_SIZE])
+                )
+            )
+        return _classify_omitted_bulk_touches(touched_task_ids, omitted, ownership_rows)
 
     def _touch_heartbeats_bulk_sync(
         self, driver: "Any", store: "SQLSpecQueueStore", touches: "Sequence[HeartbeatTouch]"
@@ -1801,9 +1820,26 @@ class SQLSpecQueueBackend(BaseQueueBackend):
         prepared = self._prepare_bulk_touch_heartbeats(store, touches)
         if prepared is None:
             return None
-        task_ids, statement = prepared
+        ordered_touches, statement = prepared
         touched_rows = cast("list[dict[str, Any]]", driver.select(statement.sql, statement.parameters))
-        return _bulk_touch_result_from_rows(task_ids, touched_rows)
+        touched_task_ids = {UUID(str(row["id"])) for row in touched_rows}
+        omitted = [touch for touch in ordered_touches if touch.task_id not in touched_task_ids]
+        if not omitted:
+            return HeartbeatTouchResult(touched_task_ids=touched_task_ids)
+        if not getattr(type(store), "supports_bulk_touch_skip_locked", False):
+            return HeartbeatTouchResult(
+                touched_task_ids=touched_task_ids, missed_task_ids={touch.task_id for touch in omitted}
+            )
+        ownership_rows: "list[dict[str, Any]]" = []
+        omitted_ids = [touch.task_id for touch in omitted]
+        for start in range(0, len(omitted_ids), _QUERY_CHUNK_SIZE):
+            ownership_rows.extend(
+                cast(
+                    "list[dict[str, Any]]",
+                    driver.select(store.select_heartbeat_ownership(omitted_ids[start : start + _QUERY_CHUNK_SIZE])),
+                )
+            )
+        return _classify_omitted_bulk_touches(touched_task_ids, omitted, ownership_rows)
 
     async def _touch_heartbeats_loop(
         self,
@@ -3506,11 +3542,23 @@ class SQLSpecQueueBackend(BaseQueueBackend):
         )
 
 
-def _bulk_touch_result_from_rows(
-    task_ids: "Sequence[UUID]", touched_rows: "Sequence[Mapping[str, Any]]"
+def _classify_omitted_bulk_touches(
+    touched_task_ids: "set[UUID]",
+    omitted_touches: "Sequence[HeartbeatTouch]",
+    ownership_rows: "Sequence[Mapping[str, Any]]",
 ) -> "HeartbeatTouchResult":
-    touched_task_ids = {UUID(str(row["id"])) for row in touched_rows}
-    return HeartbeatTouchResult(touched_task_ids=touched_task_ids, missed_task_ids=set(task_ids) - touched_task_ids)
+    ownership_by_id = {UUID(str(row["id"])): row for row in ownership_rows}
+    missed_task_ids: "set[UUID]" = set()
+    for touch in omitted_touches:
+        row = ownership_by_id.get(touch.task_id)
+        still_owned = (
+            row is not None
+            and str(row["status"]) == "running"
+            and (touch.expected_retry_count is None or int(row["retry_count"]) == touch.expected_retry_count)
+        )
+        if not still_owned:
+            missed_task_ids.add(touch.task_id)
+    return HeartbeatTouchResult(touched_task_ids=touched_task_ids, missed_task_ids=missed_task_ids)
 
 
 def _select_task_sync(driver: "Any", store: "SQLSpecQueueStore", task_id: "UUID") -> "dict[str, Any] | None":

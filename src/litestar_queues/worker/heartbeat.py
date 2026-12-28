@@ -263,7 +263,7 @@ class WorkerHeartbeatManager:
                     expected_retry_count=registration.expected_retry_count,
                     metadata_patch={"progress_detail": detail} if (detail := self._beats.get(task_id)) else None,
                 )
-                for task_id, registration in self._registrations.items()
+                for task_id, registration in sorted(self._registrations.items(), key=lambda item: item[0])
             ]
 
     def _record_flush_metrics(self, started_at: "float", result: "HeartbeatTouchResult") -> "dict[str, str]":

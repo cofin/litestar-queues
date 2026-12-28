@@ -1,5 +1,8 @@
 """App factory used by the scheduler-health missing-canary test."""
 
+import inspect
+from typing import Any
+
 from litestar import Litestar
 
 from litestar_queues import QueueConfig, QueuePlugin, WorkerConfig
@@ -15,7 +18,10 @@ def create_app() -> "Litestar":
             scheduler_canary_task="not.a.registered.task",
         )
     )
-    return Litestar(plugins=[plugin], logging_config=None)
+    app_kwargs: "dict[str, Any]" = (
+        {"logging_config": None} if "logging_config" in inspect.signature(Litestar.__init__).parameters else {}
+    )
+    return Litestar(plugins=[plugin], **app_kwargs)
 
 
 app = create_app()

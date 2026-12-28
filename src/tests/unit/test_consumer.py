@@ -318,7 +318,7 @@ async def test_consume_one_returns_claim_lost_when_heartbeat_loses_ownership() -
     assert stored is not None
     assert stored.status == "pending"
     assert stored.retry_count == 1
-    assert len(queue_backend.touch_calls) == 1
+    assert len(queue_backend.touch_calls) == 2
     assert queue_backend.touch_calls[0][0].task_id == result.id
     assert queue_backend.touch_calls[0][0].expected_retry_count == 0
 
@@ -1189,7 +1189,7 @@ async def test_consumer_heartbeat_loop_logs_and_continues_after_transient_error(
             )
 
     assert lost is True
-    assert attempts == 2
+    assert attempts == 3
     assert sink.peek_detail() == "still-here"
     assert "Consumer heartbeat touch failed" in caplog.text
 
@@ -1741,3 +1741,212 @@ async def test_consume_one_does_not_wait_on_ineligible_reservation_states(
     assert exit_code == TaskExitCode.CLAIM_LOST
     assert sleep_calls == []
     assert len([event for event in sink.events if event.type == "task.claim_lost"]) == 1
+
+
+class _ScriptedHeartbeatBackend(InMemoryQueueBackend):
+    """Queue backend returning scripted HeartbeatTouchResult sequences for async and threaded paths."""
+
+    __slots__ = ("_results", "touch_calls")
+
+    def __init__(self, results: "Sequence[HeartbeatTouchResult]") -> "None":
+        super().__init__()
+        self._results = list(results)
+        self.touch_calls: "list[tuple[HeartbeatTouch, ...]]" = []
+
+    def _next_result(self, touches: "Sequence[HeartbeatTouch]") -> "HeartbeatTouchResult":
+        self.touch_calls.append(tuple(touches))
+        if self._results:
+            return self._results.pop(0)
+        return HeartbeatTouchResult(touched_task_ids={touch.task_id for touch in touches})
+
+    async def touch_heartbeats(self, touches: "Sequence[HeartbeatTouch]") -> "HeartbeatTouchResult":
+        return self._next_result(touches)
+
+    def open_threaded_heartbeater(self) -> "Any":
+        backend = self
+
+        class _Heartbeater:
+            def touch_heartbeats(self, touches: "Sequence[HeartbeatTouch]") -> "HeartbeatTouchResult":
+                return backend._next_result(touches)
+
+            def close(self) -> "None":
+                return None
+
+        return _Heartbeater()
+
+
+@pytest.mark.parametrize("threaded", [False, True])
+@pytest.mark.parametrize("miss_threshold", [1, 2, 3])
+async def test_consume_one_honors_heartbeat_miss_threshold(threaded: "bool", miss_threshold: "int") -> "None":
+    """consume_one triggers claim loss only after heartbeat_miss_threshold consecutive misses."""
+    release = asyncio.Event()
+
+    @task("tasks.consumer_miss_threshold")
+    async def wait_forever() -> "str":
+        await release.wait()
+        return "too late"
+
+    class _CountingMissBackend(_ScriptedHeartbeatBackend):
+        async def touch_heartbeats(self, touches: "Sequence[HeartbeatTouch]") -> "HeartbeatTouchResult":
+            self.touch_calls.append(tuple(touches))
+            return HeartbeatTouchResult(missed_task_ids={touch.task_id for touch in touches})
+
+        def open_threaded_heartbeater(self) -> "Any":
+            backend = self
+
+            class _Heartbeater:
+                def touch_heartbeats(self, touches: "Sequence[HeartbeatTouch]") -> "HeartbeatTouchResult":
+                    backend.touch_calls.append(tuple(touches))
+                    return HeartbeatTouchResult(missed_task_ids={touch.task_id for touch in touches})
+
+                def close(self) -> "None":
+                    return None
+
+            return _Heartbeater()
+
+    backend = _CountingMissBackend([])
+    async with QueueService(
+        QueueConfig(
+            queue_backend="memory",
+            execution_backend="cloudrun",
+            worker=WorkerConfig(
+                placement="external",
+                heartbeat_interval=0.01,
+                heartbeat_miss_threshold=miss_threshold,
+                threaded_heartbeat=threaded,
+            ),
+        ),
+        queue_backend=backend,
+    ) as service:
+        result = await service.enqueue(wait_forever.using(execution_backend="cloudrun"))
+        try:
+            exit_code = await asyncio.wait_for(consume_one(service, result.id), timeout=2.0)
+        finally:
+            release.set()
+
+    assert exit_code == TaskExitCode.CLAIM_LOST
+    assert len(backend.touch_calls) == miss_threshold
+
+
+@pytest.mark.parametrize("threaded", [False, True])
+@pytest.mark.parametrize("scenario", ["miss_then_touch_resets", "skipped_locked_rows"])
+async def test_consume_one_handles_miss_reset_and_skipped_locked_heartbeats(
+    threaded: "bool", scenario: "str"
+) -> "None":
+    """A touch resets consecutive misses, and skipped locked rows retain beat detail without claim loss."""
+    from litestar_queues import beat
+
+    release = asyncio.Event()
+    beat_recorded = asyncio.Event()
+
+    @task("tasks.consumer_heartbeat_semantics")
+    async def work() -> "str":
+        beat("checkpoint-1")
+        beat_recorded.set()
+        await release.wait()
+        return "done"
+
+    backend_holder: "dict[str, Any]" = {}
+
+    class _ObservedScriptBackend(_ScriptedHeartbeatBackend):
+        def _next_result(self, touches: "Sequence[HeartbeatTouch]") -> "HeartbeatTouchResult":
+            result = super()._next_result(touches)
+            if len(self.touch_calls) >= 5:
+                loop = backend_holder["loop"]
+                loop.call_soon_threadsafe(release.set)
+            return result
+
+    backend = _ObservedScriptBackend([])
+    async with QueueService(
+        QueueConfig(
+            queue_backend="memory",
+            execution_backend="cloudrun",
+            worker=WorkerConfig(
+                placement="external", heartbeat_interval=0.01, heartbeat_miss_threshold=2, threaded_heartbeat=threaded
+            ),
+        ),
+        queue_backend=backend,
+    ) as service:
+        backend_holder["loop"] = asyncio.get_running_loop()
+        result = await service.enqueue(work.using(execution_backend="cloudrun"))
+        if scenario == "miss_then_touch_resets":
+            backend._results.extend([
+                HeartbeatTouchResult(missed_task_ids={result.id}),
+                HeartbeatTouchResult(touched_task_ids={result.id}),
+                HeartbeatTouchResult(missed_task_ids={result.id}),
+                HeartbeatTouchResult(touched_task_ids={result.id}),
+                HeartbeatTouchResult(touched_task_ids={result.id}),
+            ])
+        else:
+            backend._results.extend([
+                HeartbeatTouchResult(),
+                HeartbeatTouchResult(),
+                HeartbeatTouchResult(),
+                HeartbeatTouchResult(touched_task_ids={result.id}),
+                HeartbeatTouchResult(touched_task_ids={result.id}),
+            ])
+        exit_code = await asyncio.wait_for(consume_one(service, result.id), timeout=2.0)
+
+    assert exit_code == TaskExitCode.SUCCESS
+    assert len(backend.touch_calls) >= 5
+    if scenario == "skipped_locked_rows":
+        assert backend.touch_calls[2][0].metadata_patch == {"progress_detail": "checkpoint-1"}
+        assert backend.touch_calls[3][0].metadata_patch == {"progress_detail": "checkpoint-1"}
+        assert backend.touch_calls[4][0].metadata_patch is None
+
+
+@pytest.mark.parametrize("threaded", [False, True])
+@pytest.mark.parametrize("outcome", ["success", "failure", "cancelled"])
+async def test_consume_one_guards_null_heartbeats_failure_in_teardown(
+    threaded: "bool", outcome: "str", caplog: "pytest.LogCaptureFixture"
+) -> "None":
+    """null_heartbeats exceptions in teardown log a warning and preserve the primary outcome."""
+    started = asyncio.Event()
+
+    @task("tasks.consumer_null_heartbeat_guard")
+    async def guarded_task() -> "str":
+        started.set()
+        if outcome == "failure":
+            msg = "primary failure"
+            raise RuntimeError(msg)
+        if outcome == "cancelled":
+            await asyncio.sleep(10)
+        return "ok"
+
+    class _FailingNullHeartbeatBackend(InMemoryQueueBackend):
+        async def null_heartbeats(
+            self, task_ids: "Sequence[UUID]", *, expected_retry_count: "int | None" = None
+        ) -> "None":
+            del task_ids, expected_retry_count
+            msg = "db connection dropped"
+            raise RuntimeError(msg)
+
+    backend = _FailingNullHeartbeatBackend()
+    config = QueueConfig(
+        queue_backend="memory",
+        execution_backend="cloudrun",
+        worker=WorkerConfig(placement="external", heartbeat_interval=0.05, threaded_heartbeat=threaded),
+    )
+    async with QueueService(config, queue_backend=backend) as service:
+        result = await service.enqueue(guarded_task.using(execution_backend="cloudrun"))
+        with caplog.at_level(logging.WARNING, logger=config.names.logger("consumer")):
+            if outcome == "cancelled":
+                runner = asyncio.create_task(consume_one(service, result.id))
+                await asyncio.wait_for(started.wait(), timeout=1.0)
+                runner.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await runner
+            else:
+                exit_code = await consume_one(service, result.id)
+                expected_exit = TaskExitCode.SUCCESS if outcome == "success" else TaskExitCode.FAILURE
+                assert exit_code == expected_exit
+
+    warnings = [
+        record
+        for record in caplog.records
+        if "Clearing heartbeat during consumer teardown failed" in record.getMessage()
+    ]
+    assert len(warnings) == 1
+    assert isinstance(warnings[0].exc_info, tuple)
+    assert warnings[0].exc_info[0] is RuntimeError
+    assert getattr(warnings[0], "queue_task_id", None) == str(result.id)
