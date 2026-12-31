@@ -447,8 +447,6 @@ async def _delivery_outcome(service: "QueueService", task_id: "UUID", exit_code:
     Returns:
         One of the fixed delivery outcomes.
     """
-    if exit_code is TaskExitCode.CLAIM_LOST:
-        return _OUTCOME_DUPLICATE
     if exit_code is not TaskExitCode.FAILURE:
         return _OUTCOME_ACKNOWLEDGED
     record = await service.get_task(task_id)

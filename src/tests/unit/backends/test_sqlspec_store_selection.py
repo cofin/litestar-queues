@@ -2118,3 +2118,54 @@ def test_postgres_bulk_touch_heartbeats_uses_sorted_for_no_key_update_skip_locke
     assert classified.missed_task_ids == {superseded_id, completed_id, missing_id}
     assert high_id not in classified.touched_task_ids
     assert high_id not in classified.missed_task_ids
+
+
+@pytest.mark.parametrize(
+    ("adapter", "dialect"), [("aiosqlite", "sqlite"), ("asyncpg", "postgres"), ("pymssql", "tsql")]
+)
+def test_store_drop_statements_include_dispatch_repair_index(adapter: "str", dialect: "str") -> "None":
+    store = create_queue_store(
+        _fake_config(adapter, is_async=(adapter != "pymssql"), dialect=dialect), manage_schema=True
+    )
+    dropped = "\n".join(store.drop_statements())
+    assert "dispatch_repair" in dropped
+
+
+def test_complete_returning_sql_only_fences_running_when_guarded() -> "None":
+    store = create_queue_store(_fake_config("asyncpg", dialect="postgres"))
+    unfenced_where = (
+        store
+        .complete_returning_sql(fence_retry_count=False, fence_execution_ref=False)
+        .split("WHERE", maxsplit=1)[1]
+        .split("RETURNING", maxsplit=1)[0]
+    )
+    fenced_where = (
+        store
+        .complete_returning_sql(fence_retry_count=True, fence_execution_ref=False)
+        .split("WHERE", maxsplit=1)[1]
+        .split("RETURNING", maxsplit=1)[0]
+    )
+
+    assert "status" not in unfenced_where
+    assert "'running'" in fenced_where
+
+
+@pytest.mark.parametrize(("adapter", "dialect"), [("oracledb", "oracle"), ("pymssql", "tsql")])
+def test_event_store_drop_statements_include_entity_and_scope_key(adapter: "str", dialect: "str") -> "None":
+    from litestar_queues.backends.sqlspec.event_log import create_event_log_store
+
+    event_store = create_event_log_store(
+        _fake_config(adapter, is_async=(adapter == "oracledb"), dialect=dialect),
+        queue_table_name="queue_task",
+        manage_schema=True,
+    )
+    dropped = "\n".join(event_store.drop_statements())
+    assert "entity" in dropped
+    assert "scope_key" in dropped
+
+
+def test_oracle_create_index_block_ignores_ora_01408() -> "None":
+    from litestar_queues.backends.sqlspec.stores.oracledb import _create_index_block
+
+    oracle_store = create_queue_store(_fake_config("oracledb", is_async=True, dialect="oracle"))
+    assert "-1408" in _create_index_block(oracle_store, "pending", "status, scheduled_at")

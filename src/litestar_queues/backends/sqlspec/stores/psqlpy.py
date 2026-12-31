@@ -12,18 +12,8 @@ class PsqlpyQueueStore(PostgresQueueStore):
 
     __slots__ = ()
 
-    auto_native_json_columns: "ClassVar[frozenset[str]]" = frozenset()
+    auto_native_json_columns: "ClassVar[frozenset[str]]" = frozenset({"args_json", "kwargs_json", "metadata_json"})
     table_storage_parameters: "ClassVar[bool]" = True
-
-    def __init__(
-        self, config: "Any", *, native_json_columns: "frozenset[str] | None" = None, **kwargs: "Any"
-    ) -> "None":
-        super().__init__(
-            config,
-            native_json_columns=(native_json_columns or frozenset())
-            | frozenset({"args_json", "kwargs_json", "metadata_json"}),
-            **kwargs,
-        )
 
     def _result_json_type(self, column_name: "str") -> "str":
         del column_name

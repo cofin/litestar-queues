@@ -1670,3 +1670,21 @@ async def test_ephemeral_backend_reconciliation_fences_on_fail_cancel_and_comple
     )
     assert completed is not None
     assert completed.status == "completed"
+
+
+@pytest.mark.parametrize("limit", [0, -1])
+async def test_ephemeral_backend_non_positive_limits_and_naive_datetimes(
+    backend: "EphemeralQueueBackend", limit: "int"
+) -> "None":
+    record = await backend.enqueue("tasks.ephemeral_limits")
+    await backend.set_execution_ref(record.id, "cloudrun", "executions/run-1")
+    assert await backend.list_running_external(limit=limit) == []
+    assert await backend.complete_task(record.id, result="ok") is not None
+    assert await backend.list_completed_by_task("tasks.ephemeral_limits", limit=limit) == []
+    assert await backend.cleanup_terminal(datetime.now(UTC) + timedelta(minutes=1), limit=limit) == 0
+    assert await backend.get_task(record.id) is not None
+
+    naive_past = (datetime.now(UTC) - timedelta(minutes=1)).replace(tzinfo=None)
+    naive_future = (datetime.now(UTC) + timedelta(minutes=1)).replace(tzinfo=None)
+    assert len(await backend.list_completed_by_task("tasks.ephemeral_limits", since=naive_past, limit=10)) == 1
+    assert await backend.cleanup_terminal(naive_future, limit=10) == 1

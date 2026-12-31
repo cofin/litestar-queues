@@ -14,44 +14,19 @@ Background tasks execute outside the scope of an incoming HTTP request. `litesta
 --8<-- "docs/examples/learn/dependency_injection.py"
 ```
 
-## Dishka
+## Connecting an External DI Container
 
-Install `litestar-queues[dishka]` to use `FromDishka[T]` on queue tasks. A
-`DishkaTaskDependencyProvider` enters a fresh `Scope.REQUEST` for each attempt
-and resolves the marked parameters. Supply the ordinary task arguments when
-you enqueue. Marked parameters are supplied at execution and stay out of the
-stored payload and argument-based uniqueness.
+`litestar-queues` stays container-agnostic with no extra DI dependencies. To use any third-party or custom scoped DI container, implement a small `TaskDependencyProvider` shim:
 
-```python title="docs/examples/learn/dishka_dependency_injection.py"
---8<-- "docs/examples/learn/dishka_dependency_injection.py"
+- **`__call__(task, record, context)`**: Open a fresh per-attempt container scope, resolve the task's injected parameters, yield the keyword argument mapping, and close the scope in `finally`.
+- **`dependency_parameter_names(task)`**: Return the names of parameters resolved by the container so they stay out of enqueued payloads and argument-based uniqueness hashes.
+- **`bind_app_state(state)` / `unbind_app_state()`**: Optionally borrow the root container from `app.state` on `QueuePlugin` startup and release it on shutdown.
+- **`open()` / `close()`**: Optionally build and close a worker-local container when running standalone worker processes.
+- **`QueuePlugin.get_running_service()`**: Register this callable as a factory in your application container so services, HTTP handlers, and tasks resolve the active `QueueService` (or `plugin.get_running_service().get_event_producer()`).
+
+```python title="docs/examples/learn/external_di_container.py"
+--8<-- "docs/examples/learn/external_di_container.py"
 ```
-
-`POST /greet/Ada` returns a task ID. `QueuePlugin` binds
-`app.state.dishka_container` automatically at startup when `setup_dishka` is
-configured, and unbinds it on shutdown. The worker resolves `Greeting` in a
-fresh `Scope.REQUEST` per attempt and records `Hello, Ada` as the task result.
-
-Register `QueueServiceProvider(queue_plugin)` to inject `QueueService` or
-`QueueEventProducer` into Dishka-resolved services, HTTP handlers, and tasks.
-The binding resolves through that plugin and raises `RuntimeError` outside
-its running service lifecycle. Helpers can also use
-`get_current_task_container()` and `get_current_app_container()` from
-`litestar_queues.integrations.dishka` during an attempt.
-
-Call `dependencies.bind(container)` only when you manage a container outside
-`setup_dishka` or want to override `app.state.dishka_container`. For server or external workers that build their own container, use
-`DishkaTaskDependencyProvider(container_factory=make_container)`. The factory
-runs in the worker process on the first task attempt, and the provider closes a
-factory-created root during queue shutdown. Keep a borrowed root open until the
-queue service has stopped, and use shared queue storage for separate worker
-processes. Each child scope receives `{QueuedTaskRecord: record, TaskExecutionContext: context}`
-in its `context` dictionary, and `close()` releases an auto-bound container once
-the last service using the provider stops.
-
-The `litestar-autowire` integration named `queues` discovers task modules.
-Configure the task dependency provider on `QueuePlugin`. Autowire's `dishka`
-integration wraps HTTP controllers and uses the application's `setup_dishka`
-configuration.
 
 ## Composing Multiple Providers with `TaskDependencyGroup`
 
@@ -62,7 +37,7 @@ from litestar_queues import QueueConfig, TaskDependencyGroup
 
 config = QueueConfig(
     queue_backend="memory",
-    task_dependency_provider=TaskDependencyGroup([dishka_provider, session_provider, resolve_static_config]),
+    task_dependency_provider=TaskDependencyGroup([container_provider, session_provider, resolve_static_config]),
 )
 ```
 
@@ -84,7 +59,7 @@ Both `task_dependency_provider` and `task_dependency_resolver` can yield a share
 
 1. **Standard Signatures**: When a task function does not declare a `**kwargs` (`VAR_KEYWORD`) parameter, `litestar-queues` filters the yielded mapping to inject only keys matching parameters declared in the task's `inspect.Signature` that were not already supplied explicitly at `enqueue()` time.
 2. **Variadic Signatures (`**kwargs`)**: When a task declares `**kwargs`, all non-overlapping keys from the provider or resolver mapping are forwarded.
-3. **Explicit Enqueue Precedence**: Arguments passed explicitly to `await queue_service.enqueue(task_fn, ...)` take precedence over keys yielded by a provider or resolver. Parameters declared attempt-injected via `dependency_parameter_names(task)` (such as `FromDishka` parameters) stay excluded from stored payloads and raise `TypeError` if passed to `enqueue()`.
+3. **Explicit Enqueue Precedence**: Arguments passed explicitly to `await queue_service.enqueue(task_fn, ...)` take precedence over keys yielded by a provider or resolver. Parameters declared attempt-injected via `dependency_parameter_names(task)` stay excluded from stored payloads and raise `TypeError` if passed to `enqueue()`.
 
 ## Lifecycle & Teardown Guarantees
 

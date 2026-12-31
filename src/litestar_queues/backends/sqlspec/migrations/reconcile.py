@@ -254,63 +254,66 @@ def _validate_reconcile_adapter(config: "Any", *, queue_settings: "Mapping[str, 
         raise MigrationError(str(exc)) from exc
 
 
-def _resolve_stores(context: "MigrationContext", config: "Any") -> "list[SQLSpecQueueStore]":
-    try:
-        queue_settings = _merged_queue_settings(context, config)
-        raw_queue_table = queue_settings.get("queue_table_name", DEFAULT_TABLE_NAME)
-        queue_table_name = validate_table_name(str(DEFAULT_TABLE_NAME if raw_queue_table is None else raw_queue_table))
-        stores: list[SQLSpecQueueStore] = [
-            create_queue_store(
-                cast("Any", config),
-                table_name=queue_table_name,
-                column_map=queue_settings.get("column_map"),
-                manage_schema=True,
-                terminal_ttl=queue_settings.get("terminal_ttl"),
-                native_uuid_id=queue_settings.get("native_uuid_id", False),
-                queue_store_class=queue_settings.get("queue_store_class"),
-            )
-        ]
-        if bool(queue_settings.get("event_history_enabled")):
-            configured_event_table = queue_settings.get("event_history_table_name")
-            event_history_table_name = str(configured_event_table) if configured_event_table is not None else None
-            extra_columns = _build_extra_columns(queue_settings.get("event_history_extra_columns"))
-            stores.append(
-                create_event_log_store(
-                    cast("Any", config),
-                    queue_table_name=queue_table_name,
-                    event_history_table_name=event_history_table_name,
-                    manage_schema=True,
-                    extra_columns=extra_columns,
-                )
-            )
-        coordination = validate_maintenance_coordination(queue_settings.get("maintenance_coordination", "table"))
-        if coordination != "advisory_lock":
-            configured_maintenance = queue_settings.get("maintenance_table_name")
-            maintenance_table_name = str(configured_maintenance) if configured_maintenance is not None else None
-            stores.append(
-                create_maintenance_store(
-                    cast("Any", config),
-                    queue_table_name=queue_table_name,
-                    maintenance_table_name=maintenance_table_name,
-                    manage_schema=True,
-                    queue_store_class=queue_settings.get("queue_store_class"),
-                )
-            )
-        configured_reservation = queue_settings.get("task_reservation_table_name")
-        task_reservation_table_name = str(configured_reservation) if configured_reservation is not None else None
+def _resolve_queue_stores(config: "Any", queue_settings: "Mapping[str, Any]") -> "list[SQLSpecQueueStore]":
+    raw_queue_table = queue_settings.get("queue_table_name", DEFAULT_TABLE_NAME)
+    queue_table_name = validate_table_name(str(DEFAULT_TABLE_NAME if raw_queue_table is None else raw_queue_table))
+    stores: list[SQLSpecQueueStore] = [
+        create_queue_store(
+            cast("Any", config),
+            table_name=queue_table_name,
+            column_map=queue_settings.get("column_map"),
+            manage_schema=True,
+            terminal_ttl=queue_settings.get("terminal_ttl"),
+            native_uuid_id=queue_settings.get("native_uuid_id", False),
+            queue_store_class=queue_settings.get("queue_store_class"),
+        )
+    ]
+    if bool(queue_settings.get("event_history_enabled")):
+        configured_event_table = queue_settings.get("event_history_table_name")
+        event_history_table_name = str(configured_event_table) if configured_event_table is not None else None
+        extra_columns = _build_extra_columns(queue_settings.get("event_history_extra_columns"))
         stores.append(
-            create_task_reservation_store(
+            create_event_log_store(
                 cast("Any", config),
                 queue_table_name=queue_table_name,
-                task_reservation_table_name=task_reservation_table_name,
+                event_history_table_name=event_history_table_name,
                 manage_schema=True,
+                extra_columns=extra_columns,
             )
         )
+    coordination = validate_maintenance_coordination(queue_settings.get("maintenance_coordination", "table"))
+    if coordination != "advisory_lock":
+        configured_maintenance = queue_settings.get("maintenance_table_name")
+        maintenance_table_name = str(configured_maintenance) if configured_maintenance is not None else None
+        stores.append(
+            create_maintenance_store(
+                cast("Any", config),
+                queue_table_name=queue_table_name,
+                maintenance_table_name=maintenance_table_name,
+                manage_schema=True,
+                queue_store_class=queue_settings.get("queue_store_class"),
+            )
+        )
+    configured_reservation = queue_settings.get("task_reservation_table_name")
+    task_reservation_table_name = str(configured_reservation) if configured_reservation is not None else None
+    stores.append(
+        create_task_reservation_store(
+            cast("Any", config),
+            queue_table_name=queue_table_name,
+            task_reservation_table_name=task_reservation_table_name,
+            manage_schema=True,
+        )
+    )
+    return stores
+
+
+def _resolve_stores(context: "MigrationContext", config: "Any") -> "list[SQLSpecQueueStore]":
+    try:
+        return _resolve_queue_stores(config, _merged_queue_settings(context, config))
     except MigrationError:
         raise
     except (QueueConfigurationError, SQLSpecError, KeyError, ValueError, TypeError) as exc:
         raise MigrationError(str(exc)) from exc
-    return stores
 
 
 def _build_extra_columns(declared: "Any") -> "tuple[EventHistoryExtraColumn, ...]":

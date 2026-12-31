@@ -12,6 +12,12 @@ from typing import TYPE_CHECKING, Literal
 from litestar.channels import ChannelsPlugin
 from litestar.plugins import CLIPlugin, InitPlugin
 
+from litestar_queues._compat import (
+    channels_plugin_allows_arbitrary,
+    channels_plugin_is_started,
+    get_channels_plugin_backend,
+    unwrap_channels_backend,
+)
 from litestar_queues.config import MigrationConfiguringBackend, QueueConfig, execution_backend_name, queue_backend_name
 from litestar_queues.events.sinks import _raise_lifecycle_errors
 from litestar_queues.exceptions import QueueConfigurationError, QueueWarning
@@ -35,7 +41,7 @@ if TYPE_CHECKING:
 
 __all__ = ("QueuePlugin",)
 
-_UNKNOWN = object()
+_MISSING = object()
 _APP_PATH_ENV_VAR = "LITESTAR_APP"
 _CLOUD_TASKS_BACKEND = "cloudtasks"
 _EXTERNAL_EXECUTION_BACKENDS = frozenset({"cloudrun", "cloudtasks", "kafka", "pubsub", "rabbitmq", "sqs"})
@@ -79,7 +85,7 @@ def _process_local_channels_backend(channels: "object | None") -> "str | None":
     """
     if channels is None:
         return None
-    backend = getattr(channels, "_backend", channels)
+    backend = unwrap_channels_backend(channels)
     name = type(backend).__name__
     return name if name in _PROCESS_LOCAL_CHANNELS_BACKENDS else None
 
@@ -93,7 +99,7 @@ class QueuePlugin(InitPlugin, CLIPlugin):
     """
 
     __slots__ = (
-        "_auto_bound_dependency_provider",
+        "_auto_bound_dependency_providers",
         "_auto_channels_backend",
         "_config",
         "_event_publisher",
@@ -115,7 +121,7 @@ class QueuePlugin(InitPlugin, CLIPlugin):
         self._event_publisher: "QueueEventPublisher | None" = None
         self._event_publisher_closed = False
         self._manage_channels_lifecycle = False
-        self._auto_bound_dependency_provider: "object | None" = None
+        self._auto_bound_dependency_providers: "list[object]" = []
         self._auto_channels_backend: "ChannelsLike | None" = None
         self._worker: "Worker | None" = None
         self._worker_task: "asyncio.Task[None] | None" = None
@@ -133,7 +139,9 @@ class QueuePlugin(InitPlugin, CLIPlugin):
                 return candidate
         if self._service is not None:
             return self._service
-        event_publisher = self._ensure_event_publisher() if self._event_publisher_closed else self._event_publisher
+        event_publisher = self._config.get_event_publisher(
+            channels_backend=self._auto_channels_backend, manage_channels_lifecycle=self._manage_channels_lifecycle
+        )
         return QueueService(self._config, queue_backend=self._queue_backend, event_publisher=event_publisher)
 
     def get_running_service(self) -> "QueueService":
@@ -239,7 +247,8 @@ class QueuePlugin(InitPlugin, CLIPlugin):
         self._event_publisher_closed = False
         register_typed = sum(1 for plugin in app_config.plugins if isinstance(plugin, QueuePlugin)) <= 1
         self._config._register_plugin_dependencies(app_config, register_typed=register_typed)  # noqa: SLF001
-        app_config.signature_namespace.update(self._config.signature_namespace)
+        for key, value in self._config.signature_namespace.items():
+            app_config.signature_namespace.setdefault(key, value)
         state = {
             self._config.service_state_key: self._config,
             self._config.event_publisher_state_key: self._event_publisher,
@@ -251,7 +260,7 @@ class QueuePlugin(InitPlugin, CLIPlugin):
         if stream_config is not None:
             from litestar_queues.events.streaming import _build_stream_router
 
-            self._verify_stream_channels_source(app_config)
+            self._verify_stream_channels_source(effective_channels)
             if (
                 not app_config.guards
                 and not stream_config.guards
@@ -308,7 +317,7 @@ class QueuePlugin(InitPlugin, CLIPlugin):
             and explicit is not False
             and not any(
                 plugin is explicit
-                or (isinstance(plugin, ChannelsPlugin) and getattr(plugin, "_backend", None) is explicit)
+                or (isinstance(plugin, ChannelsPlugin) and get_channels_plugin_backend(plugin) is explicit)
                 for plugin in plugins
             )
         )
@@ -350,9 +359,9 @@ class QueuePlugin(InitPlugin, CLIPlugin):
             registered: "object | None" = app.plugins.get(ChannelsPlugin)
         except KeyError:
             registered = _find_registered_channels_plugin(app.plugins)
-        if registered is None or (registered is not target and getattr(registered, "_backend", None) is not target):
+        if registered is None or (registered is not target and get_channels_plugin_backend(registered) is not target):
             return
-        if getattr(registered, "_pub_queue", _UNKNOWN) is not None:
+        if channels_plugin_is_started(registered):
             return
 
         msg = (
@@ -362,17 +371,10 @@ class QueuePlugin(InitPlugin, CLIPlugin):
         )
         raise QueueConfigurationError(msg)
 
-    def _verify_stream_channels_source(self, app_config: "AppConfig") -> "None":
-        source: "object | None" = None
-        if self._config.events is not None:
-            if self._config.events.channels is False:
-                return
-            source = self._config.events.channels
-        if source is None:
-            source = _find_registered_channels_plugin(app_config.plugins)
+    def _verify_stream_channels_source(self, source: "object | None") -> "None":
         if source is None or not isinstance(source, ChannelsPlugin):
             return
-        if getattr(source, "_arbitrary_channels_allowed", False):
+        if channels_plugin_allows_arbitrary(source):
             return
 
         example_channel = self._config.names.channel("task", "<id>", "events")
@@ -502,14 +504,15 @@ class QueuePlugin(InitPlugin, CLIPlugin):
         provider = self._config.task_dependency_provider
         bind_app_state = getattr(provider, "bind_app_state", None)
         if callable(bind_app_state) and bind_app_state(app.state):
-            self._auto_bound_dependency_provider = provider
+            self._auto_bound_dependency_providers.append(provider)
 
     def _unbind_dependency_provider(self) -> "None":
-        provider, self._auto_bound_dependency_provider = self._auto_bound_dependency_provider, None
-        if provider is not None:
-            unbind_app_state = getattr(provider, "unbind_app_state", None)
-            if callable(unbind_app_state):
-                unbind_app_state()
+        if not self._auto_bound_dependency_providers:
+            return
+        provider = self._auto_bound_dependency_providers.pop()
+        unbind_app_state = getattr(provider, "unbind_app_state", None)
+        if callable(unbind_app_state):
+            unbind_app_state()
 
     def _bind_standalone_lifespan_state(
         self, app: "Litestar", service: "QueueService", *, bind_provider: "bool" = True
@@ -600,7 +603,9 @@ class QueuePlugin(InitPlugin, CLIPlugin):
     async def _lifespan(self, app: "Litestar") -> "AsyncIterator[None]":
         standalone_service = self._get_standalone_worker_service()
         if standalone_service is not None:
-            previous_state = app.state.get(self._config.service_state_key, self._config)
+            previous_service = app.state.get(self._config.service_state_key, self._config)
+            previous_publisher = app.state.get(self._config.event_publisher_state_key, _MISSING)
+            previous_channels = app.state.get(self._config.event_channels_state_key, _MISSING)
             previous_default = self._bind_standalone_lifespan_state(app, standalone_service)
             try:
                 yield
@@ -608,7 +613,15 @@ class QueuePlugin(InitPlugin, CLIPlugin):
                 if get_default_service() is standalone_service:
                     set_default_service(previous_default)
                 if app.state.get(self._config.service_state_key) is standalone_service:
-                    app.state[self._config.service_state_key] = previous_state
+                    app.state[self._config.service_state_key] = previous_service
+                if previous_publisher is _MISSING:
+                    app.state.pop(self._config.event_publisher_state_key, None)
+                else:
+                    app.state[self._config.event_publisher_state_key] = previous_publisher
+                if previous_channels is _MISSING:
+                    app.state.pop(self._config.event_channels_state_key, None)
+                else:
+                    app.state[self._config.event_channels_state_key] = previous_channels
                 self._unbind_dependency_provider()
             return
         placement = self._config.worker.placement

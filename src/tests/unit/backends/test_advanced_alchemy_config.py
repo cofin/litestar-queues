@@ -262,7 +262,7 @@ async def test_psycopg_listener_missing_dependency_raises_only_when_path_used(
     import importlib
 
     from litestar_queues.backends.advanced_alchemy import _notifications
-    from litestar_queues.exceptions import QueueConfigurationError
+    from litestar_queues.exceptions import MissingDependencyError
 
     real_import_module = importlib.import_module
 
@@ -277,7 +277,7 @@ async def test_psycopg_listener_missing_dependency_raises_only_when_path_used(
         connection_string="postgresql+psycopg://user:secret@localhost/db", channel="lq"
     )
 
-    with pytest.raises(QueueConfigurationError) as exc_info:
+    with pytest.raises(MissingDependencyError) as exc_info:
         await listener.start()
 
     message = str(exc_info.value)
@@ -578,3 +578,45 @@ async def test_notification_listener_strips_sqlalchemy_only_connect_args(
 
     expected_args = () if listener_kind == "asyncpg" else ("postgresql://ignored/db",)
     assert captured == [(expected_args, expected_kwargs)]
+
+
+@pytest.mark.anyio
+async def test_asyncpg_listener_wakes_and_reconnects_on_termination() -> "None":
+    class _TerminatingAsyncpgConnection(_FakeAsyncpgConnection):
+        __slots__ = ("termination_callbacks",)
+
+        def __init__(self) -> "None":
+            super().__init__()
+            self.termination_callbacks: "list[Callable[[Any], None]]" = []
+
+        def add_termination_listener(self, callback: "Callable[[Any], None]") -> "None":
+            self.termination_callbacks.append(callback)
+
+        def remove_termination_listener(self, callback: "Callable[[Any], None]") -> "None":
+            if callback in self.termination_callbacks:
+                self.termination_callbacks.remove(callback)
+
+        def terminate(self) -> "None":
+            self.closed = True
+            for callback in tuple(self.termination_callbacks):
+                callback(self)
+
+    connections: "list[_TerminatingAsyncpgConnection]" = []
+
+    class _FakeConnectListener(_AsyncpgNotificationListener):
+        async def _connect(self) -> "_TerminatingAsyncpgConnection":
+            connection = _TerminatingAsyncpgConnection()
+            connections.append(connection)
+            return connection
+
+    listener = _FakeConnectListener(dsn="postgresql://ignored/db", channel="lq")
+    wait_task = asyncio.create_task(listener.wait(timeout=5.0))
+    await asyncio.sleep(0)
+    assert len(connections) == 1
+    connections[0].terminate()
+
+    assert await wait_task is False
+    assert listener._connection is None
+    assert await listener.wait(timeout=0.01) is False
+    assert len(connections) == 2
+    await listener.close()

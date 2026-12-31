@@ -3,30 +3,31 @@
 import asyncio
 import logging
 from collections import defaultdict
-from contextlib import suppress
-from importlib import import_module
 from typing import TYPE_CHECKING, Any, ClassVar, cast
-from uuid import UUID
 
-from litestar_queues.consumer import TaskExitCode, consume_one
-from litestar_queues.events.sinks import _select_lifecycle_error
-from litestar_queues.exceptions import MissingDependencyError, QueueDispatchError
+from litestar_queues.consumer import consume_one
 from litestar_queues.execution.base import (
+    ATTEMPT_METADATA_KEY,
     BaseConsumerExecutionBackend,
     _close_owned_client,
-    _queue_observability_attributes,
+    _close_resources,
+    _import_optional_module,
+    _stop_background_task,
 )
 from litestar_queues.execution.pubsub.config import PubSubExecutionConfig, _execution_config_from_queue_config
 
 if TYPE_CHECKING:
+    from uuid import UUID
+
     from litestar_queues.config import QueueConfig
+    from litestar_queues.consumer import TaskExitCode
     from litestar_queues.execution.pubsub._typing import PubSubPublisherClient, PubSubSubscriberClient
     from litestar_queues.models import QueuedTaskRecord
     from litestar_queues.service import QueueService
 
 __all__ = ("PubSubExecutionBackend",)
 
-ATTEMPT_ATTRIBUTE = "litestar_queues_attempt"
+ATTEMPT_ATTRIBUTE = ATTEMPT_METADATA_KEY
 _MAX_ACK_IDS_PER_REQUEST = 1000
 logger = logging.getLogger(__name__)
 
@@ -54,11 +55,6 @@ class PubSubExecutionBackend(BaseConsumerExecutionBackend):
         self._owns_subscriber = False
 
     @property
-    def is_external(self) -> "bool":
-        """Return whether execution occurs in another process."""
-        return True
-
-    @property
     def execution_config(self) -> "PubSubExecutionConfig":
         """Return the effective Pub/Sub configuration."""
         if self._execution_config is None:
@@ -69,55 +65,19 @@ class PubSubExecutionBackend(BaseConsumerExecutionBackend):
     def _dispatch_stale_after(self) -> "float":
         return self.execution_config.dispatch_stale_after
 
-    async def dispatch(self, service: "QueueService", record: "QueuedTaskRecord") -> "str | None":
-        """Reserve and publish one task-id delivery."""
-        runtime = service.observability_runtime
-        attributes = _queue_observability_attributes("dispatch", record)
-        attributes["messaging.message.id"] = str(record.id)
-        span = runtime.start_span("litestar_queues.dispatch", kind="producer", attributes=attributes)
-        attempt_ref = self._new_attempt(record.retry_count)
-        try:
-            reserved = await service.get_queue_backend().reserve_external_dispatch(
-                record.id,
-                "pubsub",
-                attempt_ref,
-                execution_profile=record.execution_profile,
-                expected_retry_count=record.retry_count,
-            )
-            if reserved is None:
-                self._record_metric(service, record, "dispatch", "skipped")
-                return None
-            await self._send(service, reserved, attempt_ref)
-            self._record_metric(service, reserved, "dispatch", "dispatched")
-        except asyncio.CancelledError:
-            self._record_metric(service, record, "dispatch", "cancelled")
-            raise
-        except Exception:
-            runtime.set_status_error(span, "pubsub.dispatch_failed")
-            self._record_metric(service, record, "dispatch", "error")
-            raise
-        else:
-            return attempt_ref
-        finally:
-            runtime.end_span(span)
-
     async def _send(self, service: "QueueService", record: "QueuedTaskRecord", attempt_ref: "str") -> "None":
         request = {
             "topic": self.execution_config.topic_path,
             "messages": [{"data": str(record.id).encode(), "attributes": {ATTEMPT_ATTRIBUTE: attempt_ref}}],
         }
-        try:
+
+        async def _publish() -> "None":
             publisher = await self._get_publisher()
             await publisher.publish(request=request, timeout=self.execution_config.api_timeout)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            if _definitive_publish_error(exc):
-                with suppress(Exception):
-                    await service.get_queue_backend().clear_execution_ref(record.id, record.retry_count, attempt_ref)
-                raise
-            msg = "Pub/Sub dispatch outcome is unknown"
-            raise QueueDispatchError(msg, task_id=record.id, committed=True) from exc
+
+        await self._run_publish(
+            service, record, attempt_ref, _publish(), is_definitive=_definitive_publish_error, label="Pub/Sub"
+        )
 
     async def _get_publisher(self) -> "PubSubPublisherClient":
         if self._publisher is None:
@@ -141,28 +101,20 @@ class PubSubExecutionBackend(BaseConsumerExecutionBackend):
 
     async def close(self) -> "None":
         """Close clients created by this backend."""
-        errors: "list[BaseException]" = []
+        closers = []
         if self._owns_subscriber:
             subscriber = self._subscriber
             self._subscriber = None
             self._owns_subscriber = False
             if subscriber is not None:
-                try:
-                    await _close_owned_client(subscriber)
-                except BaseException as exc:  # noqa: BLE001 -- re-raised via _select_lifecycle_error after sibling closes
-                    errors.append(exc)
+                closers.append(lambda target=subscriber: _close_owned_client(target))
         if self._owns_publisher:
             publisher = self._publisher
             self._publisher = None
             self._owns_publisher = False
             if publisher is not None:
-                try:
-                    await _close_owned_client(publisher)
-                except BaseException as exc:  # noqa: BLE001 -- re-raised via _select_lifecycle_error after sibling closes
-                    errors.append(exc)
-        error = _select_lifecycle_error(errors)
-        if error is not None:
-            raise error
+                closers.append(lambda target=publisher: _close_owned_client(target))
+        await _close_resources(closers)
 
     async def run_consumer(self, service: "QueueService", *, max_concurrency: "int", drain_timeout: "float") -> "None":
         """Consume streaming-pull deliveries until cancelled."""
@@ -214,17 +166,17 @@ class PubSubExecutionBackend(BaseConsumerExecutionBackend):
                     service, task_id, expected_retry_count=retry_count, expected_execution_ref=attempt
                 )
             except asyncio.CancelledError:
-                await self._stop_extension_task(extension_task)
+                await _stop_background_task(extension_task)
                 self._record_delivery_metric(service, "cancelled")
                 await requests.nack(ack_id)
                 raise
             except Exception:  # noqa: BLE001 -- infrastructure failures must be retried by Pub/Sub
-                await self._stop_extension_task(extension_task)
+                await _stop_background_task(extension_task)
                 self._record_delivery_metric(service, "execution_error")
                 await requests.nack(ack_id)
                 return
             finally:
-                await self._stop_extension_task(extension_task)
+                await _stop_background_task(extension_task)
             await self._settle_outcome(
                 service, task_id, attempt=attempt, ack_id=ack_id, outcome=outcome, requests=requests
             )
@@ -236,17 +188,12 @@ class PubSubExecutionBackend(BaseConsumerExecutionBackend):
     ) -> "tuple[UUID, int, str] | None":
         ack_id = received.ack_id
         message = received.message
-        attempt = message.attributes.get(ATTEMPT_ATTRIBUTE)
-        parsed = self._parse_attempt(attempt)
-        try:
-            task_id = UUID(message.data.decode())
-        except (ValueError, UnicodeDecodeError, AttributeError):
-            task_id = None
-        if task_id is None or parsed is None or not isinstance(attempt, str):
+        parsed = self._parse_attempt_delivery(getattr(message, "data", None), message.attributes.get(ATTEMPT_ATTRIBUTE))
+        if parsed is None:
             self._record_delivery_metric(service, "poison")
             await requests.ack(ack_id)
             return None
-        retry_count, _attempt_ms = parsed
+        task_id, retry_count, attempt = parsed
         try:
             current = await service.get_task(task_id)
         except asyncio.CancelledError:
@@ -279,34 +226,17 @@ class PubSubExecutionBackend(BaseConsumerExecutionBackend):
         outcome: "TaskExitCode",
         requests: "_StreamingPullRequests",
     ) -> "None":
-        if outcome == TaskExitCode.FAILURE:
-            latest = await service.get_task(task_id)
-            if latest is None:
-                await requests.nack(ack_id)
-                return
-            if not latest.is_terminal:
-                cleared = await service.get_queue_backend().clear_execution_ref(task_id, latest.retry_count, attempt)
-                if cleared is None:
-                    self._record_delivery_metric(service, "retry_clear_lost")
-                    await requests.nack(ack_id)
-                    return
+        if not await self._finalize_failure_outcome(
+            service, task_id, attempt=attempt, outcome=outcome, record_metric=True
+        ):
+            await requests.nack(ack_id)
+            return
         if await requests.ack(ack_id):
             self._record_delivery_metric(service, "acked")
 
-    @staticmethod
-    async def _stop_extension_task(task: "asyncio.Task[None]") -> "None":
-        if not task.done():
-            task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
-
 
 def _pubsub_module(module: "str") -> "Any":
-    try:
-        return import_module(module)
-    except ImportError as exc:
-        package = "google-cloud-pubsub"
-        extra = "pubsub"
-        raise MissingDependencyError(package, extra) from exc
+    return _import_optional_module(module, package="google-cloud-pubsub", extra="pubsub")
 
 
 def _create_async_client(client_class: "Any", service_name: "str", config: "PubSubExecutionConfig") -> "Any":

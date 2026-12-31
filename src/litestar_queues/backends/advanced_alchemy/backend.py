@@ -294,9 +294,10 @@ class SQLAlchemyBackend(BaseQueueBackend):
         Returns:
             The created or deduplicated queued task record.
         """
+        created = False
         try:
             async with self._operation() as service:
-                record = await service.enqueue(
+                record, created = await service._enqueue_with_created(  # noqa: SLF001
                     task_name,
                     args=args,
                     kwargs=dict(kwargs or {}),
@@ -319,7 +320,9 @@ class SQLAlchemyBackend(BaseQueueBackend):
             if existing is None or existing.is_terminal:
                 raise
             record = existing
-        await self.notify_new_task(record)
+        if created:
+            self._increment_queue_metric("enqueue")
+            await self.notify_new_task(record)
         return record
 
     async def enqueue_many(self, requests: "Sequence[TaskRequest]") -> "list[QueuedTaskRecord]":
@@ -331,9 +334,10 @@ class SQLAlchemyBackend(BaseQueueBackend):
         if not requests:
             return []
         async with self._operation() as service:
-            records = await service.enqueue_many(requests)
-        self._increment_queue_metric("enqueue", float(len(records)))
-        await self.notify_new_tasks(records)
+            records, created_records = await service._enqueue_many_with_created(requests)  # noqa: SLF001
+        if created_records:
+            self._increment_queue_metric("enqueue", float(len(created_records)))
+            await self.notify_new_tasks(created_records)
         self._record_enqueue_batch(len(requests))
         return records
 

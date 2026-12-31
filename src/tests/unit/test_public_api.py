@@ -664,3 +664,95 @@ def test_additional_root_exports_and_deduplicated_dir(name: "str") -> "None":
     assert getattr(litestar_queues, name) is not None
     directory = dir(litestar_queues)
     assert len(directory) == len(set(directory))
+
+
+def test_pyproject_declares_cli_extra_and_direct_dependencies() -> "None":
+    manifest = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+    dependencies = manifest["project"]["dependencies"]
+    optional = manifest["project"]["optional-dependencies"]
+
+    assert any(dep.startswith("msgspec") for dep in dependencies)
+    assert not any(dep.startswith("anyio") for dep in dependencies)
+    assert optional["cli"] == ["click"]
+    assert "sqlglot" in optional["sqlspec"]
+    assert "google-auth" in optional["cloud-tasks"]
+    assert "botocore" in optional["sqs"]
+    assert "dishka" not in optional
+    assert "metadata" not in manifest.get("tool", {}).get("hatch", {})
+
+
+def test_missing_click_raises_missing_dependency_error_for_cli_extra() -> "None":
+    script = """
+import builtins
+import sys
+from litestar_queues.exceptions import MissingDependencyError
+
+real_import = builtins.__import__
+
+def block_click(name, *args, **kwargs):
+    if name == "click" or name.startswith("click."):
+        raise ModuleNotFoundError("No module named 'click'", name="click")
+    return real_import(name, *args, **kwargs)
+
+builtins.__import__ = block_click
+for key in list(sys.modules):
+    if key == "click" or key.startswith("click.") or key in ("litestar_queues._cli", "litestar_queues.cli"):
+        sys.modules.pop(key, None)
+
+try:
+    import litestar_queues._cli
+except MissingDependencyError as exc:
+    assert "cli" in str(exc), str(exc)
+else:
+    raise SystemExit("Expected MissingDependencyError")
+"""
+    result = subprocess.run([sys.executable, "-c", script], check=False, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr or result.stdout
+
+
+@pytest.mark.parametrize(
+    ("backend_name", "missing_pkg", "expected_extra"),
+    [
+        ("advanced-alchemy", "advanced_alchemy", "advanced-alchemy"),
+        ("advanced-alchemy", "sqlalchemy", "advanced-alchemy"),
+        ("sqlspec", "sqlspec", "sqlspec"),
+        ("sqlspec", "sqlglot", "sqlspec"),
+        ("redis", "redis", "redis"),
+        ("valkey", "valkey", "valkey"),
+    ],
+)
+def test_missing_storage_backend_dependency_raises_missing_dependency_error(
+    monkeypatch: "pytest.MonkeyPatch", backend_name: "str", missing_pkg: "str", expected_extra: "str"
+) -> "None":
+    from litestar_queues import _registry as backend_registry
+    from litestar_queues.backends import factory as backend_factory
+    from litestar_queues.exceptions import MissingDependencyError
+
+    monkeypatch.setattr(backend_factory._REGISTRY, "entries", {})
+
+    def fail_import(_module_path: "str") -> "object":
+        msg = f"No module named {missing_pkg!r}"
+        raise ModuleNotFoundError(msg, name=missing_pkg)
+
+    monkeypatch.setattr(backend_registry, "import_module", fail_import)
+
+    with pytest.raises(MissingDependencyError, match=expected_extra):
+        backend_factory.get_queue_backend_class(backend_name)
+
+
+def test_unrelated_internal_import_error_is_not_masked_by_backend_factory(monkeypatch: "pytest.MonkeyPatch") -> "None":
+    from litestar_queues import _registry as backend_registry
+    from litestar_queues.backends import factory as backend_factory
+    from litestar_queues.exceptions import MissingDependencyError
+
+    monkeypatch.setattr(backend_factory._REGISTRY, "entries", {})
+
+    def fail_import(_module_path: "str") -> "object":
+        msg = "No module named 'broken_internal_module'"
+        raise ModuleNotFoundError(msg, name="broken_internal_module")
+
+    monkeypatch.setattr(backend_registry, "import_module", fail_import)
+
+    with pytest.raises(ModuleNotFoundError, match="broken_internal_module") as exc_info:
+        backend_factory.get_queue_backend_class("sqlspec")
+    assert not isinstance(exc_info.value, MissingDependencyError)

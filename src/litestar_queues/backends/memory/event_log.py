@@ -12,6 +12,7 @@ from litestar_queues.events.query import (
     sort_event_records,
     summarize_event_records,
 )
+from litestar_queues.models import _ensure_utc_datetime
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -115,11 +116,14 @@ class InMemoryQueueEventLog:
         Returns:
             Number of deleted records.
         """
+        if limit is not None and limit <= 0:
+            return 0
+        before_utc = _ensure_utc_datetime(before)
         async with self._lock:
             doomed = [
                 record
                 for record in self._records
-                if record.occurred_at < before
+                if record.occurred_at < before_utc
                 and match_event_record(record, match)
                 and not any(match_event_record(record, other) for other in exclude)
             ]

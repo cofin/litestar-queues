@@ -1,6 +1,30 @@
 # CLI Operations Guide
 
-When `QueuePlugin` is registered on a `Litestar` application, it extends the `litestar` CLI with the `litestar queues` command group (implemented in `litestar_queues.cli`).
+When `QueuePlugin` is registered on a `Litestar` application, it extends the `litestar` CLI with the `litestar queues` command group (implemented in `litestar_queues.cli`). Install the `cli` extra to include `click`:
+
+=== "uv"
+
+    ```bash
+    uv add "litestar-queues[cli]"
+    ```
+
+=== "pip"
+
+    ```bash
+    pip install "litestar-queues[cli]"
+    ```
+
+=== "pdm"
+
+    ```bash
+    pdm add "litestar-queues[cli]"
+    ```
+
+=== "poetry"
+
+    ```bash
+    poetry add "litestar-queues[cli]"
+    ```
 
 For full auto-generated option tables of every command and flag, see the [CLI Reference](../reference/cli.md).
 

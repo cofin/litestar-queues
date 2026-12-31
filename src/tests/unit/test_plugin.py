@@ -290,16 +290,28 @@ def test_litestar_v3_di_preserves_user_overrides_suppresses_multi_plugin_types_a
     monkeypatch.setattr(litestar, "di", fake_di, raising=False)
 
     custom_override = object()
+    custom_named_override = object()
+    custom_namespace_override = object()
     single_plugin = QueuePlugin(QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory"))
-    override_config = AppConfig(plugins=[single_plugin], dependencies={QueueService: custom_override})  # type: ignore[dict-item]
-    setattr(override_config, "dependency_scopes", ("handler",))
+    override_config = AppConfig(
+        plugins=[single_plugin],
+        dependencies={
+            QueueService: custom_override,  # type: ignore[dict-item]
+            "queue_service": custom_named_override,  # type: ignore[dict-item]
+        },
+        signature_namespace={"QueueService": custom_namespace_override},
+    )
+    setattr(override_config, "dependency_scopes", ("outer", "app", "request", "handler"))
     single_plugin.on_app_init(override_config)
 
     override_deps: "dict[Any, Any]" = override_config.dependencies
     assert override_deps[QueueService] is custom_override
+    assert override_deps["queue_service"] is custom_named_override
     assert isinstance(override_deps[QueueEventProducer], fake_di.Provider)
-    assert override_deps[single_plugin.config.service_dependency_key].scope == "handler"
-    assert override_deps[QueueEventProducer].scope == "handler"
+    assert override_deps[single_plugin.config.events_dependency_key].scope == "outer"
+    assert override_deps[QueueEventProducer].scope == "outer"
+    assert override_config.signature_namespace["QueueService"] is custom_namespace_override
+    assert override_config.signature_namespace["QueueEventProducer"] is QueueEventProducer
 
     alpha = QueuePlugin(
         QueueConfig(namespace="alpha", worker=WorkerConfig(placement="external"), queue_backend="memory")
@@ -313,3 +325,30 @@ def test_litestar_v3_di_preserves_user_overrides_suppresses_multi_plugin_types_a
     assert {"alpha_service", "alpha_events", "beta_service", "beta_events"} <= multi_deps.keys()
     assert QueueService not in multi_deps
     assert QueueEventProducer not in multi_deps
+
+
+async def test_real_litestar_v3_di_injects_named_and_typed_queue_dependencies() -> "None":
+    """Exercise real Litestar 3 Provider resolution when Litestar 3 DI is installed."""
+    from litestar import get
+
+    from litestar_queues._compat import get_litestar_di_symbols
+
+    provider_cls, _, _, named_dependency = get_litestar_di_symbols()
+    if provider_cls is None or named_dependency is None:
+        pytest.skip("Litestar 3 Provider DI is not installed")
+
+    @get("/check-v3-di")
+    async def check_handler(
+        queue_service: Any, typed_service: QueueService, typed_events: QueueEventProducer
+    ) -> "dict[str, bool]":
+        return {
+            "same_service": queue_service is typed_service,
+            "has_events": isinstance(typed_events, QueueEventProducer),
+        }
+
+    plugin = QueuePlugin(QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory"))
+    app = Litestar(route_handlers=[check_handler], plugins=[plugin])
+    async with AsyncTestClient(app=app) as client:
+        response = await client.get("/check-v3-di")
+        assert response.status_code == 200
+        assert response.json() == {"same_service": True, "has_events": True}

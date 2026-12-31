@@ -10,15 +10,17 @@ from dataclasses import dataclass, field
 from time import monotonic
 from typing import TYPE_CHECKING
 
-from litestar_queues.events.buffer import _in_live_event_callback
+from litestar_queues.events._log_records import event_log_record_from_event
+from litestar_queues.events.buffer import _await_close_task, _in_live_event_callback
 from litestar_queues.exceptions import QueueConfigurationError, QueueEventBufferFull
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
 
-    from litestar_queues.events.history import EventHistoryConfig, QueueEventLogRecord
+    from litestar_queues.events.history import EventHistoryConfig, EventHistoryExtraColumn, QueueEventLogRecord
+    from litestar_queues.events.models import QueueEvent
 
-__all__ = ("_HistoryBuffer", "_in_event_release_callback")
+__all__ = ("_BufferedEventLogMixin", "_HistoryBuffer", "_in_event_release_callback")
 
 logger = logging.getLogger(__name__)
 
@@ -160,23 +162,11 @@ class _HistoryBuffer:
         if self._close_task is None:
             self._state = "closing"
             self._close_task = asyncio.create_task(self._close(), name="queue-history-close")
-        cancelled: asyncio.CancelledError | None = None
-        while True:
-            try:
-                await asyncio.shield(self._close_task)
-            except asyncio.CancelledError as exc:
-                if self._close_task.cancelled():
-                    raise
-                cancelled = exc
-            except Exception:
-                if cancelled is not None:
-                    logger.warning("Queue event history cleanup failed during cancellation", exc_info=True)
-                    raise cancelled from None
-                raise
-            else:
-                break
-        if cancelled is not None:
-            raise cancelled
+        await _await_close_task(
+            self._close_task,
+            runtime_logger=logger,
+            failure_message="Queue event history cleanup failed during cancellation",
+        )
 
     def _require_accepting(self) -> None:
         if self._fatal_error is not None:
@@ -339,3 +329,35 @@ class _HistoryBuffer:
             self._state = "closed"
         if error is not None:
             raise error
+
+
+class _BufferedEventLogMixin:
+    """Shared buffered event-log publishing, flushing, and close lifecycle."""
+
+    __slots__ = ()
+
+    _buffer: "_HistoryBuffer"
+
+    def _history_extra_columns(self) -> "Sequence[EventHistoryExtraColumn]":
+        return ()
+
+    def _record_from_event(self, event: "QueueEvent") -> "QueueEventLogRecord":
+        return event_log_record_from_event(event, extra_columns=self._history_extra_columns())
+
+    async def publish_event(self, event: "QueueEvent") -> "None":
+        """Accept an immutable event for bounded, timed persistence."""
+        await self._buffer.enqueue(self._record_from_event(event))
+
+    async def publish_event_after_commit(
+        self, event: "QueueEvent", *, release: "Callable[[], Awaitable[None]]", barrier: "bool" = False
+    ) -> "None":
+        """Release live delivery only after the history write commits."""
+        await self._buffer.enqueue(self._record_from_event(event), release=release, barrier=barrier)
+
+    async def flush_events(self) -> "None":
+        """Attempt persistence and ordered live release of previously accepted events."""
+        await self._buffer.flush()
+
+    async def aclose(self) -> "None":
+        """Stop admission and drain buffered history before cleanup."""
+        await self._buffer.stop()

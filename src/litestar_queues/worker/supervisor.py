@@ -110,11 +110,7 @@ def _select_process_context(
 
 
 def _build_launch_spec(*, log_level: "int" = logging.INFO, namespace: "str" = DEFAULT_NAMESPACE) -> "_WorkerLaunchSpec":
-    try:
-        app_path = os.environ["LITESTAR_APP"]
-    except KeyError as exc:
-        msg = "LITESTAR_APP is required to start the server queue worker."
-        raise QueueConfigurationError(msg) from exc
+    app_path = os.environ.get("LITESTAR_APP", "")
     if not app_path:
         msg = "LITESTAR_APP is required to start the server queue worker."
         raise QueueConfigurationError(msg)
@@ -340,9 +336,10 @@ def _worker_process_main(spec: "_WorkerLaunchSpec", stop_event: "_EventLike", co
             os.setsid()
         parent = _get_parent_process()
         stage = "load_app"
-        from litestar.cli._utils import LitestarEnv
+        from litestar_queues._compat import load_litestar_cli_helpers
 
-        env = LitestarEnv.from_env(spec.app_path, Path(spec.app_dir))
+        litestar_env_cls, _ = load_litestar_cli_helpers()
+        env = litestar_env_cls.from_env(spec.app_path, Path(spec.app_dir))
         _reset_child_logging(spec.log_level)
         stage = "resolve_plugin"
         plugin = _resolve_queue_plugin(env.app)

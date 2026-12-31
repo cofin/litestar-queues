@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar
 
 from litestar_queues.exceptions import QueueConfigurationError
+from litestar_queues.execution.base import resolve_execution_config
 
 if TYPE_CHECKING:
     from litestar_queues.config import QueueConfig
@@ -43,6 +44,7 @@ class SqsExecutionConfig:
     """Timeout applied to individual SQS API operations."""
 
     def __post_init__(self) -> "None":
+        self.queue_url = self.queue_url.strip()
         if not self.queue_url:
             msg = "SqsExecutionConfig.queue_url must not be empty."
             raise QueueConfigurationError(msg)
@@ -55,7 +57,10 @@ class SqsExecutionConfig:
         if not 0 <= self.visibility_timeout <= 43200:
             msg = "visibility_timeout must be between 0 and 43200."
             raise QueueConfigurationError(msg)
-        if not 0 < self.visibility_extension_interval < self.visibility_timeout:
+        if self.visibility_timeout == 1:
+            msg = "visibility_timeout must be 0 (disabled) or at least 2."
+            raise QueueConfigurationError(msg)
+        if self.visibility_timeout > 0 and not 0 < self.visibility_extension_interval < self.visibility_timeout:
             msg = "visibility_extension_interval must be below visibility_timeout."
             raise QueueConfigurationError(msg)
         if self.dispatch_stale_after <= 0 or self.api_timeout <= 0:
@@ -67,11 +72,9 @@ class SqsExecutionConfig:
 
 
 def _execution_config_from_queue_config(config: "QueueConfig | None") -> "SqsExecutionConfig":
-    if config is not None:
-        if isinstance(config.execution_backend, SqsExecutionConfig):
-            return config.execution_backend
-        resolved = config.resolved_execution_backends().get("sqs")
-        if isinstance(resolved, SqsExecutionConfig):
-            return resolved
-    msg = "SQS execution requires QueueConfig.execution_backend=SqsExecutionConfig(...)."
-    raise QueueConfigurationError(msg)
+    return resolve_execution_config(
+        config,
+        SqsExecutionConfig,
+        backend_name="sqs",
+        error_message="SQS execution requires QueueConfig.execution_backend=SqsExecutionConfig(...).",
+    )

@@ -16,7 +16,7 @@ from litestar.serialization import decode_json, encode_json
 from litestar_queues.backends.ephemeral.schema import UNREADABLE_ERROR, EphemeralDatabaseError
 from litestar_queues.events.history import QueueEventLogRecord
 from litestar_queues.exceptions import QueueConfigurationError
-from litestar_queues.models import QueuedTaskRecord
+from litestar_queues.models import QueuedTaskRecord, _ensure_utc_datetime
 
 __all__ = (
     "decode_payload",
@@ -140,7 +140,7 @@ def decode_payload(payload: "bytes") -> "dict[str, Any]":
 
 
 def _iso(value: "datetime | None") -> "str | None":
-    return None if value is None else value.astimezone(UTC).isoformat()
+    return None if value is None else _ensure_utc_datetime(value).isoformat()
 
 
 def _parse_datetime(value: "object") -> "datetime | None":

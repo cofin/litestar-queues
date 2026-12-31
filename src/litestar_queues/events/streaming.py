@@ -12,18 +12,19 @@ an application can record against.
 import asyncio
 import contextlib
 import inspect
+import logging
 import time
 from collections import OrderedDict
-from collections.abc import Container, Sequence
+from collections.abc import Container, Coroutine, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
-import anyio
 from litestar import Request, Router, WebSocket, get, websocket
 from litestar.exceptions import PermissionDeniedException, WebSocketException
 from litestar.params import FromPath
 from litestar.response import ServerSentEvent
 
+from litestar_queues._compat import get_channels_history_source
 from litestar_queues.events.channels import QueueChannels
 from litestar_queues.events.models import QueueEvent, QueueEventActor, QueueEventEntityRef, QueueEventScope
 from litestar_queues.events.query import QueueEventQuery
@@ -43,6 +44,9 @@ if TYPE_CHECKING:
 
 __all__ = ("StreamMetrics",)
 
+logger = logging.getLogger(__name__)
+
+_CLEANUP_TIMEOUT_SECONDS = 5.0
 _STREAM_DEDUP_MAX_KEYS = 1024
 _VALID_SCOPES = frozenset({"task", "queue", "worker", "global", "custom"})
 
@@ -90,15 +94,54 @@ def _lookup_app_state(connection: "Any", key: "str") -> "Any | None":
     return None
 
 
-def _resolve_channels_backend(socket: "Any") -> "ChannelsLike | None":
+async def _run_shielded_cleanup(
+    coro: "Coroutine[Any, Any, Any]", *, timeout: "float" = _CLEANUP_TIMEOUT_SECONDS
+) -> "None":
+    """Await teardown work shielded from outer cancellation up to ``timeout`` seconds."""
+    task: "asyncio.Task[Any]" = asyncio.create_task(coro)
+    deadline = time.monotonic() + timeout
+    cancelled = False
+    while not task.done():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            task.cancel()
+            with contextlib.suppress(BaseException):
+                await task
+            break
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=remaining)
+            break
+        except TimeoutError:
+            task.cancel()
+            with contextlib.suppress(BaseException):
+                await task
+            break
+        except asyncio.CancelledError:
+            cancelled = True
+    if task.done() and not task.cancelled():
+        task.result()
+    if cancelled:
+        raise asyncio.CancelledError
+
+
+async def _cancel_tasks(tasks: "Sequence[asyncio.Task[Any]]") -> "None":
+    for task in tasks:
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, StopAsyncIteration):
+                await task
+
+
+def _resolve_channels_backend(socket: "Any", *, config: "QueueConfig | None" = None) -> "ChannelsLike | None":
     if hasattr(socket, "channels_plugin"):
         return cast("ChannelsLike", socket.channels_plugin)
-    scope = getattr(socket, "scope", None)
-    if isinstance(scope, dict):
-        scoped = scope.get("channels") or scope.get("queue_event_channels")
-        if scoped is not None:
-            return cast("ChannelsLike", scoped)
-    for key in ("queue_event_channels_backend", "channels", "queue_event_channels"):
+    state_keys: "list[str]" = []
+    if config is not None:
+        state_keys.append(config.event_channels_state_key)
+    for fallback_key in ("queue_event_channels", "channels"):
+        if fallback_key not in state_keys:
+            state_keys.append(fallback_key)
+    for key in state_keys:
         value = _lookup_app_state(socket, key)
         if value is not None:
             return cast("ChannelsLike", value)
@@ -116,8 +159,7 @@ async def _event_stream(
         try:
             yield subscriber.iter_events()
         finally:
-            with anyio.move_on_after(5.0, shield=True):
-                await subscription.__aexit__(None, None, None)
+            await _run_shielded_cleanup(subscription.__aexit__(None, None, None))
         return
 
     if not hasattr(backend, "subscribe") or not hasattr(backend, "stream_events"):
@@ -130,14 +172,14 @@ async def _event_stream(
     try:
         yield (payload async for channel, payload in stream_backend.stream_events() if channel in allowed_channels)
     finally:
-        with anyio.move_on_after(5.0, shield=True):
-            await stream_backend.unsubscribe(list(channels))
+        await _run_shielded_cleanup(stream_backend.unsubscribe(list(channels)))
 
 
 def _decode_event(raw_event: "bytes | str") -> "QueueEvent | None":
     try:
         return QueueEvent.from_json(raw_event)
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError) as exc:
+        logger.debug("Dropped malformed queue event frame", exc_info=exc)
         return None
 
 
@@ -253,23 +295,14 @@ async def _wait_for_stream_tasks(
     tasks = {event_task, heartbeat_task}
     rolled_over = False
     try:
-        done, pending = await asyncio.wait(tasks, timeout=max_stream_duration, return_when=asyncio.FIRST_COMPLETED)
+        done, _pending = await asyncio.wait(tasks, timeout=max_stream_duration, return_when=asyncio.FIRST_COMPLETED)
         if not done:
             rolled_over = True
         for task in done:
             task.result()
-        for task in pending:
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
     finally:
-        with anyio.move_on_after(5.0, shield=True):
-            stop.set()
-            for task in tasks:
-                if not task.done():
-                    task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await task
+        stop.set()
+        await _run_shielded_cleanup(_cancel_tasks(tuple(tasks)))
     return rolled_over
 
 
@@ -438,7 +471,7 @@ def _build_stream_router(
         await _authorize(socket, scope, key, websocket=True, stream_metrics=stream_metrics)
         backend = configured_channels_backend
         if backend is None:
-            backend = _resolve_channels_backend(socket)
+            backend = _resolve_channels_backend(socket, config=config)
         await _stream_queue_events_ws(
             socket,
             [channel],
@@ -455,7 +488,7 @@ def _build_stream_router(
         await _authorize(connection, scope, key, websocket=False, stream_metrics=stream_metrics)
         backend = configured_channels_backend
         if backend is None:
-            backend = _resolve_channels_backend(connection)
+            backend = _resolve_channels_backend(connection, config=config)
         return _stream_queue_events_sse(
             connection,
             [channel],
@@ -511,12 +544,16 @@ def _stream_queue_events_sse(
     config: "QueueConfig | None" = None,
 ) -> "ServerSentEvent":
     """Return a server-sent event stream for queue events."""
+    backend = channels_backend or _resolve_channels_backend(connection, config=config)
+    if backend is None:
+        msg = "A Litestar Channels backend or plugin is required to stream queue events."
+        raise RuntimeError(msg)
     return ServerSentEvent(
         _sse_events(
             connection,
             channels,
             history=history,
-            channels_backend=channels_backend,
+            channels_backend=backend,
             heartbeat_interval=heartbeat_interval,
             max_stream_duration=max_stream_duration,
             retry_ms=retry_ms,
@@ -542,7 +579,7 @@ async def _sse_events(
     scope_key: "str | None" = None,
     config: "QueueConfig | None" = None,
 ) -> "AsyncIterator[SSEData]":
-    backend = channels_backend or _resolve_channels_backend(connection)
+    backend = channels_backend or _resolve_channels_backend(connection, config=config)
     if backend is None:
         msg = "A Litestar Channels backend or plugin is required to stream queue events."
         raise RuntimeError(msg)
@@ -599,8 +636,7 @@ async def _sse_events(
             yield frame
     finally:
         try:
-            with anyio.move_on_after(5.0, shield=True):
-                await stream_context.__aexit__(None, None, None)
+            await _run_shielded_cleanup(stream_context.__aexit__(None, None, None))
         finally:
             if connected and stream_metrics is not None:
                 stream_metrics.on_disconnect(scope, time.perf_counter() - started_at)
@@ -685,10 +721,8 @@ async def _load_replay_after_id(
                     for record in records[match_index + 1 : match_index + 1 + limit]
                 )
 
-    history_source: "Any" = (
-        backend if callable(getattr(backend, "get_history", None)) else getattr(backend, "_backend", None)
-    )
-    if history_source is None or not callable(getattr(history_source, "get_history", None)):
+    history_source = get_channels_history_source(backend)
+    if history_source is None:
         _track_bounded_key(seen_event_ids, last_event_id)
         return ()
 
@@ -723,6 +757,14 @@ def _next_sse_wait_timeout(heartbeat_interval: float, deadline: "float | None") 
     return (None, False)
 
 
+async def _finish_prefetched_event_task(task: "asyncio.Task[Any]") -> "None":
+    if task.done():
+        if not task.cancelled():
+            task.exception()
+        return
+    await _run_shielded_cleanup(_cancel_tasks((task,)))
+
+
 async def _sse_event_frames(
     events: "Any",
     *,
@@ -753,9 +795,10 @@ async def _sse_event_frames(
                 if not done:
                     if deadline is not None and time.monotonic() >= deadline:
                         return
-                    if stream_metrics is not None:
-                        stream_metrics.on_heartbeat(scope)
-                    yield {"comment": "ping", "data": None}
+                    if heartbeat_interval > 0:
+                        if stream_metrics is not None:
+                            stream_metrics.on_heartbeat(scope)
+                        yield {"comment": "ping", "data": None}
                     continue
                 try:
                     raw_event = next_event.result()
@@ -771,11 +814,7 @@ async def _sse_event_frames(
             if frame is not None:
                 yield frame
     finally:
-        with anyio.move_on_after(5.0, shield=True):
-            if not next_event.done():
-                next_event.cancel()
-                with contextlib.suppress(asyncio.CancelledError, StopAsyncIteration):
-                    await next_event
+        await _finish_prefetched_event_task(next_event)
 
 
 def _sse_frame_for_event(
@@ -815,74 +854,31 @@ def _append_stream_handler(
     handler_name = f"{spec.scope}_{'sse' if is_sse else 'stream'}"
     route_name = namespace.registration("event", "sse" if is_sse else "stream", spec.scope)
     path = f"/sse{spec.path_suffix}" if is_sse else spec.path_suffix
+    conn_param = "request" if is_sse else "socket"
+    conn_type: "Any" = Request if is_sse else WebSocket
+    return_type: "Any" = ServerSentEvent if is_sse else None
 
-    if is_sse:
-        if param_name is None:
+    async def handler(*args: Any, **kwargs: Any) -> Any:
+        connection = args[0] if args else kwargs[conn_param]
+        key = args[1] if len(args) > 1 else (kwargs[param_name] if param_name is not None else None)
+        result = await relay(connection, spec.scope, key, _build_scope_channel(spec.scope, key, namespace))
+        return cast("ServerSentEvent", result) if is_sse else None
 
-            async def global_handler(request: Request) -> ServerSentEvent:
-                return cast(
-                    "ServerSentEvent",
-                    await relay(request, spec.scope, None, _build_scope_channel(spec.scope, None, namespace)),
-                )
-
-            global_handler.__name__ = handler_name
-            global_handler.__qualname__ = handler_name
-            decorated = asyncapi_message(
-                action="send", payload=QueueEvent, name="QueueEvent", content_type="text/event-stream"
-            )(get(path, name=route_name, media_type="text/event-stream")(global_handler))
-        else:
-
-            async def handler(request: Request, **path_params: str) -> ServerSentEvent:
-                key = path_params[param_name]
-                return cast(
-                    "ServerSentEvent",
-                    await relay(request, spec.scope, key, _build_scope_channel(spec.scope, key, namespace)),
-                )
-
-            handler.__name__ = handler_name
-            handler.__qualname__ = handler_name
-            handler.__signature__ = inspect.Signature(  # type: ignore[attr-defined]
-                [
-                    inspect.Parameter("request", inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=Request),
-                    inspect.Parameter(param_name, inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=FromPath[str]),
-                ],
-                return_annotation=ServerSentEvent,
-            )
-            handler.__annotations__ = {"request": Request, param_name: FromPath[str], "return": ServerSentEvent}
-            decorated = asyncapi_message(
-                action="send", payload=QueueEvent, name="QueueEvent", content_type="text/event-stream"
-            )(get(path, name=route_name, media_type="text/event-stream")(handler))
-        handlers.append(decorated)
-        return
-
-    if param_name is None:
-
-        async def ws_global_handler(socket: "WebSocket") -> None:
-            await relay(socket, spec.scope, None, _build_scope_channel(spec.scope, None, namespace))
-
-        ws_global_handler.__name__ = handler_name
-        ws_global_handler.__qualname__ = handler_name
-        ws_decorated = asyncapi_message(
-            action="send", payload=QueueEvent, name="QueueEvent", content_type="application/json"
-        )(websocket(path, name=route_name)(ws_global_handler))
-        handlers.append(ws_decorated)
-        return
-
-    async def ws_handler(socket: "WebSocket", **path_params: str) -> None:
-        key = path_params[param_name]
-        await relay(socket, spec.scope, key, _build_scope_channel(spec.scope, key, namespace))
-
-    ws_handler.__name__ = handler_name
-    ws_handler.__qualname__ = handler_name
-    ws_handler.__signature__ = inspect.Signature(  # type: ignore[attr-defined]
-        [
-            inspect.Parameter("socket", inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=WebSocket),
-            inspect.Parameter(param_name, inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=FromPath[str]),
-        ],
-        return_annotation=None,
+    params = [inspect.Parameter(conn_param, inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=conn_type)]
+    annotations: "dict[str, Any]" = {conn_param: conn_type, "return": return_type}
+    if param_name is not None:
+        params.append(inspect.Parameter(param_name, inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=FromPath[str]))
+        annotations[param_name] = FromPath[str]
+    handler.__name__ = handler_name
+    handler.__qualname__ = handler_name
+    handler.__signature__ = inspect.Signature(params, return_annotation=return_type)  # type: ignore[attr-defined]
+    handler.__annotations__ = annotations
+    route_decorator = (
+        get(path, name=route_name, media_type="text/event-stream") if is_sse else websocket(path, name=route_name)
     )
-    ws_handler.__annotations__ = {"socket": WebSocket, param_name: FromPath[str], "return": None}
-    ws_decorated = asyncapi_message(
-        action="send", payload=QueueEvent, name="QueueEvent", content_type="application/json"
-    )(websocket(path, name=route_name)(ws_handler))
-    handlers.append(ws_decorated)
+    content_type = "text/event-stream" if is_sse else "application/json"
+    handlers.append(
+        asyncapi_message(action="send", payload=QueueEvent, name="QueueEvent", content_type=content_type)(
+            route_decorator(handler)
+        )
+    )

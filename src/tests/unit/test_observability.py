@@ -658,6 +658,29 @@ async def test_prometheus_auto_enables_with_bare_asgi_prometheus_middleware() ->
     assert config.should_enable_prometheus(wired) is True
 
 
+async def test_otel_auto_enables_with_litestar_opentelemetry_plugin() -> "None":
+    """A Litestar app registering OpenTelemetryPlugin enables queue OTel auto-detection."""
+    pytest.importorskip("opentelemetry")
+
+    from litestar import Litestar
+    from litestar.plugins import InitPlugin
+
+    from litestar_queues.observability import ObservabilityConfig
+
+    class OpenTelemetryPlugin(InitPlugin):
+        def middleware(self, app: "Any") -> "Any":
+            return app
+
+    config = ObservabilityConfig()
+    wired = Litestar(route_handlers=[], plugins=[OpenTelemetryPlugin()])
+    bare = Litestar(route_handlers=[])
+
+    assert config.should_enable_otel(wired) is True
+    assert config.should_enable_otel(bare) is False
+    assert config.should_enable_otel() is False
+    assert ObservabilityConfig(enable_otel=False).should_enable_otel(wired) is False
+
+
 async def test_runtimes_sharing_a_registry_reuse_collectors() -> "None":
     """A service and a worker in one process must not collide on registration."""
     prometheus_client = pytest.importorskip("prometheus_client")

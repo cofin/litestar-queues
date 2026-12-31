@@ -22,8 +22,9 @@ _DIRECTIVE_COMMENT_RE = re.compile(
 )
 
 _APPROVED_NESTED_IMPORTS = {
-    "_cli.py": {"litestar.cli._utils", "litestar_queues.worker.runtime"},
-    "worker/supervisor.py": {"litestar.cli._utils", "litestar_queues.plugin", "multiprocessing.connection"},
+    "_cli.py": {"litestar_queues.worker.runtime"},
+    "_compat.py": {"litestar.cli", "litestar.cli._utils", "litestar.datastructures", "litestar.di"},
+    "worker/supervisor.py": {"litestar_queues._compat", "litestar_queues.plugin", "multiprocessing.connection"},
     "backends/redis/backend.py": {"redis"},
     "backends/sqlspec/backend.py": {"sqlspec.adapters.aiosqlite"},
     "backends/sqlspec/config.py": {"litestar_queues.backends.sqlspec.backend"},
@@ -33,8 +34,6 @@ _APPROVED_NESTED_IMPORTS = {
     "backends/sqlspec/stores/spanner.py": {"google.api_core.exceptions", "sqlspec.adapters.spanner"},
     "backends/valkey/backend.py": {"valkey"},
     "config.py": {
-        "litestar.datastructures",
-        "litestar.di",
         "litestar_queues.backends",
         "litestar_queues.events",
         "litestar_queues.execution",

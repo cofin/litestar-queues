@@ -46,7 +46,9 @@ class EventDeliveryConfig:
 
     def __post_init__(self) -> "None":
         """Validate delivery limits."""
-        if self.max_payload_bytes is not None and self.max_payload_bytes <= 0:
+        if self.max_payload_bytes is not None and (
+            isinstance(self.max_payload_bytes, bool) or self.max_payload_bytes <= 0
+        ):
             msg = "EventDeliveryConfig.max_payload_bytes must be greater than 0."
             raise QueueConfigurationError(msg)
 

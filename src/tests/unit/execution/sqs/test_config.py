@@ -40,3 +40,12 @@ def test_sqs_config_resolves_from_execution_backends_mapping() -> "None":
     queue_config = QueueConfig(execution_backend="local", execution_backends={"sqs": execution_config})
 
     assert _execution_config_from_queue_config(queue_config) is execution_config
+
+
+def test_sqs_config_strips_queue_url_allows_zero_visibility_and_rejects_one() -> "None":
+    config = SqsExecutionConfig(queue_url="  https://sqs.us-east-1.amazonaws.com/123/queue  ", visibility_timeout=0)
+    assert config.queue_url == "https://sqs.us-east-1.amazonaws.com/123/queue"
+    assert config.visibility_timeout == 0
+
+    with pytest.raises(QueueConfigurationError, match="visibility_timeout"):
+        SqsExecutionConfig(queue_url="https://sqs.us-east-1.amazonaws.com/123/queue", visibility_timeout=1)

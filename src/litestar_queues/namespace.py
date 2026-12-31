@@ -83,3 +83,13 @@ class QueueNamespace:
             msg = "Namespace identifier parts must be non-empty strings."
             raise QueueConfigurationError(msg)
         return separator.join(parts)
+
+
+def _is_unquoted_identifier_part(identifier: str) -> bool:
+    """Return whether an identifier part is safe unquoted ASCII text."""
+    return (
+        identifier.isascii()
+        and bool(identifier)
+        and (identifier[0].isalpha() or identifier[0] == "_")
+        and all(character.isalnum() or character == "_" for character in identifier)
+    )

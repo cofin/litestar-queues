@@ -60,13 +60,13 @@ jobs:
         if: ${{ !inputs.coverage }}
         env:
           UV_PYTHON: ${{ inputs.python-version }}
-        run: uv run pytest src/tests/unit src/tests/integration -m "not e2e" -n 2
+        run: uv run pytest src/tests/unit src/tests/integration -m "not e2e" -n 2 --dist loadgroup
 
       - name: Test with coverage
         if: ${{ inputs.coverage }}
         env:
           UV_PYTHON: ${{ inputs.python-version }}
-        run: uv run pytest src/tests/unit src/tests/integration -m "not e2e" --cov=litestar_queues --cov-report=xml -n 2
+        run: uv run pytest src/tests/unit src/tests/integration -m "not e2e" --cov=litestar_queues --cov-report=xml -n 2 --dist loadgroup
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: ${{ inputs.coverage }}

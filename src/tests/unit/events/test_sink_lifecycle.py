@@ -101,13 +101,13 @@ async def test_channels_sink_enters_exact_plugin_context_and_retains_result() ->
     await sink.open()
 
     assert calls == [("enter", plugin.entered)]
-    assert sink._lifecycle_resource is plugin.entered
+    assert sink._lifecycle_opened is True
 
     await sink.close()
     await sink.close()
 
     assert calls == [("enter", plugin.entered), ("exit", (None, None, None))]
-    assert sink._lifecycle_resource is None
+    assert sink._lifecycle_opened is False
 
 
 async def test_channels_sink_uses_public_backend_lifecycle_fallback() -> "None":

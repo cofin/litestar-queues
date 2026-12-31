@@ -26,8 +26,10 @@ from litestar_queues.execution.base import (
     DispatchRepairResult,
     ExecutionCancelResult,
     _close_owned_client,
+    _is_not_found_error,
     _queue_metric_attributes,
     _queue_observability_attributes,
+    _run_repair_page,
 )
 from litestar_queues.execution.cloudtasks.config import (
     CLOUD_TASKS_BACKEND_NAME,
@@ -52,7 +54,6 @@ _GOOGLE_CLOUD_TASKS_PACKAGE = "google-cloud-tasks"
 _CLOUD_TASKS_EXTRA = "cloud-tasks"
 _BACKEND_NAME = CLOUD_TASKS_BACKEND_NAME
 _HTTP_CONFLICT = 409
-_HTTP_NOT_FOUND = 404
 _REPAIRABLE_STATUSES = frozenset({"pending", "scheduled"})
 logger = logging.getLogger(__name__)
 
@@ -234,18 +235,13 @@ class CloudTasksExecutionBackend(BaseExecutionBackend):
                 attributes=_queue_observability_attributes("dispatch", current),
             )
             return await self._schedule_delivery(service, current, allow_any_backend=allow_any_backend)
-        except QueueConfigurationError as exc:
-            _mark_dispatch_span_error(runtime, span)
-            if allow_any_backend:
-                raise
-            await self._report_delivery_failure(service, snapshot, exc, operation=_SCHEDULE)
-            msg = f"Cloud Tasks delivery could not be created for task {snapshot.id}."
-            raise QueueDispatchError(msg, task_id=snapshot.id, committed=True) from exc
         except QueueDispatchError:
             _mark_dispatch_span_error(runtime, span)
             raise
         except Exception as exc:
             _mark_dispatch_span_error(runtime, span)
+            if isinstance(exc, QueueConfigurationError) and allow_any_backend:
+                raise
             await self._report_delivery_failure(service, snapshot, exc, operation=_SCHEDULE)
             msg = f"Cloud Tasks delivery could not be created for task {snapshot.id}."
             raise QueueDispatchError(msg, task_id=snapshot.id, committed=True) from exc
@@ -317,22 +313,11 @@ class CloudTasksExecutionBackend(BaseExecutionBackend):
         page = await service.get_queue_backend().list_dispatch_repair_candidates(_BACKEND_NAME, limit=limit)
         candidates = tuple(replace(record) for record in page.records)
         config = self.execution_config
-        changed = failed = 0
-        unchanged = page.examined - len(candidates)
-        for candidate in candidates:
-            outcome = await self._repair_one(service, candidate, config)
-            if outcome == "changed":
-                changed += 1
-            elif outcome == "failed":
-                failed += 1
-            else:
-                unchanged += 1
-        return DispatchRepairResult(
+        return await _run_repair_page(
+            candidates,
             examined=page.examined,
-            changed=changed,
-            failed=failed,
-            unchanged=unchanged,
             limit_reached=page.limit_reached,
+            repair_one=lambda candidate: self._repair_one(service, candidate, config),
         )
 
     async def close(self) -> "None":
@@ -418,7 +403,7 @@ class CloudTasksExecutionBackend(BaseExecutionBackend):
         try:
             await (await self._get_client()).delete_task(name=task_name, timeout=config.api_timeout)
         except Exception as exc:
-            if _is_not_found(exc):
+            if _is_not_found_error(exc):
                 return ExecutionCancelResult.already_cancelled("Cloud Tasks delivery not found")
             self._logger.warning(
                 "Cloud Tasks delivery deletion failed", exc_info=True, extra={"cloudtasks_task_name": task_name}
@@ -440,7 +425,7 @@ class CloudTasksExecutionBackend(BaseExecutionBackend):
         try:
             await client.get_task(name=task_name, timeout=config.api_timeout)
         except Exception as exc:
-            if _is_not_found(exc):
+            if _is_not_found_error(exc):
                 return False
             raise
         return True
@@ -770,12 +755,3 @@ def _is_already_exists(exc: "BaseException") -> "bool":
         True for an already-exists error.
     """
     return exc.__class__.__name__ == "AlreadyExists" or getattr(exc, "code", None) == _HTTP_CONFLICT
-
-
-def _is_not_found(exc: "BaseException") -> "bool":
-    """Whether an API error reports the named task as absent.
-
-    Returns:
-        True for a not-found error.
-    """
-    return exc.__class__.__name__ == "NotFound" or getattr(exc, "code", None) == _HTTP_NOT_FOUND

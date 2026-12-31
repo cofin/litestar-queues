@@ -216,19 +216,19 @@ test-all: test                                      ## Run all tests
 .PHONY: test-unit
 test-unit:                                          ## Run unit tests only (no Docker required)
 	@echo "${INFO} Running unit tests... 🧪"
-	@uv run pytest src/tests/unit -n auto
+	@uv run pytest src/tests/unit -n auto --dist loadgroup
 	@echo "${OK} Unit tests complete 🧪"
 
 .PHONY: test-integration
 test-integration:                                   ## Run integration tests only (autoskips without Docker)
 	@echo "${INFO} Running integration tests... 🧪"
-	@uv run pytest src/tests/integration -m "not e2e" -n auto
+	@uv run pytest src/tests/integration -m "not e2e" -n auto --dist loadgroup
 	@echo "${OK} Integration tests complete 🧪"
 
 .PHONY: coverage
 coverage:                                           ## Run tests with coverage report
 	@echo "${INFO} Running tests with coverage... 🧪"
-	@uv run pytest src/tests/unit src/tests/integration -m "not e2e" --cov -n auto
+	@uv run pytest src/tests/unit src/tests/integration -m "not e2e" --cov -n auto --dist loadgroup
 	@uv run coverage html >/dev/null 2>&1
 	@uv run coverage xml >/dev/null 2>&1
 	@echo "${OK} Coverage report generated 📊"

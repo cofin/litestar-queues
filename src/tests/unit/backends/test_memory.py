@@ -11,6 +11,7 @@ from litestar_queues import (
     HeartbeatTouch,
     QueueConfig,
     QueueService,
+    StaleTaskRecoveryResult,
     TaskListPage,
     TaskRequest,
     WorkerConfig,
@@ -1193,3 +1194,26 @@ async def test_memory_backend_reconciliation_fences_on_fail_cancel_and_complete(
     )
     assert completed is not None
     assert completed.status == "completed"
+
+
+@pytest.mark.parametrize("limit", [0, -1])
+async def test_memory_backend_non_positive_limits_and_naive_datetimes(limit: "int") -> "None":
+    backend = InMemoryQueueBackend()
+    record = await backend.enqueue("tasks.limits")
+    await backend.set_execution_ref(record.id, "cloudrun", "executions/run-1")
+    claimed = await backend.claim_task(record.id)
+    assert claimed is not None
+
+    assert await backend.list_pending(limit=limit) == []
+    assert await backend.list_running_external(limit=limit) == []
+    assert await backend.requeue_stale_running(stale_after=timedelta(seconds=-1), limit=limit) == (
+        StaleTaskRecoveryResult()
+    )
+    assert await backend.complete_task(record.id, result="ok") is not None
+    assert await backend.list_completed_by_task("tasks.limits", limit=limit) == []
+    assert await backend.cleanup_terminal(datetime.now(UTC) + timedelta(minutes=1), limit=limit) == 0
+
+    naive_past = (datetime.now(UTC) - timedelta(minutes=1)).replace(tzinfo=None)
+    naive_future = (datetime.now(UTC) + timedelta(minutes=1)).replace(tzinfo=None)
+    assert len(await backend.list_completed_by_task("tasks.limits", since=naive_past, limit=10)) == 1
+    assert await backend.cleanup_terminal(naive_future, limit=10) == 1

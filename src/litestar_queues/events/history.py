@@ -5,6 +5,7 @@ from math import isfinite
 from typing import TYPE_CHECKING, Any, Protocol
 
 from litestar_queues.exceptions import QueueConfigurationError
+from litestar_queues.namespace import _is_unquoted_identifier_part
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -377,13 +378,3 @@ class QueueEventLog(Protocol):
     ) -> "int":
         """Delete persisted event history records older than `before` matching the retention filter."""
         ...
-
-
-def _is_unquoted_identifier_part(identifier: "str") -> "bool":
-    """Return whether an identifier part is safe unquoted text."""
-    return (
-        identifier.isascii()
-        and bool(identifier)
-        and (identifier[0].isalpha() or identifier[0] == "_")
-        and all(character.isalnum() or character == "_" for character in identifier)
-    )

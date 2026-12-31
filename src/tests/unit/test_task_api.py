@@ -993,3 +993,23 @@ def test_load_task_modules_accepts_arbitrary_sequence(tmp_path: "Any", monkeypat
         assert "seq.loaded" in get_task_registry()
     finally:
         sys.modules.pop(module_name, None)
+
+
+@pytest.mark.parametrize("bad_timeout", [0, -1.0, float("nan"), float("inf")])
+def test_task_rejects_non_positive_or_non_finite_timeout(bad_timeout: "float") -> "None":
+    with pytest.raises(QueueConfigurationError, match="finite positive"):
+
+        @task("tests.bad_timeout", timeout=bad_timeout)
+        async def _fn() -> "None":
+            return None
+
+
+@pytest.mark.parametrize(
+    "schedule_kwargs", [{"resident_only": True}, {"timezone": "America/New_York"}, {"initial_delay": 5}, {"jitter": 1}]
+)
+def test_task_rejects_schedule_only_options_without_cron_or_interval(schedule_kwargs: "dict[str, Any]") -> "None":
+    with pytest.raises(ValueError, match=r"cron.*interval"):
+
+        @task("tests.schedule_only_opt", **schedule_kwargs)
+        async def _fn() -> "None":
+            return None

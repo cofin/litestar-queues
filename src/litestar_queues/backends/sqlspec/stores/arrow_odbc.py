@@ -14,7 +14,6 @@ if TYPE_CHECKING:
 __all__ = ("ArrowOdbcQueueStore",)
 
 _SUPPORTED_TARGET_DIALECT = "mssql"
-_UNRESOLVED_DIALECTS = frozenset({"", "sqlite"})
 _TARGET_DIALECT_PATTERNS = (
     ("mssql", ("sql server", "sqlserver", "microsoft sql", "msodbcsql")),
     ("oracle", ("oracle",)),
@@ -121,7 +120,7 @@ def _resolve_target_dialect(config: "Any") -> "str":
     statement_dialect = _normalize_target_dialect(getattr(statement_config, "dialect", None))
     if statement_dialect == _SUPPORTED_TARGET_DIALECT:
         return statement_dialect
-    if statement_dialect is not None and statement_dialect not in _UNRESOLVED_DIALECTS:
+    if statement_dialect is not None:
         raise _unsupported_target_error(statement_dialect)
 
     for candidate in _iter_metadata_targets(config):

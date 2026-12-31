@@ -32,15 +32,7 @@ _LIFECYCLE_EVENT_TYPES = frozenset({
     "task.claim_lost",
     "task.stale_failed",
 })
-_TERMINAL_EVENT_TYPES = frozenset({
-    "task.completed",
-    "task.failed",
-    "task.cancelled",
-    "task.interrupted",
-    "task.expired",
-    "task.claim_lost",
-    "task.stale_failed",
-})
+_TERMINAL_EVENT_TYPES = _LIFECYCLE_EVENT_TYPES - {"task.started"}
 _VALID_OVERFLOW_POLICIES = frozenset({"drop_oldest", "drop_newest", "block", "error"})
 
 
@@ -314,14 +306,7 @@ class QueueEventPublisher:
 
 
 def _dedupe(channels: "Sequence[str]") -> "tuple[str, ...]":
-    seen: "set[str]" = set()
-    resolved: "list[str]" = []
-    for channel in channels:
-        if channel in seen:
-            continue
-        seen.add(channel)
-        resolved.append(channel)
-    return tuple(resolved)
+    return tuple(dict.fromkeys(channels))
 
 
 def _event_transport(sink: "QueueEventSink") -> "str":

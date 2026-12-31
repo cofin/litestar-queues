@@ -76,6 +76,19 @@ class DispatchRepairCandidates:
     """Whether the candidate scan consumed the full caller limit."""
 
 
+def coerce_task_status(value: "Any", *, source: "str") -> "TaskStatus":
+    """Validate and narrow a raw storage status value to ``TaskStatus``.
+
+    Raises:
+        ValueError: If ``value`` is not a recognized task status.
+    """
+    status = str(value)
+    if status not in VALID_TASK_STATUSES:
+        msg = f"Unknown queued task status from {source}: {status!r}"
+        raise ValueError(msg)
+    return cast("TaskStatus", status)
+
+
 def interruption_count(record: "QueuedTaskRecord") -> "int":
     """Return how many times an attempt has been interrupted by a shutdown.
 
@@ -440,7 +453,7 @@ class BaseQueueBackend:
                 return claimed
         return None
 
-    async def claim_many(  # noqa: C901
+    async def claim_many(
         self,
         *,
         limit: "int",
@@ -489,15 +502,10 @@ class BaseQueueBackend:
                 if claimed.queue in remaining:
                     remaining[claimed.queue] -= 1
                 continue
-            eligible_queues = tuple(queue for queue in queues if remaining.get(queue, 1) > 0)
-            if queues and not eligible_queues:
-                break
-            claimed = await self.claim_next(queues=eligible_queues or queues, execution_backend=execution_backend)
+            claimed = await self.claim_next(queues=queues, execution_backend=execution_backend)
             if claimed is None:
                 break
             records.append(claimed)
-            if claimed.queue in remaining:
-                remaining[claimed.queue] -= 1
         return records
 
     async def claim_many_with_expired(

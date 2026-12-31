@@ -21,8 +21,6 @@ if TYPE_CHECKING:
 
 __all__ = ("DATABASE_NAME", "EphemeralServerContext")
 
-logger = logging.getLogger(__name__)
-
 DATABASE_NAME = "queue.sqlite3"
 _DIRECTORY_MODE = 0o700
 _FILE_MODE = 0o600
@@ -144,8 +142,9 @@ def _unlink_within_deadline(target: "Path") -> "bool":
         return True
 
 
-def _remove_directory_within_deadline(directory: "Path", *, runtime_logger: "logging.Logger" = logger) -> "None":
+def _remove_directory_within_deadline(directory: "Path", *, runtime_logger: "logging.Logger | None" = None) -> "None":
     """Remove the private directory once it is empty, or warn and leave it."""
+    active_logger = runtime_logger if runtime_logger is not None else logging.getLogger(__name__)
     deadline = time.monotonic() + _CLEANUP_DEADLINE
     while True:
         try:
@@ -154,7 +153,7 @@ def _remove_directory_within_deadline(directory: "Path", *, runtime_logger: "log
             return
         except OSError:
             if time.monotonic() >= deadline:
-                runtime_logger.warning(_CLEANUP_WARNING)
+                active_logger.warning(_CLEANUP_WARNING)
                 return
             time.sleep(_CLEANUP_RETRY)
             continue

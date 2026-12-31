@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, ClassVar, Literal
 from urllib.parse import urlsplit
 
 from litestar_queues.exceptions import QueueConfigurationError
+from litestar_queues.execution.base import resolve_execution_config
 
 if TYPE_CHECKING:
     from litestar_queues.config import QueueConfig
@@ -62,13 +63,12 @@ class RabbitMQExecutionConfig:
 
 
 def _execution_config_from_queue_config(config: "QueueConfig | None") -> "RabbitMQExecutionConfig":
-    if config is not None:
-        execution_config: "object" = config.execution_backend
-        if not isinstance(execution_config, RabbitMQExecutionConfig):
-            execution_config = config.resolved_execution_backends().get("rabbitmq")
-        if isinstance(execution_config, RabbitMQExecutionConfig):
-            if execution_config.queue_name is None:
-                return replace(execution_config, queue_name=config.names.resource("rabbitmq"))
-            return execution_config
-    msg = "RabbitMQ execution requires QueueConfig.execution_backend=RabbitMQExecutionConfig(...)."
-    raise QueueConfigurationError(msg)
+    resolved = resolve_execution_config(
+        config,
+        RabbitMQExecutionConfig,
+        backend_name="rabbitmq",
+        error_message="RabbitMQ execution requires QueueConfig.execution_backend=RabbitMQExecutionConfig(...).",
+    )
+    if resolved.queue_name is None and config is not None:
+        return replace(resolved, queue_name=config.names.resource("rabbitmq"))
+    return resolved

@@ -17,7 +17,7 @@ from litestar_queues.namespace import DEFAULT_NAMESPACE, QueueNamespace
 from litestar_queues.typing import OPENTELEMETRY_INSTALLED, PROMETHEUS_INSTALLED
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
 
     from litestar import Litestar
 
@@ -169,25 +169,39 @@ class ObservabilityConfig:
     duration_buckets: "tuple[float, ...]" = field(default=DEFAULT_DURATION_BUCKETS)
     """Prometheus histogram buckets, in seconds, for queue duration metrics."""
 
+    @staticmethod
+    def _should_enable_telemetry(
+        flag: "bool | None",
+        *,
+        installed: "bool",
+        package_name: "str",
+        extra: "str",
+        app: "Litestar | None",
+        detect: "Callable[[Litestar], bool]",
+    ) -> "bool":
+        if flag is True:
+            if not installed:
+                raise MissingDependencyError(package_name, extra)
+            return True
+        if flag is False or not installed or app is None:
+            return False
+        return detect(app)
+
     def should_enable_otel(self, app: "Litestar | None" = None) -> "bool":
         """Return whether OpenTelemetry should be enabled.
 
         Returns:
             Whether OpenTelemetry tracing and metrics should be enabled.
         """
-        if self.enable_otel is True:
-            if not OPENTELEMETRY_INSTALLED:
-                package_name = "opentelemetry"
-                extra = "otel"
-                raise MissingDependencyError(package_name, extra)
-            return True
-        if self.enable_otel is False:
-            return False
-        if not OPENTELEMETRY_INSTALLED:
-            return False
-        return app is not None and any(
-            plugin.__class__.__name__ == "OpenTelemetryPlugin"
-            for plugin in getattr(getattr(app, "plugins", None), "plugins", ())
+        return self._should_enable_telemetry(
+            self.enable_otel,
+            installed=OPENTELEMETRY_INSTALLED,
+            package_name="opentelemetry",
+            extra="otel",
+            app=app,
+            detect=lambda current_app: any(
+                plugin.__class__.__name__ == "OpenTelemetryPlugin" for plugin in getattr(current_app, "plugins", ())
+            ),
         )
 
     def should_enable_prometheus(self, app: "Litestar | None" = None) -> "bool":
@@ -196,17 +210,14 @@ class ObservabilityConfig:
         Returns:
             Whether Prometheus metrics should be enabled.
         """
-        if self.enable_prometheus is True:
-            if not PROMETHEUS_INSTALLED:
-                package_name = "prometheus_client"
-                extra = "prometheus"
-                raise MissingDependencyError(package_name, extra)
-            return True
-        if self.enable_prometheus is False:
-            return False
-        if not PROMETHEUS_INSTALLED:
-            return False
-        return app is not None and _has_prometheus_middleware(app)
+        return self._should_enable_telemetry(
+            self.enable_prometheus,
+            installed=PROMETHEUS_INSTALLED,
+            package_name="prometheus_client",
+            extra="prometheus",
+            app=app,
+            detect=_has_prometheus_middleware,
+        )
 
     def should_enable_sqlcommenter(self, app: "Litestar | None" = None) -> "bool":
         """Return whether SQLCommenter attribution should be enabled.
@@ -462,53 +473,68 @@ class QueueObservabilityRuntime:
             return None
         return cast("object | None", _queue_typing.otel_propagate.extract(carrier))
 
+    def _prepare_metric(
+        self, name: "str", *, kind: "str | None", unit: "str | None", attributes: "Mapping[str, str]"
+    ) -> "tuple[str, str] | None":
+        if not self.enabled:
+            return None
+        canonical = self._canonical_name(name)
+        if kind is not None:
+            _validate_transport_metric(canonical, kind=kind, unit=unit, attributes=attributes)
+        return canonical, self._runtime_name(name)
+
     def record_counter(self, name: "str", value: "int" = 1, *, attributes: "Mapping[str, str]") -> "None":
         """Record a counter value for enabled metrics sinks."""
-        if not self.enabled:
+        prepared = self._prepare_metric(name, kind="counter", unit=None, attributes=attributes)
+        if prepared is None:
             return
-        canonical = self._canonical_name(name)
-        _validate_transport_metric(canonical, kind="counter", unit=None, attributes=attributes)
-        name = self._runtime_name(name)
+        canonical, runtime_name = prepared
         if self._otel_enabled:
-            counter = self._get_otel_instrument(self._counters, name, lambda meter: meter.create_counter(name))
+            counter = self._get_otel_instrument(
+                self._counters, runtime_name, lambda meter: meter.create_counter(runtime_name)
+            )
             counter.add(value, attributes=dict(attributes))
         if self._prometheus_enabled:
             collector = self._prometheus_collector(
-                _queue_typing.PrometheusCounter, name, _counter_name(canonical, self._metric_prefix()), attributes
+                _queue_typing.PrometheusCounter,
+                runtime_name,
+                _counter_name(canonical, self._metric_prefix()),
+                attributes,
             )
             collector.labels(**dict(attributes)).inc(value)
 
     def record_gauge_delta(self, name: "str", delta: "int" = 1, *, attributes: "Mapping[str, str]") -> "None":
         """Record a gauge delta for enabled metrics sinks."""
-        if not self.enabled:
+        prepared = self._prepare_metric(name, kind=None, unit=None, attributes=attributes)
+        if prepared is None:
             return
-        canonical = self._canonical_name(name)
-        name = self._runtime_name(name)
+        canonical, runtime_name = prepared
         if self._otel_enabled:
-            gauge = self._get_otel_instrument(self._gauges, name, lambda meter: meter.create_up_down_counter(name))
+            gauge = self._get_otel_instrument(
+                self._gauges, runtime_name, lambda meter: meter.create_up_down_counter(runtime_name)
+            )
             gauge.add(delta, attributes=dict(attributes))
         if self._prometheus_enabled:
             collector = self._prometheus_collector(
-                _queue_typing.PrometheusGauge, name, _counter_name(canonical, self._metric_prefix()), attributes
+                _queue_typing.PrometheusGauge, runtime_name, _counter_name(canonical, self._metric_prefix()), attributes
             )
             collector.labels(**dict(attributes)).inc(delta)
 
     def record_duration(self, name: "str", seconds: "float", *, attributes: "Mapping[str, str]") -> "None":
         """Record a duration for enabled metrics sinks."""
-        if not self.enabled:
+        prepared = self._prepare_metric(name, kind="duration", unit="s", attributes=attributes)
+        if prepared is None:
             return
-        canonical = self._canonical_name(name)
-        _validate_transport_metric(canonical, kind="duration", unit="s", attributes=attributes)
-        name = self._runtime_name(name)
+        canonical, runtime_name = prepared
         if self._otel_enabled:
             histogram = self._get_otel_instrument(
-                self._durations, name, lambda meter: meter.create_histogram(name, unit="s")
+                self._durations, runtime_name, lambda meter: meter.create_histogram(runtime_name, unit="s")
             )
             histogram.record(seconds, attributes=dict(attributes))
         if self._prometheus_enabled:
             collector = self._prometheus_collector(
                 _queue_typing.PrometheusHistogram,
-                name,
+                runtime_name,
                 _duration_name(canonical, self._metric_prefix()),
                 attributes,
                 buckets=self._config.duration_buckets if self._config is not None else DEFAULT_DURATION_BUCKETS,
@@ -517,21 +543,20 @@ class QueueObservabilityRuntime:
 
     def record_histogram(self, name: "str", value: "float", *, unit: "str", attributes: "Mapping[str, str]") -> "None":
         """Record a non-duration histogram sample for enabled metric sinks."""
-        if not self.enabled:
+        prepared = self._prepare_metric(name, kind="histogram", unit=unit, attributes=attributes)
+        if prepared is None:
             return
-        canonical = self._canonical_name(name)
-        _validate_transport_metric(canonical, kind="histogram", unit=unit, attributes=attributes)
-        name = self._runtime_name(name)
+        canonical, runtime_name = prepared
         if self._otel_enabled:
-            key = (name, unit)
+            key = (runtime_name, unit)
             histogram = self._get_otel_instrument(
-                self._histograms, key, lambda meter: meter.create_histogram(name, unit=unit)
+                self._histograms, key, lambda meter: meter.create_histogram(runtime_name, unit=unit)
             )
             histogram.record(value, attributes=dict(attributes))
         if self._prometheus_enabled:
             collector = self._prometheus_collector(
                 _queue_typing.PrometheusHistogram,
-                name,
+                runtime_name,
                 _histogram_name(canonical, unit, self._metric_prefix()),
                 attributes,
                 buckets=_VALUE_HISTOGRAM_BUCKETS,

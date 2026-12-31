@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 from sqlalchemy.engine import make_url
 
 from litestar_queues.backends._notification_wait import PendingNativeRead
-from litestar_queues.exceptions import QueueConfigurationError
+from litestar_queues.exceptions import MissingDependencyError, QueueConfigurationError
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -129,6 +129,9 @@ class _AsyncpgNotificationListener:
         connection = await self._connect()
         try:
             await connection.add_listener(self._channel, self._handle_notification)
+            add_termination_listener = getattr(connection, "add_termination_listener", None)
+            if callable(add_termination_listener):
+                add_termination_listener(self._handle_termination)
         except BaseException:
             with suppress(Exception):
                 await connection.close()
@@ -139,13 +142,13 @@ class _AsyncpgNotificationListener:
         await self.start()
         if not self._pending_read.has_pending and self._event.is_set():
             self._event.clear()
-            return True
+            return self._connection is not None and not self._connection.is_closed()
         task = await self._pending_read.race(self._event.wait, timeout)
-        if task is None:
+        if task is None or task.cancelled():
             return False
         task.result()
         self._event.clear()
-        return True
+        return self._connection is not None and not self._connection.is_closed()
 
     async def close(self) -> "None":
         await self._pending_read.aclose()
@@ -154,6 +157,10 @@ class _AsyncpgNotificationListener:
         if connection is None:
             return
         try:
+            remove_termination_listener = getattr(connection, "remove_termination_listener", None)
+            if callable(remove_termination_listener):
+                with suppress(Exception):
+                    remove_termination_listener(self._handle_termination)
             with suppress(Exception):
                 await connection.remove_listener(self._channel, self._handle_notification)
         finally:
@@ -164,8 +171,8 @@ class _AsyncpgNotificationListener:
         try:
             asyncpg = import_module("asyncpg")
         except ImportError as exc:
-            msg = "SQLAlchemyBackendConfig.worker_wakeups=True for postgresql+asyncpg requires asyncpg."
-            raise QueueConfigurationError(msg) from exc
+            package = "asyncpg"
+            raise MissingDependencyError(package) from exc
         kwargs = dict(self._connect_args)
         kwargs.pop("async_creator_fn", None)
         kwargs.pop("prepared_statement_cache_size", None)
@@ -174,6 +181,11 @@ class _AsyncpgNotificationListener:
         return await cast("Any", asyncpg).connect(dsn=self._dsn, **kwargs)
 
     def _handle_notification(self, _connection: "Any", _pid: "int", _channel: "str", _payload: "str") -> "None":
+        self._event.set()
+
+    def _handle_termination(self, connection: "Any") -> "None":
+        if self._connection is connection:
+            self._connection = None
         self._event.set()
 
 
@@ -237,8 +249,8 @@ class _PsycopgNotificationListener:
         try:
             psycopg = import_module("psycopg")
         except ImportError as exc:
-            msg = "SQLAlchemyBackendConfig.worker_wakeups=True for postgresql+psycopg requires psycopg."
-            raise QueueConfigurationError(msg) from exc
+            package = "psycopg"
+            raise MissingDependencyError(package) from exc
         kwargs = dict(self._connect_args)
         kwargs.pop("async_creator_fn", None)
         kwargs.pop("conninfo", None)

@@ -53,8 +53,13 @@ _ADAPTER_STORE_TYPES: "dict[str, type[SQLSpecQueueStore]]" = {
     "sqlite": SqliteQueueStore,
 }
 _ADBC_SQLITE_DIALECT = "sqlite"
-_ASYNC_OR_SYNC_ADAPTER_NAMES = frozenset({"cockroach_psycopg", "mysqlconnector", "oracledb", "psycopg"})
-_SUPPORTED_ADAPTER_NAMES = frozenset(_ADAPTER_STORE_TYPES) | _ASYNC_OR_SYNC_ADAPTER_NAMES | {"adbc"}
+_ASYNC_OR_SYNC_STORE_TYPES: "dict[str, tuple[type[SQLSpecQueueStore], type[SQLSpecQueueStore]]]" = {
+    "cockroach_psycopg": (CockroachPsycopgAsyncQueueStore, CockroachPsycopgSyncQueueStore),
+    "mysqlconnector": (MysqlConnectorAsyncQueueStore, MysqlConnectorSyncQueueStore),
+    "oracledb": (OracledbAsyncQueueStore, OracledbSyncQueueStore),
+    "psycopg": (PsycopgAsyncQueueStore, PsycopgSyncQueueStore),
+}
+_SUPPORTED_ADAPTER_NAMES = frozenset(_ADAPTER_STORE_TYPES) | frozenset(_ASYNC_OR_SYNC_STORE_TYPES) | {"adbc"}
 
 
 def create_queue_store(
@@ -102,22 +107,9 @@ def _adapter_store_type(
     name = _adapter_name(config)
     if name == "adbc":
         return _adbc_store_type(config)
-    if name == "mysqlconnector":
-        return _async_or_sync_store_type(
-            config, async_store_type=MysqlConnectorAsyncQueueStore, sync_store_type=MysqlConnectorSyncQueueStore
-        )
-    if name == "oracledb":
-        return _async_or_sync_store_type(
-            config, async_store_type=OracledbAsyncQueueStore, sync_store_type=OracledbSyncQueueStore
-        )
-    if name == "psycopg":
-        return _async_or_sync_store_type(
-            config, async_store_type=PsycopgAsyncQueueStore, sync_store_type=PsycopgSyncQueueStore
-        )
-    if name == "cockroach_psycopg":
-        return _async_or_sync_store_type(
-            config, async_store_type=CockroachPsycopgAsyncQueueStore, sync_store_type=CockroachPsycopgSyncQueueStore
-        )
+    if name in _ASYNC_OR_SYNC_STORE_TYPES:
+        async_store_type, sync_store_type = _ASYNC_OR_SYNC_STORE_TYPES[name]
+        return async_store_type if config.is_async else sync_store_type
     if name in _ADAPTER_STORE_TYPES:
         return _ADAPTER_STORE_TYPES[name]
     if name:
@@ -138,14 +130,3 @@ def _adbc_store_type(config: "SQLSpecStoreConfig") -> "type[SQLSpecQueueStore]":
         f"resolved dialect was {resolved_dialect!r}."
     )
     raise QueueConfigurationError(msg)
-
-
-def _async_or_sync_store_type(
-    config: "SQLSpecStoreConfig",
-    *,
-    async_store_type: "type[SQLSpecQueueStore]",
-    sync_store_type: "type[SQLSpecQueueStore]",
-) -> "type[SQLSpecQueueStore]":
-    if config.is_async:
-        return async_store_type
-    return sync_store_type

@@ -16,25 +16,31 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast, get_args
 
-import click
 from litestar.serialization import encode_json
 
+from litestar_queues._compat import load_litestar_cli_helpers
 from litestar_queues._environment import CONFIG_FACTORY_ENV, TASK_ID_ENV
 from litestar_queues.config import execution_backend_name, queue_backend_name
 from litestar_queues.consumer import TaskExitCode, _run_task, run_task
-from litestar_queues.exceptions import QueueConfigurationError
+from litestar_queues.exceptions import MissingDependencyError, QueueConfigurationError
 from litestar_queues.execution import get_execution_backend, get_execution_backend_class
 from litestar_queues.execution.base import BaseConsumerExecutionBackend
-from litestar_queues.maintenance import QueueMaintenanceService
+from litestar_queues.maintenance import PHASE_ORDER, QueueMaintenanceService
 from litestar_queues.models import TaskStatus
 from litestar_queues.plugin import QueuePlugin
 from litestar_queues.task import get_task_registry, load_task_modules
 
+try:
+    import click
+except ImportError as exc:
+    _CLICK_PACKAGE = "click"
+    _CLI_EXTRA = "cli"
+    raise MissingDependencyError(_CLICK_PACKAGE, _CLI_EXTRA) from exc
+
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import AsyncIterator, Callable, Sequence
 
     from litestar import Litestar
-    from litestar.cli._utils import LitestarEnv
 
     from litestar_queues.maintenance import MaintenancePhase, QueueMaintenanceSummary
     from litestar_queues.models import QueuedTaskRecord
@@ -119,6 +125,13 @@ def _reject_self_dispatching_execution(plugin: "QueuePlugin") -> "None":
         raise click.ClickException(msg)
 
 
+def _resolve_cli_plugin(ctx: "click.Context", command: "str") -> "tuple[Any, QueuePlugin]":
+    env = _ensure_env(ctx)
+    plugin = _resolve_plugin(env)
+    _reject_ephemeral_storage(plugin, command)
+    return env, plugin
+
+
 @click.group(name="queues", help="litestar-queues operations.")
 def queues_group() -> "None":
     pass
@@ -142,10 +155,8 @@ def queues_group() -> "None":
 def run_command(
     ctx: "click.Context", queues: "tuple[str, ...]", max_concurrency: "int | None", drain_timeout: "float | None"
 ) -> "None":
-    env = _ensure_env(ctx)
-    plugin = _resolve_plugin(env)
+    env, plugin = _resolve_cli_plugin(ctx, "run")
     config = plugin.config
-    _reject_ephemeral_storage(plugin, "run")
     if queue_backend_name(config.queue_backend) == "memory":
         raise click.ClickException(_MEMORY_UNREACHABLE)
     _reject_inline_execution(plugin)
@@ -173,9 +184,7 @@ def run_command(
 def run_consumer_command(
     ctx: "click.Context", backend: "str", max_concurrency: "int | None", drain_timeout: "float | None"
 ) -> "None":
-    env = _ensure_env(ctx)
-    plugin = _resolve_plugin(env)
-    _reject_ephemeral_storage(plugin, "run-consumer")
+    env, plugin = _resolve_cli_plugin(ctx, "run-consumer")
     if queue_backend_name(plugin.config.queue_backend) == "memory":
         raise click.ClickException(_MEMORY_UNREACHABLE.replace("queues run", "queues run-consumer"))
     resolved = plugin.config.resolved_execution_backends()
@@ -206,7 +215,7 @@ async def _run_consumer(
         load_task_modules(plugin.config.task_modules)
 
     watchdog = ShutdownWatchdog(plugin.config.worker.hard_exit_timeout)
-    stop_count = 0
+    stop = _CLIStopCoordinator(watchdog=watchdog)
     try:
         async with plugin.open_worker_service(app) as service, service:
             consumer = service.get_execution_backend(backend)
@@ -216,27 +225,18 @@ async def _run_consumer(
             task = asyncio.create_task(
                 consumer.run_consumer(service, max_concurrency=max_concurrency, drain_timeout=drain_timeout)
             )
-
-            def stop(signum: "int" = int(signal.SIGTERM)) -> "None":
-                nonlocal stop_count
-                stop_count += 1
-                if stop_count > FORCE_STOP_SIGNAL_COUNT:
-                    watchdog.exit_now(signum)
-                    return
-                if stop_count >= FORCE_STOP_SIGNAL_COUNT:
-                    watchdog.arm(signum)
-                task.cancel()
-
-            _install_stop_signal_handlers(asyncio.get_running_loop(), stop, watchdog)
+            stop.on_stop = task.cancel
+            restore_signals = _install_stop_signal_handlers(asyncio.get_running_loop(), stop.request_stop, watchdog)
             try:
                 await task
             finally:
+                restore_signals()
                 if not task.done():
                     task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
                         await task
     except asyncio.CancelledError:
-        return 2 if stop_count > 1 else 0
+        return 2 if stop.stop_count > 1 else 0
     finally:
         watchdog.disarm()
     return 0
@@ -246,9 +246,7 @@ async def _run_consumer(
 @click.option("--queue", "queue_filter", default=None, help="Count only records in this queue.")
 @click.option("--json", "as_json", is_flag=True, help="Emit machine-readable JSON.")
 def status_command(ctx: "click.Context", queue_filter: "str | None", as_json: "bool") -> "None":
-    env = _ensure_env(ctx)
-    plugin = _resolve_plugin(env)
-    _reject_ephemeral_storage(plugin, "status")
+    _, plugin = _resolve_cli_plugin(ctx, "status")
     exit_code = asyncio.run(_status_run(plugin, queue_filter, as_json))
     ctx.exit(exit_code)
 
@@ -279,9 +277,7 @@ def list_command(
     as_json: "bool",
 ) -> "None":
     """List queued task records matching optional filters."""
-    env = _ensure_env(ctx)
-    plugin = _resolve_plugin(env)
-    _reject_ephemeral_storage(plugin, "list")
+    _, plugin = _resolve_cli_plugin(ctx, "list")
     exit_code = asyncio.run(
         _list_run(
             plugin,
@@ -302,9 +298,7 @@ def list_command(
 )
 @click.option("--minutes", type=click.IntRange(min=1), default=5, help="Staleness threshold in minutes (default 5).")
 def scheduler_health_command(ctx: "click.Context", minutes: "int") -> "None":
-    env = _ensure_env(ctx)
-    plugin = _resolve_plugin(env)
-    _reject_ephemeral_storage(plugin, "scheduler-health")
+    _, plugin = _resolve_cli_plugin(ctx, "scheduler-health")
     exit_code = asyncio.run(_scheduler_health_run(plugin, minutes))
     ctx.exit(exit_code)
 
@@ -344,14 +338,12 @@ def run_task_command(
     "--phase",
     "phases",
     multiple=True,
-    type=click.Choice(["expire", "external", "stale", "schedules", "terminal", "events"]),
+    type=click.Choice(PHASE_ORDER),
     help="Maintenance phase to run. Repeatable; defaults to every configured phase. Only narrows configuration.",
 )
 @click.option("--json", "as_json", is_flag=True, help="Emit machine-readable JSON.")
 def run_maintenance_command(ctx: "click.Context", phases: "tuple[str, ...]", as_json: "bool") -> "None":
-    env = _ensure_env(ctx)
-    plugin = _resolve_plugin(env)
-    _reject_ephemeral_storage(plugin, "run-maintenance")
+    env, plugin = _resolve_cli_plugin(ctx, "run-maintenance")
     exit_code = asyncio.run(_maintain_run(plugin, phases, as_json, app=env.app))
     ctx.exit(exit_code)
 
@@ -515,7 +507,7 @@ async def _run_worker(
     )
     watchdog = ShutdownWatchdog(config.worker.hard_exit_timeout)
     stop = _CLIStopCoordinator(watchdog=watchdog)
-    _install_stop_signal_handlers(asyncio.get_running_loop(), stop.request_stop, watchdog)
+    restore_signals = _install_stop_signal_handlers(asyncio.get_running_loop(), stop.request_stop, watchdog)
 
     def announce_ready() -> "None":
         click.echo("litestar queues worker started", err=True)
@@ -530,6 +522,7 @@ async def _run_worker(
         logging.getLogger(config.names.logger("cli")).exception("Standalone queue worker failed")
         return int(WorkerRunResult.CRASHED)
     finally:
+        restore_signals()
         watchdog.disarm()
     return int(result)
 
@@ -543,13 +536,16 @@ class _CLIStopCoordinator:
     the operator has asked three times and the loop is demonstrably stuck.
     """
 
-    __slots__ = ("force", "graceful", "stop_count", "watchdog")
+    __slots__ = ("force", "graceful", "on_stop", "stop_count", "watchdog")
 
-    def __init__(self, watchdog: "ShutdownWatchdog | None" = None) -> "None":
+    def __init__(
+        self, watchdog: "ShutdownWatchdog | None" = None, *, on_stop: "Callable[[], Any] | None" = None
+    ) -> "None":
         self.graceful = asyncio.Event()
         self.force = asyncio.Event()
         self.stop_count = 0
         self.watchdog = watchdog
+        self.on_stop = on_stop
 
     def request_stop(self, signum: "int" = signal.SIGTERM) -> "None":
         self.stop_count += 1
@@ -561,18 +557,27 @@ class _CLIStopCoordinator:
             if self.watchdog is not None:
                 self.watchdog.arm(signum)
         self.graceful.set()
+        if self.on_stop is not None:
+            self.on_stop()
 
 
-async def _status_run(plugin: "QueuePlugin", queue_filter: "str | None", as_json: "bool") -> "int":
+@contextlib.asynccontextmanager
+async def _open_cli_service(plugin: "QueuePlugin") -> "AsyncIterator[QueueService]":
     service = plugin.get_service()
     try:
         await service.open()
-        stats = await service.get_statistics(queue=queue_filter)
+        yield service
+    finally:
+        await service.close()
+
+
+async def _status_run(plugin: "QueuePlugin", queue_filter: "str | None", as_json: "bool") -> "int":
+    try:
+        async with _open_cli_service(plugin) as service:
+            stats = await service.get_statistics(queue=queue_filter)
     except Exception as exc:
         click.echo(f"error: {exc}", err=True)
         return 1
-    finally:
-        await service.close()
 
     payload: "dict[str, int]" = {
         "pending": stats.pending,
@@ -612,22 +617,19 @@ async def _list_run(
     Forwards ``statuses or None`` so an omitted ``--status`` flag queries every
     status instead of hitting the empty-sequence fast path.
     """
-    service = plugin.get_service()
     try:
-        await service.open()
-        page = await service.list_tasks(
-            status=cast("tuple[TaskStatus, ...] | None", statuses or None),
-            queue=queue_filter,
-            task_name=task_name,
-            key=key,
-            limit=limit,
-            offset=offset,
-        )
+        async with _open_cli_service(plugin) as service:
+            page = await service.list_tasks(
+                status=cast("tuple[TaskStatus, ...] | None", statuses or None),
+                queue=queue_filter,
+                task_name=task_name,
+                key=key,
+                limit=limit,
+                offset=offset,
+            )
     except Exception as exc:
         click.echo(f"error: {exc}", err=True)
         return 1
-    finally:
-        await service.close()
 
     if as_json:
         payload: "dict[str, Any]" = {
@@ -706,12 +708,8 @@ async def _scheduler_health_run(plugin: "QueuePlugin", minutes: "int") -> "int":
         return 3
 
     since = datetime.now(UTC) - timedelta(minutes=minutes)
-    service = plugin.get_service()
-    try:
-        await service.open()
+    async with _open_cli_service(plugin) as service:
         records = await service.get_queue_backend().list_completed_by_task(canary, since=since, limit=1)
-    finally:
-        await service.close()
 
     if records:
         click.echo(f"healthy: {canary} completed {records[0].completed_at!s}")
@@ -722,8 +720,10 @@ async def _scheduler_health_run(plugin: "QueuePlugin", minutes: "int") -> "int":
 
 def _install_stop_signal_handlers(
     loop: "asyncio.AbstractEventLoop", on_stop: "Callable[[int], None]", watchdog: "ShutdownWatchdog"
-) -> "None":
+) -> "Callable[[], None]":
     fallback_signal_count = 0
+    loop_signals: "list[signal.Signals]" = []
+    fallback_previous: "list[tuple[signal.Signals, Any]]" = []
 
     def handle_signal(handled: "int", _frame: "object") -> "None":
         nonlocal fallback_signal_count
@@ -738,18 +738,32 @@ def _install_stop_signal_handlers(
     for sig in (signal.SIGTERM, signal.SIGINT):
         try:
             loop.add_signal_handler(sig, partial(on_stop, int(sig)))
+            loop_signals.append(sig)
         except NotImplementedError:
+            previous = signal.getsignal(sig)
             signal.signal(sig, handle_signal)
+            fallback_previous.append((sig, previous))
+
+    def restore() -> "None":
+        for sig in loop_signals:
+            with contextlib.suppress(NotImplementedError, RuntimeError):
+                if not loop.is_closed():
+                    loop.remove_signal_handler(sig)
+        for sig, previous in fallback_previous:
+            with contextlib.suppress(ValueError, OSError):
+                signal.signal(sig, previous)
+
+    return restore
 
 
 def _try_resolve_app_plugin(ctx: "click.Context") -> "tuple[Litestar, QueuePlugin] | None":
-    from litestar.cli._utils import LitestarCLIException, LitestarEnv
+    litestar_env_cls, litestar_cli_exc = load_litestar_cli_helpers()
 
-    if not isinstance(ctx.obj, LitestarEnv) and not callable(ctx.obj):
+    if not isinstance(ctx.obj, litestar_env_cls) and not callable(ctx.obj):
         return None
     try:
         env = _ensure_env(ctx)
-    except LitestarCLIException:
+    except litestar_cli_exc:
         return None
     if os.environ.get(CONFIG_FACTORY_ENV):
         return None
@@ -776,15 +790,15 @@ async def _run_task_with_plugin(
     return int(exit_code)
 
 
-def _ensure_env(ctx: "click.Context") -> "LitestarEnv":
-    from litestar.cli._utils import LitestarEnv
+def _ensure_env(ctx: "click.Context") -> "Any":
+    litestar_env_cls, _ = load_litestar_cli_helpers()
 
-    if not isinstance(ctx.obj, LitestarEnv):
+    if not isinstance(ctx.obj, litestar_env_cls):
         ctx.obj = ctx.obj()
-    return ctx.ensure_object(LitestarEnv)
+    return ctx.ensure_object(litestar_env_cls)
 
 
-def _resolve_plugin(env: "LitestarEnv") -> "QueuePlugin":
+def _resolve_plugin(env: "Any") -> "QueuePlugin":
     for plugin in env.app.plugins:
         if isinstance(plugin, QueuePlugin):
             return plugin

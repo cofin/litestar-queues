@@ -502,6 +502,9 @@ class TaskResult(Generic[T_Result_co]):
         if not _is_finite_number(poll_interval) or poll_interval <= 0:
             msg = "TaskResult.wait() poll_interval must be a positive finite number."
             raise ValueError(msg)
+        if timeout is not None and (not _is_finite_number(timeout) or timeout < 0):
+            msg = "TaskResult.wait() timeout must be a non-negative finite number."
+            raise ValueError(msg)
         loop = asyncio.get_running_loop()
         start = loop.time()
         backend = self._service.get_queue_backend() if self._service is not None else None
@@ -945,9 +948,6 @@ class Task(Generic[P, T_co]):
         actor: "QueueEventActor | Callable[[], QueueEventActor] | None" = None,
     ) -> "Task[P, T_co]":
         """Return a configured copy with enqueue overrides."""
-        _validate_schedule_and_expiration_args(
-            scheduled_at=scheduled_at, run_after=run_after, expires_at=expires_at, expires_in=expires_in
-        )
         if key is not None or unique_by is not None:
             resolved_key = key
             resolved_unique_by = unique_by
@@ -955,25 +955,22 @@ class Task(Generic[P, T_co]):
             resolved_key = self._key
             resolved_unique_by = self._unique_by
 
-        if run_after is not None:
-            resolved_run_after: "float | timedelta | None" = run_after
-            resolved_scheduled_at: "datetime | None" = None
-        elif scheduled_at is not None:
-            resolved_run_after = None
-            resolved_scheduled_at = scheduled_at
-        else:
-            resolved_run_after = self._run_after
-            resolved_scheduled_at = self._scheduled_at
-
-        if expires_in is not None:
-            resolved_expires_in: "float | timedelta | None" = expires_in
-            resolved_expires_at: "datetime | None" = None
-        elif expires_at is not None:
-            resolved_expires_in = None
-            resolved_expires_at = expires_at
-        else:
-            resolved_expires_in = self._expires_in
-            resolved_expires_at = self._expires_at
+        resolved_run_after, resolved_scheduled_at = _resolve_exclusive_override(
+            run_after,
+            scheduled_at,
+            self._run_after,
+            self._scheduled_at,
+            first_name="scheduled_at",
+            second_name="run_after",
+        )
+        resolved_expires_in, resolved_expires_at = _resolve_exclusive_override(
+            expires_in,
+            expires_at,
+            self._expires_in,
+            self._expires_at,
+            first_name="expires_in",
+            second_name="expires_at",
+        )
 
         if metadata is None:
             resolved_metadata = self._metadata
@@ -1130,10 +1127,7 @@ def load_task_modules(modules: "Sequence[str]", *, force_reload: "bool" = False)
     for module_name in modules:
         if module_name in _loaded_modules and not force_reload:
             continue
-        if force_reload and module_name in sys.modules:
-            module = reload(sys.modules[module_name])
-        else:
-            module = import_module(module_name)
+        module = _import_or_reload(module_name, force_reload=force_reload)
         child_count = _load_child_modules(module, force_reload=force_reload)
         _loaded_modules.add(module_name)
         loaded += 1 + child_count
@@ -1161,7 +1155,7 @@ def discover_tasks(package: "str", subpackage: "str" = "jobs", *, force_reload: 
         ModuleNotFoundError: If ``package`` cannot be imported, or if it
             resolves to a plain module rather than a package.
     """
-    root = reload(sys.modules[package]) if force_reload and package in sys.modules else import_module(package)
+    root = _import_or_reload(package, force_reload=force_reload)
     if not hasattr(root, "__path__"):
         msg = f"discover_tasks requires a package; {package!r} is a module"
         raise ModuleNotFoundError(msg)
@@ -1180,10 +1174,7 @@ def discover_tasks(package: "str", subpackage: "str" = "jobs", *, force_reload: 
     for module_name in matched:
         if module_name in _loaded_modules and not force_reload:
             continue
-        if force_reload and module_name in sys.modules:
-            reload(sys.modules[module_name])
-        else:
-            import_module(module_name)
+        _import_or_reload(module_name, force_reload=force_reload)
         _loaded_modules.add(module_name)
 
     return tuple(sorted(_task_registry.keys()))
@@ -1293,6 +1284,13 @@ def task(
     if cron is not None and interval is not None:
         msg = "Cannot specify both cron and interval"
         raise ValueError(msg)
+    if (
+        cron is None
+        and interval is None
+        and (resident_only or timezone != "UTC" or bool(initial_delay) or bool(jitter))
+    ):
+        msg = "Schedule options (resident_only, timezone, initial_delay, jitter) require cron or interval."
+        raise ValueError(msg)
 
     explicit_name = name if name is not None else (func_or_name if isinstance(func_or_name, str) else None)
     schedule = (
@@ -1396,6 +1394,9 @@ def _validate_finite_number(name: "str", value: "object") -> "float":
 def _validate_task_timeout(timeout: "object") -> "None":
     if isinstance(timeout, bool):
         msg = "Task timeout must not be a bool."
+        raise QueueConfigurationError(msg)
+    if timeout is not None and (not _is_finite_number(timeout) or timeout <= 0):
+        msg = "Task timeout must be a finite positive number."
         raise QueueConfigurationError(msg)
 
 
@@ -1538,16 +1539,23 @@ def _cron_day_matches(parsed: "_ParsedCron", *, day: "int", weekday: "int") -> "
     return day_matches and weekday_matches
 
 
+def _resolve_exclusive_override(
+    new_first: "Any", new_second: "Any", old_first: "Any", old_second: "Any", *, first_name: "str", second_name: "str"
+) -> "tuple[Any, Any]":
+    if new_first is not None and new_second is not None:
+        msg = f"Cannot specify both {first_name} and {second_name}."
+        raise ValueError(msg)
+    if new_first is not None:
+        return new_first, None
+    if new_second is not None:
+        return None, new_second
+    return old_first, old_second
+
+
 def _is_valid_local_time(value: "datetime", tz: "tzinfo") -> "bool":
     round_tripped = value.astimezone(UTC).astimezone(tz)
     return (
-        round_tripped.year == value.year
-        and round_tripped.month == value.month
-        and round_tripped.day == value.day
-        and round_tripped.hour == value.hour
-        and round_tripped.minute == value.minute
-        and round_tripped.second == value.second
-        and round_tripped.microsecond == value.microsecond
+        round_tripped.replace(tzinfo=None) == value.replace(tzinfo=None)
         and round_tripped.fold == value.fold
         and round_tripped.utcoffset() == value.utcoffset()
     )
@@ -1686,6 +1694,12 @@ def _raise_for_unsupported_cron_syntax(original: "str", expression: "str") -> "N
     raise ValueError(msg)
 
 
+def _import_or_reload(module_name: "str", *, force_reload: "bool") -> "ModuleType":
+    if force_reload and module_name in sys.modules:
+        return reload(sys.modules[module_name])
+    return import_module(module_name)
+
+
 def _load_child_modules(module: "ModuleType", *, force_reload: "bool") -> "int":
     if not hasattr(module, "__path__"):
         return 0
@@ -1696,10 +1710,7 @@ def _load_child_modules(module: "ModuleType", *, force_reload: "bool") -> "int":
     ):
         if not force_reload and (is_package or module_name in _loaded_modules):
             continue
-        if force_reload and module_name in sys.modules:
-            reload(sys.modules[module_name])
-        else:
-            import_module(module_name)
+        _import_or_reload(module_name, force_reload=force_reload)
         _loaded_modules.add(module_name)
         loaded += 1
     return loaded

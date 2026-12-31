@@ -14,18 +14,31 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 from uuid import UUID
 
+from litestar_queues.backends._transitions import ACTIVE_STATUSES as _ACTIVE_STATUSES
+from litestar_queues.backends._transitions import (
+    apply_assign_worker,
+    apply_cancel_task,
+    apply_claim_task,
+    apply_complete_task,
+    apply_fail_task,
+    apply_finalize_external_dispatch,
+    apply_interrupt_task,
+    apply_release_external_dispatch,
+    apply_replace_execution_ref,
+    apply_reserve_external_dispatch,
+    apply_set_execution_ref,
+    apply_stale_recovery,
+    apply_touch_heartbeat,
+    build_new_record,
+    build_record_from_request,
+    expire_record,
+)
 from litestar_queues.backends.base import (
-    STALE_HEARTBEAT_ERROR,
     BaseQueueBackend,
     DispatchRepairCandidates,
-    attempts_consumed,
-    interruption_count,
     is_external_dispatch_reservation,
     normalize_task_list_query,
     record_matches_filters,
-    retry_schedule,
-    stale_requeue_error,
-    stale_requeue_priority,
 )
 from litestar_queues.backends.ephemeral.codec import record_from_payload, record_to_payload
 from litestar_queues.backends.ephemeral.event_log import EphemeralQueueEventLog
@@ -39,6 +52,7 @@ from litestar_queues.backends.ephemeral.schema import (
 )
 from litestar_queues.exceptions import QueueConfigurationError
 from litestar_queues.models import (
+    TERMINAL_STATUSES,
     HeartbeatTouchResult,
     QueueBackendCapabilities,
     QueuedTaskRecord,
@@ -46,6 +60,7 @@ from litestar_queues.models import (
     StaleTaskRecoveryResult,
     TaskListPage,
     TaskReservation,
+    _ensure_utc_datetime,
 )
 
 if TYPE_CHECKING:
@@ -62,8 +77,7 @@ __all__ = ("EphemeralQueueBackend",)
 
 T = TypeVar("T")
 
-_ACTIVE_STATUSES = ("pending", "scheduled")
-_TERMINAL_STATUSES = ("completed", "failed", "cancelled", "expired")
+_TERMINAL_STATUSES = tuple(sorted(TERMINAL_STATUSES))
 _FETCH_BATCH_SIZE = 64
 _IN_CHUNK_SIZE = 500
 _MIN_POLL = 0.01
@@ -83,7 +97,7 @@ def _utc_now() -> "datetime":
 
 
 def _iso(value: "datetime | None") -> "str | None":
-    return None if value is None else value.astimezone(UTC).isoformat()
+    return None if value is None else _ensure_utc_datetime(value).isoformat()
 
 
 def _columns(record: "QueuedTaskRecord") -> "tuple[Any, ...]":
@@ -164,15 +178,9 @@ def _apply_heartbeat_touches(
             result.missed_task_ids.add(touch.task_id)
             continue
         record = _decode(row)
-        if record.status != "running":
+        if not apply_touch_heartbeat(record, touch, now=now):
             result.missed_task_ids.add(touch.task_id)
             continue
-        if touch.expected_retry_count is not None and record.retry_count != touch.expected_retry_count:
-            result.missed_task_ids.add(touch.task_id)
-            continue
-        record.heartbeat_at = now
-        if touch.metadata_patch:
-            record.metadata.update(touch.metadata_patch)
         _write(connection, record)
         result.touched_task_ids.add(touch.task_id)
     return result
@@ -362,26 +370,22 @@ class EphemeralQueueBackend(BaseQueueBackend):
         Returns:
             The stored or pre-existing queue record.
         """
-        now = _utc_now()
-        record = QueuedTaskRecord(
-            task_name=task_name,
+        record = build_new_record(
+            task_name,
             args=args,
-            kwargs=dict(kwargs or {}),
+            kwargs=kwargs,
             queue=queue,
-            execution_backend=execution_backend,
-            execution_profile=execution_profile,
-            status="scheduled" if scheduled_at is not None and scheduled_at > _utc_now() else "pending",
             priority=priority,
             max_retries=max_retries,
             scheduled_at=scheduled_at,
             expires_at=expires_at,
             key=key,
-            metadata=dict(metadata or {}),
-            created_at=now,
-            queued_at=now,
+            execution_backend=execution_backend,
+            execution_profile=execution_profile,
+            metadata=metadata,
+            now=_utc_now(),
+            task_id=id,
         )
-        if id is not None:
-            record.id = id
 
         def operation(connection: "sqlite3.Connection") -> "tuple[QueuedTaskRecord, bool]":
             if key is not None:
@@ -414,25 +418,7 @@ class EphemeralQueueBackend(BaseQueueBackend):
                     if existing is not None:
                         records.append(existing)
                         continue
-                record = QueuedTaskRecord(
-                    task_name=request.task_name,
-                    args=request.args,
-                    kwargs=dict(request.kwargs or {}),
-                    queue=request.queue,
-                    execution_backend=request.execution_backend,
-                    execution_profile=request.execution_profile,
-                    status=(
-                        "scheduled" if request.scheduled_at is not None and request.scheduled_at > now else "pending"
-                    ),
-                    priority=request.priority,
-                    max_retries=request.max_retries,
-                    scheduled_at=request.scheduled_at,
-                    expires_at=request.expires_at,
-                    key=request.key,
-                    metadata=dict(request.metadata or {}),
-                    created_at=now,
-                    queued_at=now,
-                )
+                record = build_record_from_request(request, now=now)
                 _insert(connection, record)
                 records.append(record)
             return records
@@ -485,14 +471,15 @@ class EphemeralQueueBackend(BaseQueueBackend):
         self, task_id: "UUID", *, worker_id: "str", expected_retry_count: "int"
     ) -> "QueuedTaskRecord | None":
         """Fenced update assigning `worker_id` to a running task generation."""
-
-        def mutate(record: "QueuedTaskRecord") -> "bool":
-            if record.status != "running" or record.retry_count != expected_retry_count:
-                return False
-            record.worker_id = worker_id
-            return True
-
-        return await self._transaction(lambda connection: _mutate_record(connection, task_id, mutate))
+        return await self._transaction(
+            lambda connection: _mutate_record(
+                connection,
+                task_id,
+                lambda record: apply_assign_worker(
+                    record, worker_id=worker_id, expected_retry_count=expected_retry_count
+                ),
+            )
+        )
 
     async def get_task_by_key(self, key: "str") -> "QueuedTaskRecord | None":
         """Return the newest record stored under ``key``.
@@ -637,24 +624,19 @@ class EphemeralQueueBackend(BaseQueueBackend):
             if row is None:
                 return None, None
             record = _decode(row)
-            if (
-                record.status not in _ACTIVE_STATUSES
-                or not record.is_due
-                or is_external_dispatch_reservation(record.execution_ref)
-                or (expected_retry_count is not None and record.retry_count != expected_retry_count)
-                or (expected_execution_ref is not None and record.execution_ref != expected_execution_ref)
-            ):
-                return None, None
-            now = _utc_now()
-            if record.execution_ref is None and record.expires_at is not None and record.expires_at <= now:
-                _expire_record(record, now)
+            claimed, expired = apply_claim_task(
+                record,
+                now=_utc_now(),
+                expected_retry_count=expected_retry_count,
+                expected_execution_ref=expected_execution_ref,
+            )
+            if claimed:
+                _write(connection, record)
+                return record, None
+            if expired:
                 _write(connection, record)
                 return None, record
-            record.status = "running"
-            record.started_at = now
-            record.heartbeat_at = now
-            _write(connection, record)
-            return record, None
+            return None, None
 
         return await self._transaction(operation)
 
@@ -693,7 +675,7 @@ class EphemeralQueueBackend(BaseQueueBackend):
             now_iso = _iso(now)
             expired = _select_expired_for_claim(connection, now_iso, queues, execution_backend)
             for record in expired:
-                _expire_record(record, now)
+                expire_record(record, now)
                 _write(connection, record)
             claimed = _select_claimable(
                 connection,
@@ -742,7 +724,7 @@ class EphemeralQueueBackend(BaseQueueBackend):
             finally:
                 cursor.close()
             for record in expired:
-                _expire_record(record, now)
+                expire_record(record, now)
                 _write(connection, record)
             return expired
 
@@ -824,23 +806,17 @@ class EphemeralQueueBackend(BaseQueueBackend):
             if row is None:
                 return None
             record = _decode(row)
-            now = _utc_now()
-            if (
-                record.status not in _ACTIVE_STATUSES
-                or not record.is_due
-                or record.execution_ref is not None
-                or (expected_retry_count is not None and record.retry_count != expected_retry_count)
-            ):
-                return None
-            if record.expires_at is not None and record.expires_at <= now:
-                _expire_record(record, now)
+            reserved, expired = apply_reserve_external_dispatch(
+                record,
+                now=_utc_now(),
+                execution_backend=execution_backend,
+                reservation_ref=reservation_ref,
+                execution_profile=execution_profile,
+                expected_retry_count=expected_retry_count,
+            )
+            if reserved or expired:
                 _write(connection, record)
-                return None
-            record.execution_backend = execution_backend
-            record.execution_profile = execution_profile
-            record.execution_ref = reservation_ref
-            _write(connection, record)
-            return record
+            return record if reserved else None
 
         return await self._transaction(operation)
 
@@ -848,18 +824,18 @@ class EphemeralQueueBackend(BaseQueueBackend):
         self, task_id: "UUID", expected_retry_count: "int", expected_execution_ref: "str"
     ) -> "QueuedTaskRecord | None":
         """Clear a matching external execution reference on an active task record."""
-
-        def mutate(record: "QueuedTaskRecord") -> "bool":
-            if (
-                record.status not in _ACTIVE_STATUSES
-                or record.retry_count != expected_retry_count
-                or record.execution_ref != expected_execution_ref
-            ):
-                return False
-            record.execution_ref = None
-            return True
-
-        record = await self._transaction(lambda connection: _mutate_record(connection, task_id, mutate))
+        record = await self._transaction(
+            lambda connection: _mutate_record(
+                connection,
+                task_id,
+                lambda rec: apply_replace_execution_ref(
+                    rec,
+                    expected_retry_count=expected_retry_count,
+                    expected_execution_ref=expected_execution_ref,
+                    execution_ref=None,
+                ),
+            )
+        )
         if record is not None:
             await self.notify_new_task(record)
         return record
@@ -868,18 +844,18 @@ class EphemeralQueueBackend(BaseQueueBackend):
         self, task_id: "UUID", expected_retry_count: "int", expected_execution_ref: "str", execution_ref: "str"
     ) -> "QueuedTaskRecord | None":
         """Atomically rotate an active external execution reference under a retry fence."""
-
-        def mutate(record: "QueuedTaskRecord") -> "bool":
-            if (
-                record.status not in _ACTIVE_STATUSES
-                or record.retry_count != expected_retry_count
-                or record.execution_ref != expected_execution_ref
-            ):
-                return False
-            record.execution_ref = execution_ref
-            return True
-
-        return await self._transaction(lambda connection: _mutate_record(connection, task_id, mutate))
+        return await self._transaction(
+            lambda connection: _mutate_record(
+                connection,
+                task_id,
+                lambda rec: apply_replace_execution_ref(
+                    rec,
+                    expected_retry_count=expected_retry_count,
+                    expected_execution_ref=expected_execution_ref,
+                    execution_ref=execution_ref,
+                ),
+            )
+        )
 
     async def release_external_dispatch(
         self,
@@ -890,16 +866,18 @@ class EphemeralQueueBackend(BaseQueueBackend):
         execution_profile: "str | None" = None,
     ) -> "QueuedTaskRecord | None":
         """Release a matching external dispatch reservation back to pending dispatch."""
-
-        def mutate(record: "QueuedTaskRecord") -> "bool":
-            if record.execution_ref != reservation_ref:
-                return False
-            record.execution_backend = execution_backend
-            record.execution_profile = execution_profile
-            record.execution_ref = None
-            return True
-
-        record = await self._transaction(lambda connection: _mutate_record(connection, task_id, mutate))
+        record = await self._transaction(
+            lambda connection: _mutate_record(
+                connection,
+                task_id,
+                lambda rec: apply_release_external_dispatch(
+                    rec,
+                    reservation_ref=reservation_ref,
+                    execution_backend=execution_backend,
+                    execution_profile=execution_profile,
+                ),
+            )
+        )
         if record is not None:
             await self.notify_new_task(record)
         return record
@@ -914,16 +892,19 @@ class EphemeralQueueBackend(BaseQueueBackend):
         execution_profile: "str | None" = None,
     ) -> "QueuedTaskRecord | None":
         """Replace an owned external dispatch reservation with the provider's execution reference."""
-
-        def mutate(record: "QueuedTaskRecord") -> "bool":
-            if record.execution_ref != reservation_ref or record.status not in _ACTIVE_STATUSES:
-                return False
-            record.execution_backend = execution_backend
-            record.execution_profile = execution_profile
-            record.execution_ref = execution_ref
-            return True
-
-        return await self._transaction(lambda connection: _mutate_record(connection, task_id, mutate))
+        return await self._transaction(
+            lambda connection: _mutate_record(
+                connection,
+                task_id,
+                lambda rec: apply_finalize_external_dispatch(
+                    rec,
+                    reservation_ref=reservation_ref,
+                    execution_backend=execution_backend,
+                    execution_ref=execution_ref,
+                    execution_profile=execution_profile,
+                ),
+            )
+        )
 
     async def complete_task(
         self,
@@ -938,22 +919,19 @@ class EphemeralQueueBackend(BaseQueueBackend):
         Returns:
             The completed record, or ``None`` when fencing rejected the update.
         """
-
-        def operation(connection: "sqlite3.Connection") -> "QueuedTaskRecord | None":
-            record = _locked_record(
-                connection, task_id, expected_retry_count, expected_execution_ref=expected_execution_ref
+        return await self._transaction(
+            lambda connection: _mutate_record(
+                connection,
+                task_id,
+                lambda rec: apply_complete_task(
+                    rec,
+                    result=result,
+                    now=_utc_now(),
+                    expected_retry_count=expected_retry_count,
+                    expected_execution_ref=expected_execution_ref,
+                ),
             )
-            if record is None:
-                return None
-            record.status = "completed"
-            record.completed_at = _utc_now()
-            record.heartbeat_at = None
-            record.result = result
-            record.error = None
-            _write(connection, record)
-            return record
-
-        return await self._transaction(operation)
+        )
 
     async def fail_task(
         self,
@@ -973,36 +951,24 @@ class EphemeralQueueBackend(BaseQueueBackend):
         Returns:
             The updated record, or ``None`` when fencing rejected the update.
         """
-
-        def operation(connection: "sqlite3.Connection") -> "QueuedTaskRecord | None":
-            record = _locked_record(
+        return await self._transaction(
+            lambda connection: _mutate_record(
                 connection,
                 task_id,
-                expected_retry_count,
-                expected_execution_ref=expected_execution_ref,
-                expected_status=expected_status,
+                lambda rec: apply_fail_task(
+                    rec,
+                    error=error,
+                    retry=retry,
+                    now=_utc_now(),
+                    retry_at=retry_at,
+                    queued_at=queued_at,
+                    expected_retry_count=expected_retry_count,
+                    expected_execution_ref=expected_execution_ref,
+                    expected_status=expected_status,
+                    clear_execution_ref=clear_execution_ref,
+                ),
             )
-            if record is None:
-                return None
-            record.error = error
-            if retry and attempts_consumed(record) < record.max_retries:
-                now = queued_at or _utc_now()
-                record.retry_count += 1
-                record.queued_at = now
-                record.scheduled_at = retry_at
-                record.status = "scheduled" if retry_at is not None and retry_at > now else "pending"
-                record.started_at = None
-                record.heartbeat_at = None
-                if clear_execution_ref:
-                    record.execution_ref = None
-            else:
-                record.status = "failed"
-                record.completed_at = _utc_now()
-                record.heartbeat_at = None
-            _write(connection, record)
-            return record
-
-        return await self._transaction(operation)
+        )
 
     async def cancel_task(
         self,
@@ -1017,47 +983,36 @@ class EphemeralQueueBackend(BaseQueueBackend):
         Returns:
             True when the record moved to cancelled.
         """
-        statuses = (*_ACTIVE_STATUSES, "running") if include_running else _ACTIVE_STATUSES
-
-        def mutate(record: "QueuedTaskRecord") -> "bool":
-            if (
-                record.status not in statuses
-                or (expected_retry_count is not None and record.retry_count != expected_retry_count)
-                or (expected_execution_ref is not None and record.execution_ref != expected_execution_ref)
-            ):
-                return False
-            record.status = "cancelled"
-            record.completed_at = _utc_now()
-            record.heartbeat_at = None
-            return True
-
-        return await self._transaction(lambda connection: _mutate_record(connection, task_id, mutate)) is not None
+        return (
+            await self._transaction(
+                lambda connection: _mutate_record(
+                    connection,
+                    task_id,
+                    lambda rec: apply_cancel_task(
+                        rec,
+                        now=_utc_now(),
+                        include_running=include_running,
+                        expected_retry_count=expected_retry_count,
+                        expected_execution_ref=expected_execution_ref,
+                    ),
+                )
+            )
+            is not None
+        )
 
     async def interrupt_task(
         self, task_id: "UUID", *, expected_retry_count: "int", worker_id: "str", queued_at: "datetime"
     ) -> "QueuedTaskRecord | None":
         """Fenced shutdown-interruption requeue that increments `retry_count` and `metadata['interruptions']`."""
-
-        def mutate(record: "QueuedTaskRecord") -> "bool":
-            if (
-                record.status != "running"
-                or record.retry_count != expected_retry_count
-                or record.worker_id != worker_id
-            ):
-                return False
-            record.status = "pending"
-            record.queued_at = queued_at
-            record.scheduled_at = None
-            record.started_at = None
-            record.heartbeat_at = None
-            record.completed_at = None
-            record.execution_ref = None
-            record.worker_id = None
-            record.metadata["interruptions"] = interruption_count(record) + 1
-            record.retry_count += 1
-            return True
-
-        return await self._transaction(lambda connection: _mutate_record(connection, task_id, mutate))
+        return await self._transaction(
+            lambda connection: _mutate_record(
+                connection,
+                task_id,
+                lambda rec: apply_interrupt_task(
+                    rec, expected_retry_count=expected_retry_count, worker_id=worker_id, queued_at=queued_at
+                ),
+            )
+        )
 
     async def cancel_tasks(
         self,
@@ -1174,31 +1129,7 @@ class EphemeralQueueBackend(BaseQueueBackend):
                 values.append(limit)
             candidates = _decode_all(connection.execute(sql, values).fetchall())
             for record in candidates:
-                requeue_on_stale = record.metadata.get("requeue_on_stale", True) is not False
-                if requeue_on_stale and attempts_consumed(record) < record.max_retries:
-                    queued_at, retry_at = retry_schedule(record, now=now)
-                    record.status = "scheduled" if retry_at is not None else "pending"
-                    record.queued_at = queued_at
-                    record.scheduled_at = retry_at
-                    record.priority = stale_requeue_priority(record.priority, policy)
-                    record.started_at = None
-                    record.heartbeat_at = None
-                    record.execution_ref = None
-                    record.error = stale_requeue_error(record.error)
-                    record.retry_count += 1
-                    result.requeued += 1
-                    result.requeued_task_ids.append(record.id)
-                    _write(connection, record)
-                    continue
-                record.status = "failed"
-                record.completed_at = now
-                record.heartbeat_at = None
-                record.error = STALE_HEARTBEAT_ERROR
-                result.failed += 1
-                result.failed_task_ids.append(record.id)
-                if not requeue_on_stale:
-                    result.handler_needed += 1
-                    result.handler_needed_task_ids.append(record.id)
+                apply_stale_recovery(record, now=now, policy=policy, result=result)
                 _write(connection, record)
             return result
 
@@ -1212,14 +1143,18 @@ class EphemeralQueueBackend(BaseQueueBackend):
         Returns:
             The updated record, or ``None`` when it does not exist.
         """
-
-        def mutate(record: "QueuedTaskRecord") -> "bool":
-            record.execution_backend = execution_backend
-            record.execution_profile = execution_profile
-            record.execution_ref = execution_ref
-            return True
-
-        return await self._transaction(lambda connection: _mutate_record(connection, task_id, mutate))
+        return await self._transaction(
+            lambda connection: _mutate_record(
+                connection,
+                task_id,
+                lambda rec: apply_set_execution_ref(
+                    rec,
+                    execution_backend=execution_backend,
+                    execution_ref=execution_ref,
+                    execution_profile=execution_profile,
+                ),
+            )
+        )
 
     async def set_execution_backend(
         self, task_id: "UUID", execution_backend: "str", *, execution_profile: "str | None" = None
@@ -1229,14 +1164,15 @@ class EphemeralQueueBackend(BaseQueueBackend):
         Returns:
             The updated record, or ``None`` when it does not exist.
         """
-
-        def mutate(record: "QueuedTaskRecord") -> "bool":
-            record.execution_backend = execution_backend
-            record.execution_profile = execution_profile
-            record.execution_ref = None
-            return True
-
-        record = await self._transaction(lambda connection: _mutate_record(connection, task_id, mutate))
+        record = await self._transaction(
+            lambda connection: _mutate_record(
+                connection,
+                task_id,
+                lambda rec: apply_set_execution_ref(
+                    rec, execution_backend=execution_backend, execution_ref=None, execution_profile=execution_profile
+                ),
+            )
+        )
         if record is not None:
             await self.notify_new_task(record)
         return record
@@ -1247,6 +1183,8 @@ class EphemeralQueueBackend(BaseQueueBackend):
         Returns:
             Matching records ordered by start time.
         """
+        if limit is not None and limit <= 0:
+            return []
 
         def operation(connection: "sqlite3.Connection") -> "list[QueuedTaskRecord]":
             placeholders = ",".join("?" * len(_TERMINAL_STATUSES))
@@ -1291,6 +1229,8 @@ class EphemeralQueueBackend(BaseQueueBackend):
         Returns:
             Completed records, newest first.
         """
+        if limit <= 0:
+            return []
 
         def operation(connection: "sqlite3.Connection") -> "list[QueuedTaskRecord]":
             sql = "SELECT payload FROM queue_task WHERE task_name = ? AND status = 'completed' AND completed_at IS NOT NULL"
@@ -1310,6 +1250,8 @@ class EphemeralQueueBackend(BaseQueueBackend):
         Returns:
             The number of removed records.
         """
+        if limit is not None and limit <= 0:
+            return 0
 
         def operation(connection: "sqlite3.Connection") -> "int":
             placeholders = ",".join("?" * len(_TERMINAL_STATUSES))
@@ -1341,7 +1283,7 @@ class EphemeralQueueBackend(BaseQueueBackend):
                 "SELECT token, expires_at FROM queue_maintenance WHERE name = ?", (name,)
             ).fetchone()
             if row is not None:
-                expires_at = datetime.fromisoformat(str(row["expires_at"]))
+                expires_at = _ensure_utc_datetime(datetime.fromisoformat(str(row["expires_at"])))
                 if expires_at > now and str(row["token"]) != token:
                     return False
             connection.execute(
@@ -1504,7 +1446,7 @@ class EphemeralQueueBackend(BaseQueueBackend):
         next_due = await self._run(operation)
         if next_due is None:
             return None
-        return max((datetime.fromisoformat(next_due) - _utc_now()).total_seconds(), 0.0)
+        return max((_ensure_utc_datetime(datetime.fromisoformat(next_due)) - _utc_now()).total_seconds(), 0.0)
 
     async def clear(self) -> "None":
         """Remove every stored row."""
@@ -1530,12 +1472,6 @@ def _active_by_key(connection: "sqlite3.Connection", key: "str") -> "QueuedTaskR
     sql = f"SELECT payload FROM queue_task WHERE task_key = ? AND status NOT IN ({placeholders}) LIMIT 1"  # noqa: S608 - bound placeholders only
     row = connection.execute(sql, (key, *_TERMINAL_STATUSES)).fetchone()
     return None if row is None else _decode(row)
-
-
-def _expire_record(record: "QueuedTaskRecord", completed_at: "datetime") -> "None":
-    record.status = "expired"
-    record.completed_at = completed_at
-    record.heartbeat_at = None
 
 
 def _select_expired_for_claim(
@@ -1603,30 +1539,6 @@ def _select_claimable(
     return claimed
 
 
-def _locked_record(
-    connection: "sqlite3.Connection",
-    task_id: "UUID",
-    expected_retry_count: "int | None",
-    *,
-    expected_execution_ref: "str | None" = None,
-    expected_status: 'Literal["running", "unclaimed"]' = "running",
-) -> "QueuedTaskRecord | None":
-    row = connection.execute("SELECT payload FROM queue_task WHERE id = ?", (str(task_id),)).fetchone()
-    if row is None:
-        return None
-    record = _decode(row)
-    if expected_status == "unclaimed":
-        if record.status not in _ACTIVE_STATUSES:
-            return None
-    elif (expected_retry_count is not None or expected_execution_ref is not None) and record.status != "running":
-        return None
-    if expected_retry_count is not None and record.retry_count != expected_retry_count:
-        return None
-    if expected_execution_ref is not None and record.execution_ref != expected_execution_ref:
-        return None
-    return record
-
-
 def _reservation(connection: "sqlite3.Connection", key: "str") -> "TaskReservation | None":
     row = connection.execute(
         "SELECT identity_key, task_id, task_name, created_at FROM queue_reservation WHERE identity_key = ?", (key,)
@@ -1637,5 +1549,5 @@ def _reservation(connection: "sqlite3.Connection", key: "str") -> "TaskReservati
         key=str(row["identity_key"]),
         task_id=UUID(str(row["task_id"])),
         task_name=str(row["task_name"]),
-        created_at=datetime.fromisoformat(str(row["created_at"])),
+        created_at=_ensure_utc_datetime(datetime.fromisoformat(str(row["created_at"]))),
     )

@@ -12,10 +12,9 @@ from typing import TYPE_CHECKING, Any
 from sqlspec import sql
 from sqlspec.utils.text import split_qualified_identifier
 
-from litestar_queues.backends.sqlspec.maintenance import _oracle_ddl_block
 from litestar_queues.backends.sqlspec.schema import task_reservation_table_name_for, validate_table_name
 from litestar_queues.backends.sqlspec.stores._dialects import _NVARCHAR_MAX_THRESHOLD, _quote_tsql_identifier
-from litestar_queues.backends.sqlspec.stores.base import SQLSpecQueueStore, _adapter_name
+from litestar_queues.backends.sqlspec.stores.base import _adapter_name, _CompanionStoreMixin, _oracle_ddl_block
 
 if TYPE_CHECKING:
     from sqlspec.builder import CreateTable, Delete, Insert, Select
@@ -35,7 +34,7 @@ _RESERVATION_COLUMNS = ("identity_key", "task_id", "task_name", "created_at")
 _MSSQL_ADAPTERS = frozenset({"pymssql", "mssql_python", "arrow_odbc"})
 
 
-class SQLSpecTaskReservationStore(SQLSpecQueueStore):
+class SQLSpecTaskReservationStore(_CompanionStoreMixin):
     """SQLSpec statement store for forever-uniqueness reservations."""
 
     __slots__ = ()
@@ -51,27 +50,6 @@ class SQLSpecTaskReservationStore(SQLSpecQueueStore):
         if not self._manage_schema:
             return ""
         return self._qualify_created_table(self._to_sql(self._create_reservation_table_statement()))
-
-    def companion_indexes(self) -> "tuple[tuple[str, str], ...]":
-        """Return empty companion index tuple (reservation uses identity_key primary key only)."""
-        return ()
-
-    def create_statements(self) -> "list[str]":
-        """Return statements that create the reservation table."""
-        statement = self.create_table_statement()
-        return [statement] if statement else []
-
-    def prepare_schema_sync(self, driver: "Any") -> "None":
-        """No-op hook isolating reservation store from queue schema prep."""
-
-    async def prepare_schema_async(self, driver: "Any") -> "None":
-        """No-op hook isolating reservation store from queue schema prep."""
-
-    def reconcile_storage_options_sync(self, driver: "Any") -> "None":
-        """No-op hook isolating reservation store from queue storage options."""
-
-    async def reconcile_storage_options_async(self, driver: "Any") -> "None":
-        """No-op hook isolating reservation store from queue storage options."""
 
     def drop_statements(self) -> "list[str]":
         """Return statements that drop the reservation table."""
@@ -131,13 +109,13 @@ class OracleQueueReservationStore(SQLSpecTaskReservationStore):
         rendered = self._qualify_created_table(
             self._to_sql(self._create_reservation_table_statement(if_not_exists=False))
         )
-        return _oracle_ddl_block(rendered, ignored_code=-955)
+        return _oracle_ddl_block(rendered, ignored_codes=-955)
 
     def drop_statements(self) -> "list[str]":
         """Return a retry-safe DROP TABLE block supported before Oracle 23c."""
         if not self._manage_schema:
             return []
-        return [_oracle_ddl_block(f"DROP TABLE {self._quoted_table_name()}", ignored_code=-942)]
+        return [_oracle_ddl_block(f"DROP TABLE {self._quoted_table_name()}", ignored_codes=-942)]
 
 
 class SpannerQueueReservationStore(SQLSpecTaskReservationStore):

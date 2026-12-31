@@ -100,6 +100,7 @@ class Worker:
         "_requeue_on_shutdown",
         "_running_tasks",
         "_service",
+        "_shutdown_drained",
         "_stale_after",
         "_stale_check_interval",
         "_startup_completion",
@@ -166,6 +167,7 @@ class Worker:
         self._completion_event = asyncio.Event()
         self._startup_completion: "asyncio.Future[BaseException | None] | None" = None
         self._is_running = False
+        self._shutdown_drained = False
         self._last_reconcile_at = -float("inf")
         self._last_expiry_check_at = -float("inf")
         self._last_cancellation_check_at = -float("inf")
@@ -266,6 +268,7 @@ class Worker:
         """Run the worker loop until stopped or cancelled."""
         startup_completion = self._prepare_startup()
         self._is_running = True
+        self._shutdown_drained = False
         self._stop_event.clear()
         self._reset_poll_backoff()
         try:
@@ -282,6 +285,14 @@ class Worker:
                     await self._maybe_reconcile_external()
                     await self._maybe_cleanup_terminal()
                     processed = await self.run_once()
+                    if processed:
+                        self._reset_poll_backoff()
+                        continue
+                    outcome = await self._wait_for_work()
+                    if outcome:
+                        self._reset_poll_backoff()
+                    elif outcome is False:
+                        self._advance_poll_backoff()
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
@@ -290,14 +301,6 @@ class Worker:
                     self._reset_poll_backoff()
                     await self._backoff_after_loop_error()
                     continue
-                if processed:
-                    self._reset_poll_backoff()
-                    continue
-                outcome = await self._wait_for_work()
-                if outcome:
-                    self._reset_poll_backoff()
-                elif outcome is False:
-                    self._advance_poll_backoff()
         finally:
             self._stop_event.set()
             try:
@@ -524,7 +527,7 @@ class Worker:
                 try:
                     self._heartbeat_manager.unregister(record.id)
                 except Exception as exc:  # noqa: BLE001 - heartbeat cleanup must not skip backend clearing.
-                    self._record_heartbeat_failure(exc, "Queue task heartbeat cleanup failed")
+                    self._heartbeat_manager.record_failure(exc, "Queue task heartbeat cleanup failed")
             finally:
                 await self._close_heartbeat_manager_if_idle()
 
@@ -540,16 +543,22 @@ class Worker:
                 dispatched += 1
         return dispatched
 
+    async def _try_periodic_lock(
+        self, attr_name: "str", interval: "float", lock_name: "str", *, enforce_interval: "bool" = True
+    ) -> "bool":
+        if enforce_interval:
+            now = asyncio.get_running_loop().time()
+            if now - float(getattr(self, attr_name)) < interval:
+                return False
+            setattr(self, attr_name, now)
+        return await self._service.get_queue_backend().acquire_worker_lock(
+            lock_name, ttl=timedelta(seconds=max(interval, 1.0))
+        )
+
     async def _maybe_requeue_stale(self) -> "None":
         if self._stale_after is None:
             return
-        now = asyncio.get_running_loop().time()
-        if now - self._last_stale_check_at < self._stale_check_interval:
-            return
-        self._last_stale_check_at = now
-        if not await self._service.get_queue_backend().acquire_worker_lock(
-            "stale_recovery", ttl=timedelta(seconds=max(self._stale_check_interval, 1.0))
-        ):
+        if not await self._try_periodic_lock("_last_stale_check_at", self._stale_check_interval, "stale_recovery"):
             return
         result = await self._service.recover_stale_tasks(stale_after=self._stale_after, worker_id=self._worker_id)
         outcomes = (
@@ -566,13 +575,7 @@ class Worker:
         interval = self._expiry_check_interval
         if interval is None:
             return
-        now = asyncio.get_running_loop().time()
-        if now - self._last_expiry_check_at < interval:
-            return
-        self._last_expiry_check_at = now
-        if not await self._service.get_queue_backend().acquire_worker_lock(
-            "expiry_sweep", ttl=timedelta(seconds=max(interval, 1.0))
-        ):
+        if not await self._try_periodic_lock("_last_expiry_check_at", interval, "expiry_sweep"):
             return
         expired = await self._service.expire_overdue_tasks(worker_id=self._worker_id)
         if expired:
@@ -581,13 +584,11 @@ class Worker:
     async def _maybe_reconcile_external(self) -> "None":
         if not any(backend.is_external for backend in self._service.get_execution_backends().values()):
             return
-        if self._reconcile_interval > 0:
-            now = asyncio.get_running_loop().time()
-            if now - self._last_reconcile_at < self._reconcile_interval:
-                return
-            self._last_reconcile_at = now
-        if not await self._service.get_queue_backend().acquire_worker_lock(
-            "external_reconcile", ttl=timedelta(seconds=max(self._reconcile_interval, 1.0))
+        if not await self._try_periodic_lock(
+            "_last_reconcile_at",
+            self._reconcile_interval,
+            "external_reconcile",
+            enforce_interval=self._reconcile_interval > 0,
         ):
             return
         await self.reconcile_external(limit=self._batch_size)
@@ -595,34 +596,31 @@ class Worker:
     async def _maybe_cleanup_terminal(self) -> "None":
         if self._terminal_retention is None:
             return
-        now = asyncio.get_running_loop().time()
-        if now - self._last_terminal_check_at < self._terminal_check_interval:
-            return
-        self._last_terminal_check_at = now
-        backend = self._service.get_queue_backend()
-        if not await backend.acquire_worker_lock(
-            "terminal_cleanup", ttl=timedelta(seconds=max(self._terminal_check_interval, 1.0))
+        if not await self._try_periodic_lock(
+            "_last_terminal_check_at", self._terminal_check_interval, "terminal_cleanup"
         ):
             return
         cutoff = datetime.now(UTC) - self._terminal_retention
-        deleted = await backend.cleanup_terminal(cutoff, limit=self._batch_size * 10)
+        deleted = await self._service.get_queue_backend().cleanup_terminal(cutoff, limit=self._batch_size * 10)
         if deleted:
             self._record_counter(
                 "litestar_queues.terminal_cleanup", {"queue.terminal.outcome": "deleted"}, value=deleted
             )
 
     async def _drain_running(self) -> "bool":
-        if not self._running_tasks:
+        if self._shutdown_drained or not self._running_tasks:
             return False
         _, pending = await asyncio.wait(tuple(self._running_tasks), timeout=self._graceful_shutdown_timeout)
         if pending:
             await self._cancel_running()
             return True
+        self._shutdown_drained = True
         return False
 
     async def _cancel_running(self) -> "None":
         tasks = tuple(self._running_tasks)
         if not tasks:
+            self._shutdown_drained = True
             return
         for task in tasks:
             if task not in self._cancel_requested:
@@ -630,6 +628,7 @@ class Worker:
                 task.cancel()
         await asyncio.wait(tasks, timeout=self._final_cancel_timeout)
         await self._hand_off_undead_tasks()
+        self._shutdown_drained = True
 
     async def _hand_off_undead_tasks(self) -> "None":
         """Null the heartbeats of tasks that outlived their cancellation budget.
@@ -645,6 +644,8 @@ class Worker:
             "Queue tasks survived cancellation; abandoning them to stale recovery",
             extra={"worker_id": self._worker_id, "task_ids": [str(record.id) for record in survivors]},
         )
+        for record in survivors:
+            self._heartbeat_manager.unregister(record.id)
         by_generation: "dict[int, list[UUID]]" = {}
         for record in survivors:
             by_generation.setdefault(record.retry_count, []).append(record.id)
@@ -724,33 +725,9 @@ class Worker:
         )
         return outcome
 
-    async def _consume_wait_task(self, task: "asyncio.Task[bool]") -> "bool | None":
-        try:
-            result = task.result()
-        except TimeoutError:
-            return False
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            self._record_counter("litestar_queues.worker.loop.error", {"worker.error.type": type(exc).__name__})
-            self._service.observability_runtime.record_counter(
-                "litestar_queues.listener.error",
-                attributes={**self._transport_metric_attributes(), "queue.outcome": "read_failed"},
-            )
-            self._listener_reconnect_pending = True
-            self._logger.exception("Queue worker loop iteration failed", extra={"worker_id": self._worker_id})
-            self._reset_poll_backoff()
-            await self._backoff_after_loop_error()
-            return None
-        return result
-
-    async def _consume_control_task(self, task: "asyncio.Task[bool]") -> "bool":
-        """Return whether a worker-control hint arrived, containing read failures.
-
-        Returns:
-            True when a hint was observed and an immediate cancellation pass
-            should run.
-        """
+    async def _consume_listener_task(
+        self, task: "asyncio.Task[bool]", *, error_outcome: "str", backoff_on_error: "bool"
+    ) -> "bool | None":
         try:
             return task.result()
         except TimeoutError:
@@ -761,11 +738,23 @@ class Worker:
             self._record_counter("litestar_queues.worker.loop.error", {"worker.error.type": type(exc).__name__})
             self._service.observability_runtime.record_counter(
                 "litestar_queues.listener.error",
-                attributes={**self._transport_metric_attributes(), "queue.outcome": "control_read_failed"},
+                attributes={**self._transport_metric_attributes(), "queue.outcome": error_outcome},
             )
             self._listener_reconnect_pending = True
             self._logger.exception("Queue worker loop iteration failed", extra={"worker_id": self._worker_id})
+            if backoff_on_error:
+                self._reset_poll_backoff()
+                await self._backoff_after_loop_error()
+                return None
             return False
+
+    async def _consume_wait_task(self, task: "asyncio.Task[bool]") -> "bool | None":
+        return await self._consume_listener_task(task, error_outcome="read_failed", backoff_on_error=True)
+
+    async def _consume_control_task(self, task: "asyncio.Task[bool]") -> "bool":
+        return bool(
+            await self._consume_listener_task(task, error_outcome="control_read_failed", backoff_on_error=False)
+        )
 
     async def _backoff_after_loop_error(self) -> "None":
         timeout = min(max(self._poll_interval, 0.01), 1.0)
@@ -778,10 +767,7 @@ class Worker:
         try:
             await self._heartbeat_manager.aclose()
         except Exception as exc:  # noqa: BLE001 - heartbeat cleanup must not fail completed task execution.
-            self._record_heartbeat_failure(exc, "Queue worker heartbeat manager close failed")
-
-    def _record_heartbeat_failure(self, exc: "Exception", message: "str") -> "None":
-        self._heartbeat_manager.record_failure(exc, message)
+            self._heartbeat_manager.record_failure(exc, "Queue worker heartbeat manager close failed")
 
     def _record_claimed(self, records: "list[QueuedTaskRecord]") -> "None":
         counts: "dict[str, int]" = {}

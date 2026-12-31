@@ -21,7 +21,7 @@ from litestar_queues.exceptions import QueueConfigurationError
 from tests.helpers._timing import wait_until
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import AsyncIterator, Callable
 
 
 def test_build_stream_router_registers_all_scopes_by_default() -> None:
@@ -172,12 +172,12 @@ def test_stream_router_applies_guards_and_denies_before_accept() -> None:
     assert router.guards == [_deny_guard]
     with (
         create_test_client(route_handlers=[router], openapi_config=None) as client,
-        pytest.raises(WebSocketDisconnect) as exc_info,
+        pytest.raises((WebSocketDisconnect, ExceptionGroup)) as exc_info,
         client.websocket_connect("/queues/events/tasks/abc"),
     ):
         pass
 
-    assert exc_info.value.code == 4001
+    assert _unwrap_ws_disconnect(exc_info.value).code == 4001
 
 
 @pytest.mark.anyio
@@ -244,22 +244,102 @@ async def test_task_stream_prefers_configured_channels_backend_to_connection_plu
     assert socket.sent_json == [event.to_dict()]
 
 
+def test_stream_resolves_namespaced_event_channels_state_key() -> None:
+    from types import SimpleNamespace
+
+    from litestar_queues.events.streaming import _resolve_channels_backend
+
+    backend = MemoryChannelsBackend(history=0)
+    config = QueueConfig(namespace="billing", worker=WorkerConfig(placement="external"), queue_backend="memory")
+    connection = SimpleNamespace(app=SimpleNamespace(state={config.event_channels_state_key: backend}), scope={})
+
+    assert _resolve_channels_backend(connection, config=config) is backend
+
+
+def test_stream_sse_raises_before_opening_response_when_backend_missing() -> None:
+    from types import SimpleNamespace
+
+    from litestar_queues.events.streaming import _stream_queue_events_sse
+
+    connection = SimpleNamespace(app=SimpleNamespace(state={}), scope={})
+    with pytest.raises(RuntimeError, match="Channels backend or plugin"):
+        _stream_queue_events_sse(connection, [QueueChannels.task("task-1")], channels_backend=None)
+
+
+@pytest.mark.anyio
+async def test_sse_event_frames_skips_heartbeat_when_disabled_and_wait_wakes_early(
+    monkeypatch: "pytest.MonkeyPatch",
+) -> None:
+    from collections import OrderedDict
+
+    from litestar_queues.events.streaming import _sse_event_frames
+
+    async def never_yield() -> "AsyncIterator[bytes]":
+        await asyncio.sleep(60)
+        yield b""
+
+    clock_values = [100.0, 100.0, 100.9]
+    monkeypatch.setattr(
+        "litestar_queues.events.streaming.time.monotonic", lambda: clock_values.pop(0) if clock_values else 101.5
+    )
+
+    original_wait = asyncio.wait
+
+    async def early_wait(
+        fs: "Any", *, timeout: "float | None" = None, return_when: "str" = asyncio.ALL_COMPLETED
+    ) -> "tuple[set[Any], set[Any]]":
+        del timeout, return_when
+        return set(), set(fs)
+
+    monkeypatch.setattr("litestar_queues.events.streaming.asyncio.wait", early_wait)
+    try:
+        frames = [
+            frame
+            async for frame in _sse_event_frames(
+                never_yield(),
+                heartbeat_interval=0.0,
+                max_stream_duration=1.0,
+                retry_ms=None,
+                stream_metrics=None,
+                scope="task",
+                seen_dedup_keys=OrderedDict(),
+            )
+        ]
+    finally:
+        monkeypatch.setattr("litestar_queues.events.streaming.asyncio.wait", original_wait)
+
+    assert frames == []
+
+
+def _unwrap_ws_disconnect(exc: BaseException) -> WebSocketDisconnect:
+    if isinstance(exc, WebSocketDisconnect):
+        return exc
+    if isinstance(exc, ExceptionGroup):
+        for nested in exc.exceptions:
+            if isinstance(nested, WebSocketDisconnect):
+                return nested
+    msg = f"Expected WebSocketDisconnect, got {exc!r}"
+    raise AssertionError(msg)
+
+
 def _stream_paths(router: Any) -> "set[str]":
     app = Litestar(route_handlers=[router], openapi_config=None)
     return {route.path for route in app.routes}
 
 
 def _stream_handler(router: Any, path: str) -> "WebsocketRouteHandler":
-    for route in router.routes:
-        handler = route.route_handler
-        if path in handler.paths:
+    app = Litestar(route_handlers=[router], openapi_config=None)
+    for route in app.routes:
+        handler = getattr(route, "route_handler", None)
+        if handler is not None and path in handler.paths:
             return cast("WebsocketRouteHandler", handler)
     msg = f"No stream handler registered for {path!r}."
     raise AssertionError(msg)
 
 
 def _any_route_handler(router: Any, path: str) -> BaseRouteHandler:
-    for route in router.routes:
+    app = Litestar(route_handlers=[router], openapi_config=None)
+    for route in app.routes:
         handlers = getattr(route, "route_handlers", None)
         if handlers is None:
             handler = getattr(route, "route_handler", None)
@@ -272,16 +352,7 @@ def _any_route_handler(router: Any, path: str) -> BaseRouteHandler:
 
 
 def _stream_handler_name(router: Any, path: str) -> "str | None":
-    for route in router.routes:
-        handlers = getattr(route, "route_handlers", None)
-        if handlers is None:
-            handler = getattr(route, "route_handler", None)
-            handlers = () if handler is None else (handler,)
-        for handler in handlers:
-            if path in handler.paths:
-                return cast("str | None", handler.name)
-    msg = f"No stream handler registered for {path!r}."
-    raise AssertionError(msg)
+    return _any_route_handler(router, path).name
 
 
 def _deny_guard(connection: ASGIConnection, route_handler: BaseRouteHandler) -> None:

@@ -2642,6 +2642,7 @@ version = "0.21.0"
 source = { editable = "." }
 dependencies = [
     { name = "litestar" },
+    { name = "msgspec" },
     { name = "typing-extensions" },
 ]
 
@@ -2650,14 +2651,15 @@ advanced-alchemy = [
     { name = "advanced-alchemy" },
     { name = "sqlalchemy" },
 ]
+cli = [
+    { name = "click" },
+]
 cloud-tasks = [
+    { name = "google-auth" },
     { name = "google-cloud-tasks" },
 ]
 cloudrun = [
     { name = "google-cloud-run" },
-]
-dishka = [
-    { name = "dishka" },
 ]
 kafka = [
     { name = "aiokafka" },
@@ -2679,10 +2681,12 @@ redis = [
     { name = "redis" },
 ]
 sqlspec = [
+    { name = "sqlglot" },
     { name = "sqlspec" },
 ]
 sqs = [
     { name = "aiobotocore" },
+    { name = "botocore" },
 ]
 valkey = [
     { name = "valkey" },
@@ -2775,6 +2779,7 @@ dev = [
     { name = "slotscheck" },
     { name = "sqlalchemy" },
     { name = "sqlspec", extra = ["adbc", "aiomysql", "aiosqlite", "arrow-odbc", "asyncmy", "asyncpg", "cockroachdb", "duckdb", "litestar", "mssql-python", "mysql-connector", "oracledb", "psqlpy", "psycopg", "pymssql", "pymysql", "spanner"] },
+    { name = "svcs" },
     { name = "valkey" },
     { name = "zensical" },
 ]
@@ -2830,6 +2835,7 @@ test-core = [
     { name = "pytest-sugar" },
     { name = "pytest-timeout" },
     { name = "pytest-xdist" },
+    { name = "svcs" },
 ]
 tests = [
     { name = "adbc-driver-sqlite" },
@@ -2861,6 +2867,7 @@ tests = [
     { name = "redis" },
     { name = "sqlalchemy" },
     { name = "sqlspec", extra = ["adbc", "aiomysql", "aiosqlite", "arrow-odbc", "asyncmy", "asyncpg", "cockroachdb", "duckdb", "litestar", "mssql-python", "mysql-connector", "oracledb", "psqlpy", "psycopg", "pymssql", "pymysql", "spanner"] },
+    { name = "svcs" },
     { name = "valkey" },
 ]
 
@@ -2870,21 +2877,25 @@ requires-dist = [
     { name = "aio-pika", marker = "extra == 'rabbitmq'", specifier = ">=10.0.1" },
     { name = "aiobotocore", marker = "extra == 'sqs'", specifier = ">=3.8.0" },
     { name = "aiokafka", marker = "extra == 'kafka'", specifier = ">=0.14.0" },
-    { name = "dishka", marker = "extra == 'dishka'", specifier = ">=1.10.1,<2" },
+    { name = "botocore", marker = "extra == 'sqs'" },
+    { name = "click", marker = "extra == 'cli'" },
+    { name = "google-auth", marker = "extra == 'cloud-tasks'" },
     { name = "google-cloud-pubsub", marker = "extra == 'pubsub'", specifier = ">=2.39.0" },
     { name = "google-cloud-run", marker = "extra == 'cloudrun'", specifier = ">=0.10.0" },
     { name = "google-cloud-tasks", marker = "extra == 'cloud-tasks'", specifier = ">=2.23.0" },
     { name = "litestar", specifier = ">=2.25.0" },
+    { name = "msgspec", specifier = ">=0.19.0" },
     { name = "opentelemetry-api", marker = "extra == 'otel'" },
     { name = "opentelemetry-sdk", marker = "extra == 'otel'" },
     { name = "prometheus-client", marker = "extra == 'prometheus'" },
     { name = "redis", marker = "extra == 'redis'", specifier = ">=8.1.0" },
     { name = "sqlalchemy", marker = "extra == 'advanced-alchemy'", specifier = ">=2.0.41" },
+    { name = "sqlglot", marker = "extra == 'sqlspec'" },
     { name = "sqlspec", marker = "extra == 'sqlspec'", specifier = ">=0.72.2" },
     { name = "typing-extensions", specifier = ">=4.12.0" },
     { name = "valkey", marker = "extra == 'valkey'", specifier = ">=6.0.0" },
 ]
-provides-extras = ["advanced-alchemy", "cloud-tasks", "cloudrun", "dishka", "kafka", "pubsub", "rabbitmq", "sqs", "otel", "prometheus", "redis", "sqlspec", "valkey"]
+provides-extras = ["advanced-alchemy", "cli", "cloud-tasks", "cloudrun", "kafka", "pubsub", "rabbitmq", "sqs", "otel", "prometheus", "redis", "sqlspec", "valkey"]
 
 [package.metadata.requires-dev]
 benchmark-backends = [
@@ -2947,7 +2958,7 @@ dev = [
     { name = "libvalkey", specifier = ">=4.0.1" },
     { name = "litestar", extras = ["standard", "attrs", "pydantic"] },
     { name = "litestar-granian", specifier = ">=0.17.1" },
-    { name = "litestar-vite", specifier = ">=0.36.2" },
+    { name = "litestar-vite", specifier = ">=0.38.0" },
     { name = "mkdocstrings-python", specifier = ">=2.0.1" },
     { name = "mypy" },
     { name = "numpy" },
@@ -2970,6 +2981,7 @@ dev = [
     { name = "slotscheck" },
     { name = "sqlalchemy", specifier = ">=2.0.41" },
     { name = "sqlspec", extras = ["adbc", "aiosqlite", "oracledb", "aiomysql", "psycopg", "asyncpg", "duckdb", "psqlpy", "asyncmy", "arrow-odbc", "cockroachdb", "pymysql", "spanner", "litestar", "mysql-connector", "pymssql", "mssql-python"], specifier = ">=0.72.2" },
+    { name = "svcs", specifier = ">=24.1.0" },
     { name = "valkey", specifier = ">=6.0.0" },
     { name = "zensical", specifier = ">=0.0.71" },
 ]
@@ -2984,7 +2996,7 @@ e2e = [
 examples = [
     { name = "aiosqlite", specifier = ">=0.20.0" },
     { name = "jinja2", specifier = ">=3.1.0" },
-    { name = "litestar-vite", specifier = ">=0.36.2" },
+    { name = "litestar-vite", specifier = ">=0.38.0" },
 ]
 lint = [
     { name = "mypy" },
@@ -3024,6 +3036,7 @@ test-core = [
     { name = "pytest-sugar" },
     { name = "pytest-timeout" },
     { name = "pytest-xdist", specifier = ">=3.9.0" },
+    { name = "svcs", specifier = ">=24.1.0" },
 ]
 tests = [
     { name = "adbc-driver-sqlite" },
@@ -3054,12 +3067,13 @@ tests = [
     { name = "redis", specifier = ">=8.1.0" },
     { name = "sqlalchemy", specifier = ">=2.0.41" },
     { name = "sqlspec", extras = ["adbc", "aiosqlite", "oracledb", "aiomysql", "psycopg", "asyncpg", "duckdb", "psqlpy", "asyncmy", "arrow-odbc", "cockroachdb", "pymysql", "spanner", "litestar", "mysql-connector", "pymssql", "mssql-python"], specifier = ">=0.72.2" },
+    { name = "svcs", specifier = ">=24.1.0" },
     { name = "valkey", specifier = ">=6.0.0" },
 ]
 
 [[package]]
 name = "litestar-vite"
-version = "0.36.3"
+version = "0.38.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "httpx2" },
@@ -3068,9 +3082,9 @@ dependencies = [
     { name = "typing-extensions" },
     { name = "websockets" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/28/06/d818a0006f5ebc25060fc84005f04d6e84912a797f1134b626db4bed4b93/litestar_vite-0.36.3.tar.gz", hash = "sha256:f4b922b418ced672ad302074a08bef58444442c0cf978ed6defd9bab5682a20d", size = 862250, upload-time = "2026-12-23T02:01:39.192Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/63/cb/83e8cb397539f6076bfd9164b9441def29900656cfe06bb4e46972aee142/litestar_vite-0.38.0.tar.gz", hash = "sha256:808bc6397d1acdb5bf3b20746c197f137265a1170602add1898692b27f11769c", size = 908102, upload-time = "2026-12-30T03:39:45.197Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/46/9c/82cece3b0f6ce1b3f388f88d314061d9f92c4b6831ac2c045e661c758dab/litestar_vite-0.36.3-py3-none-any.whl", hash = "sha256:69ee0f7243c42501c8f7c27ab004fdfd98acc9e1354bafd654bb1d8c8aa6abee", size = 354513, upload-time = "2026-12-23T02:01:37.741Z" },
+    { url = "https://files.pythonhosted.org/packages/f9/6a/b693724c88c383de82d27389e99c1e819b450ee601abba16a69c8f3909f8/litestar_vite-0.38.0-py3-none-any.whl", hash = "sha256:dc59fd18d0c17ca239c5b8cdc1af007c1a1abed6f3a341d569993e25137883be", size = 366788, upload-time = "2026-12-30T03:39:43.956Z" },
 ]
 
 [[package]]
@@ -5781,6 +5795,19 @@ pymysql = [
 ]
 spanner = [
     { name = "google-cloud-spanner" },
+]
+
+[[package]]
+name = "svcs"
+version = "26.2.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "attrs" },
+    { name = "typing-extensions", marker = "python_full_version < '3.15'" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/9b/5e/89463bf7613fe723801b8f7000f37c4c36486adcda0d115ca417e513c7cc/svcs-26.2.0.tar.gz", hash = "sha256:129efb89586c2c52295ee00b00562af7d85d5535dad149534993e25fccbd76a6", size = 915193, upload-time = "2026-08-24T12:54:16.474Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/30/75/57ff9e594ee14d0948d3a77546894c5eb89616eeb7d8989962d6bcd1557b/svcs-26.2.0-py3-none-any.whl", hash = "sha256:a1f074f345195b961fbf29af07f6ce181f7598813793773db20cf43870949c81", size = 22319, upload-time = "2026-08-24T12:54:14.953Z" },
 ]
 
 [[package]]

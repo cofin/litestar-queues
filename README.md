@@ -32,7 +32,7 @@
 uv add litestar-queues
 ```
 
-Add optional extras for your storage, execution, observability, or DI integration (`sqlspec`, `advanced-alchemy`, `redis`, `valkey`, `cloud-tasks`, `cloudrun`, `pubsub`, `sqs`, `rabbitmq`, `kafka`, `otel`, `prometheus`, `dishka`).
+Add optional extras for CLI commands, storage, execution, or observability (`cli`, `sqlspec`, `advanced-alchemy`, `redis`, `valkey`, `cloud-tasks`, `cloudrun`, `pubsub`, `sqs`, `rabbitmq`, `kafka`, `otel`, `prometheus`).
 
 ## Quickstart
 

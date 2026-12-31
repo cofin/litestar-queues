@@ -3,18 +3,24 @@
 import asyncio
 import logging
 import time
+from contextlib import suppress
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, ClassVar, Literal, Protocol, Self, cast
+from importlib import import_module
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, Self, TypeVar, cast
 from uuid import UUID, uuid4
 
+from litestar_queues.events.sinks import _select_lifecycle_error
+from litestar_queues.exceptions import MissingDependencyError, QueueConfigurationError, QueueDispatchError
 from litestar_queues.namespace import QueueNamespace
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable, Sequence
     from datetime import timedelta
     from types import TracebackType
 
     from litestar_queues.config import QueueConfig
-    from litestar_queues.models import QueuedTaskRecord
+    from litestar_queues.consumer import TaskExitCode
+    from litestar_queues.models import QueuedTaskRecord, TaskRequest
     from litestar_queues.service import QueueService
 
 __all__ = (
@@ -24,10 +30,100 @@ __all__ = (
     "ExecutionCancelResult",
     "ExecutionCancelStatus",
     "ExternalReconciliationResult",
+    "resolve_execution_config",
 )
 
+_ExecutionConfigT = TypeVar("_ExecutionConfigT")
 _MESSAGING_SYSTEM = "litestar_queues"
 _ATTEMPT_PART_COUNT = 4
+_HTTP_NOT_FOUND = 404
+ATTEMPT_METADATA_KEY = "litestar_queues_attempt"
+
+
+def resolve_execution_config(
+    config: "QueueConfig | None", config_type: "type[_ExecutionConfigT]", *, backend_name: "str", error_message: "str"
+) -> "_ExecutionConfigT":
+    """Resolve a typed execution backend config from ``QueueConfig``.
+
+    Returns:
+        The resolved typed execution configuration.
+
+    Raises:
+        QueueConfigurationError: If no matching execution config is present.
+    """
+    if config is not None:
+        if isinstance(config.execution_backend, config_type):
+            return config.execution_backend
+        resolved = config.resolved_execution_backends().get(backend_name)
+        if isinstance(resolved, config_type):
+            return resolved
+    raise QueueConfigurationError(error_message)
+
+
+def _import_optional_module(
+    module_name: "str", *, package: "str", extra: "str", importer: "Callable[[str], Any]" = import_module
+) -> "Any":
+    """Import an optional dependency module or raise ``MissingDependencyError``."""
+    try:
+        return importer(module_name)
+    except ImportError as exc:
+        raise MissingDependencyError(package, extra) from exc
+
+
+def _is_not_found_error(exc: "BaseException") -> "bool":
+    """Return whether a provider exception represents an HTTP/gRPC 404 NotFound."""
+    if exc.__class__.__name__ == "NotFound":
+        return True
+    for attr in ("status_code", "status", "code"):
+        value = getattr(exc, attr, None)
+        if isinstance(value, int) and not isinstance(value, bool) and value != 0:
+            return value == _HTTP_NOT_FOUND
+    return False
+
+
+async def _stop_background_task(task: "asyncio.Task[Any] | None") -> "None":
+    """Cancel an optional background task and await its completion without raising."""
+    if task is None:
+        return
+    if not task.done():
+        task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+
+
+async def _close_resources(closers: "Sequence[Callable[[], Awaitable[Any]]]") -> "None":
+    """Run every async cleanup callback and re-raise the highest-priority error."""
+    errors: "list[BaseException]" = []
+    for close_fn in closers:
+        try:
+            await close_fn()
+        except BaseException as exc:  # noqa: BLE001 - attempt every cleanup before re-raising.
+            errors.append(exc)
+    error = _select_lifecycle_error(errors)
+    if error is not None:
+        raise error
+
+
+async def _run_repair_page(
+    candidates: "Sequence[QueuedTaskRecord]",
+    *,
+    examined: "int",
+    limit_reached: "bool",
+    repair_one: "Callable[[QueuedTaskRecord], Awaitable[str]]",
+) -> "DispatchRepairResult":
+    """Tally repair outcomes for one bounded page of repair candidates."""
+    changed = failed = 0
+    unchanged = examined - len(candidates)
+    for candidate in candidates:
+        outcome = await repair_one(candidate)
+        if outcome == "changed":
+            changed += 1
+        elif outcome == "failed":
+            failed += 1
+        else:
+            unchanged += 1
+    return DispatchRepairResult(
+        examined=examined, changed=changed, failed=failed, unchanged=unchanged, limit_reached=limit_reached
+    )
 
 
 class _OwnedAsyncClient(Protocol):
@@ -45,7 +141,7 @@ async def _close_owned_client(client: "object") -> "None":
     await cast("_OwnedAsyncClient", client).__aexit__(None, None, None)
 
 
-def _queue_observability_attributes(operation: "str", record: "QueuedTaskRecord") -> "dict[str, object]":
+def _queue_observability_attributes(operation: "str", record: "QueuedTaskRecord | TaskRequest") -> "dict[str, object]":
     """Build the span attributes for one execution-backend operation.
 
     Returns:
@@ -63,7 +159,7 @@ def _queue_observability_attributes(operation: "str", record: "QueuedTaskRecord"
     return attributes
 
 
-def _queue_metric_attributes(record: "QueuedTaskRecord") -> "dict[str, str]":
+def _queue_metric_attributes(record: "QueuedTaskRecord | TaskRequest") -> "dict[str, str]":
     """Build the label set every execution-backend metric family carries.
 
     Shared rather than per-backend because a Prometheus collector is registered
@@ -330,9 +426,128 @@ class BaseConsumerExecutionBackend(BaseExecutionBackend):
     """Registered execution backend identifier used for attempts, repair filtering, and metrics."""
 
     @property
+    def is_external(self) -> "bool":
+        """Whether this backend dispatches records to an external broker consumer."""
+        return True
+
+    @property
     def _dispatch_stale_after(self) -> "float":
         """Age in seconds after which a reserved attempt can be rotated and republished."""
         raise NotImplementedError
+
+    async def dispatch(self, service: "QueueService", record: "QueuedTaskRecord") -> "str | None":
+        """Reserve external dispatch and publish the task ID with uniform tracing and metrics.
+
+        Returns:
+            The attempt reference when published, or ``None`` when skipped.
+        """
+        runtime = service.observability_runtime
+        attributes = _queue_observability_attributes("dispatch", record)
+        attributes["messaging.message.id"] = str(record.id)
+        span = runtime.start_span("litestar_queues.dispatch", kind="producer", attributes=attributes)
+        attempt_ref = self._new_attempt(record.retry_count)
+        try:
+            reserved = await service.get_queue_backend().reserve_external_dispatch(
+                record.id,
+                self.backend_name,
+                attempt_ref,
+                execution_profile=record.execution_profile,
+                expected_retry_count=record.retry_count,
+            )
+            if reserved is None:
+                self._record_metric(service, record, "dispatch", "skipped")
+                return None
+            await self._send(service, reserved, attempt_ref)
+            self._record_metric(service, reserved, "dispatch", "dispatched")
+        except asyncio.CancelledError:
+            self._record_metric(service, record, "dispatch", "cancelled")
+            raise
+        except Exception:
+            runtime.set_status_error(span, f"{self.backend_name}.dispatch_failed")
+            self._record_metric(service, record, "dispatch", "error")
+            raise
+        else:
+            return attempt_ref
+        finally:
+            runtime.end_span(span)
+
+    async def _run_publish(
+        self,
+        service: "QueueService",
+        record: "QueuedTaskRecord",
+        attempt_ref: "str",
+        publish_coro: "Awaitable[Any]",
+        *,
+        is_definitive: "Callable[[BaseException], bool]",
+        label: "str",
+    ) -> "Any":
+        """Execute a broker publish, clearing the reservation only on definitive rejections.
+
+        Raises:
+            QueueDispatchError: When the broker outcome is ambiguous.
+        """
+        try:
+            return await publish_coro
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if is_definitive(exc):
+                with suppress(Exception):
+                    await service.get_queue_backend().clear_execution_ref(record.id, record.retry_count, attempt_ref)
+                raise
+            msg = f"{label} dispatch outcome is unknown"
+            raise QueueDispatchError(msg, task_id=record.id, committed=True) from exc
+
+    def _parse_attempt_delivery(
+        self, raw_id: "bytes | str | None", raw_attempt: "object"
+    ) -> "tuple[UUID, int, str] | None":
+        """Decode a broker task ID and attempt header into ``(task_id, retry_count, attempt)``."""
+        attempt = raw_attempt
+        if isinstance(attempt, bytes):
+            try:
+                attempt = attempt.decode()
+            except UnicodeDecodeError:
+                return None
+        parsed = self._parse_attempt(attempt)
+        if parsed is None or not isinstance(attempt, str):
+            return None
+        try:
+            raw_text = raw_id.decode() if isinstance(raw_id, bytes) else raw_id
+            task_id = UUID(raw_text) if isinstance(raw_text, str) else None
+        except (ValueError, UnicodeDecodeError, AttributeError):
+            task_id = None
+        if task_id is None:
+            return None
+        retry_count, _attempt_ms = parsed
+        return task_id, retry_count, attempt
+
+    async def _finalize_failure_outcome(
+        self,
+        service: "QueueService",
+        task_id: "UUID",
+        *,
+        attempt: "str",
+        outcome: "TaskExitCode",
+        record_metric: "bool" = False,
+    ) -> "bool":
+        """Clear the external ref when a failed task was rescheduled for retry.
+
+        Returns:
+            ``True`` when the caller may acknowledge/delete the broker message,
+            or ``False`` when the broker should redeliver.
+        """
+        if outcome.name != "FAILURE":
+            return True
+        latest = await service.get_task(task_id)
+        if latest is None:
+            return False
+        if not latest.is_terminal:
+            cleared = await service.get_queue_backend().clear_execution_ref(task_id, latest.retry_count, attempt)
+            if cleared is None:
+                if record_metric:
+                    self._record_delivery_metric(service, "retry_clear_lost")
+                return False
+        return True
 
     async def execute(
         self, service: "QueueService", record: "QueuedTaskRecord", *, worker_id: "str | None" = None

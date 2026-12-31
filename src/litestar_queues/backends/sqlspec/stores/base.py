@@ -17,6 +17,7 @@ from sqlspec.utils.text import quote_backtick_identifier, quote_identifier, spli
 from litestar_queues.backends.base import EXTERNAL_DISPATCH_RESERVATION_PREFIX
 from litestar_queues.backends.sqlspec._typing import _resolve_config_adapter_name
 from litestar_queues.backends.sqlspec.schema import (
+    _TASK_COLUMN_SPECS,
     DEFAULT_TABLE_NAME,
     QUEUE_EXTENSION_NAME,
     resolve_column_map,
@@ -38,33 +39,7 @@ if TYPE_CHECKING:
 
 __all__ = ("BulkHeartbeatStatement", "SQLSpecQueueStore")
 
-_TASK_COLUMNS = (
-    "id",
-    "task_name",
-    "args_json",
-    "kwargs_json",
-    "queue",
-    "execution_backend",
-    "execution_profile",
-    "execution_ref",
-    "worker_id",
-    "status",
-    "priority",
-    "max_retries",
-    "retry_count",
-    "scheduled_at",
-    "expires_at",
-    "created_at",
-    "queued_at",
-    "started_at",
-    "completed_at",
-    "heartbeat_at",
-    "dispatch_checked_at",
-    "result_json",
-    "error",
-    "task_key",
-    "metadata_json",
-)
+_TASK_COLUMNS = tuple(name for name, *_ in _TASK_COLUMN_SPECS)
 _DUE_STATUSES = ("pending", "scheduled")
 _MAX_REPAIR_INDEX_LENGTH = 63
 _MAX_BULK_HEARTBEAT_CACHE_BATCH_SIZE = 128
@@ -121,6 +96,7 @@ class SQLSpecQueueStore:
     supports_combined_expiry_claim: "ClassVar[bool]" = False
     supports_native_uuid_id: "ClassVar[bool]" = True
     bind_native_uuid_id: "ClassVar[bool]" = False
+    result_json_not_null: "ClassVar[bool]" = True
 
     def __init__(
         self,
@@ -266,6 +242,7 @@ class SQLSpecQueueStore:
         return [
             self._drop_index_statement("list"),
             self._drop_index_statement("created"),
+            self._drop_index_statement("dispatch_repair"),
             self._drop_index_statement("heartbeat"),
             self._drop_index_statement("pending"),
             self._to_sql(sql.drop_table(self.table_name).if_exists()),
@@ -393,6 +370,39 @@ class SQLSpecQueueStore:
             f"ORDER BY {self._claim_order_sql(alias='r')} LIMIT :limit), "
         )
 
+    def _claim_where_sql(self, *, queue_count: "int", filter_execution_backend: "bool") -> "str":
+        status_col = self._quoted_col("status")
+        scheduled_col = self._quoted_col("scheduled_at")
+        expires_col = self._quoted_col("expires_at")
+        execution_ref_col = self._quoted_col("execution_ref")
+        conditions = [
+            f"{status_col} IN ('pending', 'scheduled')",
+            f"({scheduled_col} IS NULL OR {scheduled_col} <= :now)",
+            f"({expires_col} IS NULL OR {expires_col} > :expires_now)",
+            self._not_reserved_sql(execution_ref_col),
+        ]
+        if queue_count:
+            placeholders = ", ".join(f":queue_{index}" for index in range(queue_count))
+            conditions.append(f"{self._quoted_col('queue')} IN ({placeholders})")
+        if filter_execution_backend:
+            conditions.append(f"{self._quoted_col('execution_backend')} = :execution_backend")
+        return " AND ".join(conditions)
+
+    def _claim_candidates_cte_sql(self, *, cap_count: "int", where: "str") -> "str":
+        table = self._quoted_table_name()
+        id_col = self._quoted_col("id")
+        if cap_count:
+            return (
+                f"{self._capped_candidate_ctes_sql(cap_count=cap_count, where=where)}"  # noqa: S608
+                f"claim_candidates AS (SELECT {id_col} FROM {table} "
+                f"WHERE {id_col} IN (SELECT {id_col} FROM picked) AND {where} "
+                f"FOR UPDATE SKIP LOCKED)"
+            )
+        return (
+            f"claim_candidates AS (SELECT {id_col} FROM {table} WHERE {where} "  # noqa: S608
+            f"ORDER BY {self._claim_order_sql()} FOR UPDATE SKIP LOCKED LIMIT :limit)"
+        )
+
     def claim_batch_returning_sql(
         self, *, queue_count: "int", filter_execution_backend: "bool", cap_count: "int" = 0
     ) -> "str":
@@ -407,26 +417,7 @@ class SQLSpecQueueStore:
             table = self._quoted_table_name()
             id_col = self._quoted_col("id")
             status_col = self._quoted_col("status")
-            scheduled_col = self._quoted_col("scheduled_at")
-            expires_col = self._quoted_col("expires_at")
-            execution_ref_col = self._quoted_col("execution_ref")
-            queue_col = self._quoted_col("queue")
-            eb_col = self._quoted_col("execution_backend")
-            priority_col = self._quoted_col("priority")
-            queued_col = self._quoted_col("queued_at")
-            created_col = self._quoted_col("created_at")
-            conditions = [
-                f"{status_col} IN ('pending', 'scheduled')",
-                f"({scheduled_col} IS NULL OR {scheduled_col} <= :now)",
-                f"({expires_col} IS NULL OR {expires_col} > :expires_now)",
-                self._not_reserved_sql(execution_ref_col),
-            ]
-            if queue_count:
-                placeholders = ", ".join(f":queue_{index}" for index in range(queue_count))
-                conditions.append(f"{queue_col} IN ({placeholders})")
-            if filter_execution_backend:
-                conditions.append(f"{eb_col} = :execution_backend")
-            where = " AND ".join(conditions)
+            where = self._claim_where_sql(queue_count=queue_count, filter_execution_backend=filter_execution_backend)
             update_sql = (
                 f"UPDATE {table} AS t "  # noqa: S608
                 f"SET {status_col} = 'running', {self._quoted_col('started_at')} = :started_at, "
@@ -434,10 +425,7 @@ class SQLSpecQueueStore:
             )
             if cap_count:
                 return (
-                    f"WITH {self._capped_candidate_ctes_sql(cap_count=cap_count, where=where)}"  # noqa: S608
-                    f"claim_candidates AS (SELECT {id_col} FROM {table} "
-                    f"WHERE {id_col} IN (SELECT {id_col} FROM picked) AND {where} "
-                    f"FOR UPDATE SKIP LOCKED) "
+                    f"WITH {self._claim_candidates_cte_sql(cap_count=cap_count, where=where)} "
                     f"{update_sql}"
                     f"FROM claim_candidates AS c WHERE t.{id_col} = c.{id_col} "
                     f"RETURNING {self._prefixed_returning_columns_sql('t')}"
@@ -445,8 +433,7 @@ class SQLSpecQueueStore:
             return (
                 f"{update_sql}"  # noqa: S608
                 f"FROM (SELECT {id_col} FROM {table} WHERE {where} "
-                f"ORDER BY {priority_col} DESC, {queued_col} ASC, {created_col} ASC, {id_col} ASC "
-                f"FOR UPDATE SKIP LOCKED LIMIT :limit) AS sub "
+                f"ORDER BY {self._claim_order_sql()} FOR UPDATE SKIP LOCKED LIMIT :limit) AS sub "
                 f"WHERE t.{id_col} = sub.{id_col} "
                 f"RETURNING {self._prefixed_returning_columns_sql('t')}"
             )
@@ -460,15 +447,17 @@ class SQLSpecQueueStore:
         raise NotImplementedError
 
     def complete_returning_sql(self, *, fence_retry_count: "bool", fence_execution_ref: "bool" = False) -> "str":
-        """Return a cached fenced ``UPDATE ... RETURNING`` that completes a running task.
+        """Return a cached ``UPDATE ... RETURNING`` that completes a task.
 
         Returns:
-            A fenced ``UPDATE ... RETURNING`` statement.
+            An ``UPDATE ... RETURNING`` statement fenced when retry or ref guards are requested.
         """
         cache_key = f"complete_returning:{int(fence_retry_count)}:{int(fence_execution_ref)}"
 
         def build() -> "str":
-            where = f"{self._quoted_col('id')} = :id AND {self._quoted_col('status')} = 'running'"
+            where = f"{self._quoted_col('id')} = :id"
+            if fence_retry_count or fence_execution_ref:
+                where += f" AND {self._quoted_col('status')} = 'running'"
             if fence_retry_count:
                 where += f" AND {self._quoted_col('retry_count')} = :expected_retry_count"
             if fence_execution_ref:
@@ -1043,6 +1032,75 @@ class SQLSpecQueueStore:
             statement = statement.where_eq(self._col("retry_count"), expected_retry_count)
         return statement
 
+    def _bulk_touch_heartbeats_sql(self, batch_size: "int") -> "str":
+        id_type = self._id_type()
+        integer_type = self._integer_type()
+        metadata_type = self._metadata_json_type("metadata_json")
+        timestamp_type = self._timestamp_type()
+        value_rows = [
+            (
+                f"(CAST(:task_id_{index} AS {id_type}), "
+                f"CAST(:expected_retry_count_{index} AS {integer_type}), "
+                f"CAST(:metadata_json_{index} AS {metadata_type}))"
+            )
+            for index in range(batch_size)
+        ]
+        table_name = self._quoted_table_name()
+        target = "target"
+        source = "heartbeat_updates"
+        id_col = self._quoted_col("id")
+        status_col = self._quoted_col("status")
+        retry_count_col = self._quoted_col("retry_count")
+        heartbeat_col = self._quoted_col("heartbeat_at")
+        metadata_col = self._quoted_col("metadata_json")
+        target_metadata = f"{target}.{metadata_col}"
+        values_sql = ", ".join(value_rows)
+        if type(self).supports_bulk_touch_skip_locked:
+            locked = "locked_targets"
+            return f"""
+WITH {source}(task_id, expected_retry_count, metadata_json) AS (
+    VALUES {values_sql}
+),
+{locked} AS (
+    SELECT {target}.{id_col} AS task_id,
+           {source}.metadata_json AS metadata_json
+    FROM {table_name} AS {target}
+    JOIN {source}
+      ON {target}.{id_col} = {source}.task_id
+    WHERE {target}.{status_col} = 'running'
+      AND ({source}.expected_retry_count IS NULL OR {target}.{retry_count_col} = {source}.expected_retry_count)
+    ORDER BY {target}.{id_col} ASC
+    FOR NO KEY UPDATE OF {target} SKIP LOCKED
+)
+UPDATE {table_name} AS {target}
+SET {heartbeat_col} = CAST(:heartbeat_at AS {timestamp_type}),
+    {metadata_col} = {
+                self._bulk_metadata_merge_expression(
+                    target_metadata=target_metadata, source_metadata=f"{locked}.metadata_json"
+                )
+            }
+FROM {locked}
+WHERE {target}.{id_col} = {locked}.task_id
+RETURNING {target}.{id_col} AS id
+""".strip()  # noqa: S608
+        return f"""
+WITH {source}(task_id, expected_retry_count, metadata_json) AS (
+    VALUES {values_sql}
+)
+UPDATE {table_name} AS {target}
+SET {heartbeat_col} = CAST(:heartbeat_at AS {timestamp_type}),
+    {metadata_col} = {
+            self._bulk_metadata_merge_expression(
+                target_metadata=target_metadata, source_metadata=f"{source}.metadata_json"
+            )
+        }
+FROM {source}
+WHERE {target}.{id_col} = {source}.task_id
+  AND {target}.{status_col} = 'running'
+  AND ({source}.expected_retry_count IS NULL OR {target}.{retry_count_col} = {source}.expected_retry_count)
+RETURNING {target}.{id_col} AS id
+""".strip()  # noqa: S608
+
     def bulk_touch_heartbeats(
         self, *, touches: "Sequence[Mapping[str, Any]]", heartbeat_at: "DatetimeParam"
     ) -> "BulkHeartbeatStatement | None":
@@ -1057,49 +1115,12 @@ class SQLSpecQueueStore:
             parameters[f"expected_retry_count_{index}"] = touch["expected_retry_count"]
             parameters[f"metadata_json_{index}"] = touch["metadata_json"]
 
-        def build() -> "str":
-            id_type = self._id_type()
-            integer_type = self._integer_type()
-            metadata_type = self._metadata_json_type("metadata_json")
-            timestamp_type = self._timestamp_type()
-            value_rows = [
-                (
-                    f"(CAST(:task_id_{index} AS {id_type}), "
-                    f"CAST(:expected_retry_count_{index} AS {integer_type}), "
-                    f"CAST(:metadata_json_{index} AS {metadata_type}))"
-                )
-                for index in range(batch_size)
-            ]
-            target = "target"
-            source = "heartbeat_updates"
-            id_col = self._quoted_col("id")
-            status_col = self._quoted_col("status")
-            retry_count_col = self._quoted_col("retry_count")
-            heartbeat_col = self._quoted_col("heartbeat_at")
-            metadata_col = self._quoted_col("metadata_json")
-            target_metadata = f"{target}.{metadata_col}"
-            source_metadata = f"{source}.metadata_json"
-            values_sql = ", ".join(value_rows)
-            return f"""
-WITH {source}(task_id, expected_retry_count, metadata_json) AS (
-    VALUES {values_sql}
-)
-UPDATE {self._quoted_table_name()} AS {target}
-SET {heartbeat_col} = CAST(:heartbeat_at AS {timestamp_type}),
-    {metadata_col} = {
-                self._bulk_metadata_merge_expression(target_metadata=target_metadata, source_metadata=source_metadata)
-            }
-FROM {source}
-WHERE {target}.{id_col} = {source}.task_id
-  AND {target}.{status_col} = 'running'
-  AND ({source}.expected_retry_count IS NULL OR {target}.{retry_count_col} = {source}.expected_retry_count)
-RETURNING {target}.{id_col} AS id
-""".strip()  # noqa: S608
-
         sql_text = (
-            build()
+            self._bulk_touch_heartbeats_sql(batch_size)
             if batch_size > _MAX_BULK_HEARTBEAT_CACHE_BATCH_SIZE or len(self._cached_sql) >= _MAX_CACHED_SQL_ENTRIES
-            else self._cached(f"bulk_touch_heartbeats:{batch_size}", build)
+            else self._cached(
+                f"bulk_touch_heartbeats:{batch_size}", lambda: self._bulk_touch_heartbeats_sql(batch_size)
+            )
         )
         return BulkHeartbeatStatement(sql=sql_text, parameters=parameters)
 
@@ -1568,13 +1589,9 @@ RETURNING {target}.{id_col} AS id
             The value shaped for the configured adapter.
         """
         if canonical in self._native_json_columns:
-            if isinstance(value, tuple):
-                return self._serialize_json(list(value))
-            if isinstance(value, list):
-                return self._serialize_json(value)
             if isinstance(value, dict):
                 return value
-            return self._serialize_json(value)
+            return self._serialize_json(list(value) if isinstance(value, tuple) else value)
         return self._serialize_json(value)
 
     def deserialize_json(self, canonical: "str", value: "Any") -> "Any":
@@ -1637,37 +1654,67 @@ RETURNING {target}.{id_col} AS id
     def _not_reserved_sql(self, column: "str") -> "str":
         return f"({column} IS NULL OR {column} NOT LIKE :reservation_prefix ESCAPE '!')"
 
+    def _task_column_type(self, name: "str", kind: "str") -> "str":
+        if kind == "id":
+            return self._id_type()
+        if kind == "indexed_text":
+            return self._indexed_text_type()
+        if kind == "payload_json":
+            return self._payload_json_type(name)
+        if kind == "result_json":
+            return self._result_json_type(name)
+        if kind == "metadata_json":
+            return self._metadata_json_type(name)
+        if kind == "integer":
+            return self._integer_type()
+        if kind == "timestamp":
+            return self._timestamp_type()
+        if kind == "dispatch_checked":
+            return self._dispatch_checked_type()
+        return self._error_type()
+
+    def _render_task_columns(
+        self,
+        *,
+        inline_primary_key: "bool" = True,
+        inline_unique_task_key: "bool | None" = None,
+        quote: "bool" = True,
+        json_type_resolver: "Callable[[str], str] | None" = None,
+    ) -> "list[str]":
+        unique_task_key = self._inline_unique_task_key() if inline_unique_task_key is None else inline_unique_task_key
+        columns: "list[str]" = []
+        for name, kind, not_null, primary_key, is_unique in _TASK_COLUMN_SPECS:
+            physical = self._col(name)
+            col_sql = self._quoted_col(name) if quote else physical
+            if json_type_resolver is not None and kind in {"payload_json", "result_json", "metadata_json"}:
+                type_sql = json_type_resolver(physical)
+            else:
+                type_sql = self._task_column_type(name, kind)
+            effective_not_null = not_null and (name != "result_json" or type(self).result_json_not_null)
+            suffix = ""
+            if primary_key and inline_primary_key:
+                suffix = " PRIMARY KEY"
+            elif effective_not_null:
+                suffix = " NOT NULL"
+            elif is_unique and unique_task_key:
+                suffix = " UNIQUE"
+            columns.append(f"{col_sql} {type_sql}{suffix}")
+        return columns
+
     def _create_table_statement(self) -> "CreateTable":
-        return (
-            sql
-            .create_table(self.table_name)
-            .if_not_exists()
-            .column(self._col("id"), self._id_type(), primary_key=True)
-            .column(self._col("task_name"), self._indexed_text_type(), not_null=True)
-            .column(self._col("args_json"), self._payload_json_type("args_json"), not_null=True)
-            .column(self._col("kwargs_json"), self._payload_json_type("kwargs_json"), not_null=True)
-            .column(self._col("queue"), self._indexed_text_type(), not_null=True)
-            .column(self._col("execution_backend"), self._indexed_text_type(), not_null=True)
-            .column(self._col("execution_profile"), self._indexed_text_type())
-            .column(self._col("execution_ref"), self._indexed_text_type())
-            .column(self._col("worker_id"), self._indexed_text_type())
-            .column(self._col("status"), self._indexed_text_type(), not_null=True)
-            .column(self._col("priority"), self._integer_type(), not_null=True)
-            .column(self._col("max_retries"), self._integer_type(), not_null=True)
-            .column(self._col("retry_count"), self._integer_type(), not_null=True)
-            .column(self._col("scheduled_at"), self._timestamp_type())
-            .column(self._col("expires_at"), self._timestamp_type())
-            .column(self._col("created_at"), self._timestamp_type(), not_null=True)
-            .column(self._col("queued_at"), self._timestamp_type(), not_null=True)
-            .column(self._col("started_at"), self._timestamp_type())
-            .column(self._col("completed_at"), self._timestamp_type())
-            .column(self._col("heartbeat_at"), self._timestamp_type())
-            .column(self._col("dispatch_checked_at"), self._dispatch_checked_type())
-            .column(self._col("result_json"), self._result_json_type("result_json"), not_null=True)
-            .column(self._col("error"), self._error_type())
-            .column(self._col("task_key"), self._indexed_text_type(), unique=self._inline_unique_task_key())
-            .column(self._col("metadata_json"), self._metadata_json_type("metadata_json"), not_null=True)
-        )
+        statement = sql.create_table(self.table_name).if_not_exists()
+        for name, kind, not_null, primary_key, is_unique in _TASK_COLUMN_SPECS:
+            effective_not_null = (
+                not_null and not primary_key and (name != "result_json" or type(self).result_json_not_null)
+            )
+            statement = statement.column(
+                self._col(name),
+                self._task_column_type(name, kind),
+                not_null=effective_not_null,
+                primary_key=primary_key,
+                unique=is_unique and self._inline_unique_task_key(),
+            )
+        return statement
 
     def _create_table_sql(self) -> "str":
         rendered = self._to_sql(self._create_table_statement())
@@ -1893,6 +1940,54 @@ RETURNING {target}.{id_col} AS id
         if not parts:
             return quote(identifier)
         return ".".join(quote(part) for part in parts)
+
+
+class _CompanionStoreMixin(SQLSpecQueueStore):
+    """Shared no-op schema lifecycle hooks for non-task SQLSpec companion stores."""
+
+    __slots__ = ()
+
+    def companion_indexes(self) -> "tuple[tuple[str, str], ...]":
+        """Return empty companion index tuple by default."""
+        return ()
+
+    def create_statements(self) -> "list[str]":
+        """Return statements that create the companion table and any indexes."""
+        if not self._manage_schema:
+            return []
+        statement = self.create_table_statement()
+        if not statement:
+            return []
+        return [statement, *(stmt for _, stmt in self.companion_indexes())]
+
+    def prepare_schema_sync(self, driver: "Any") -> "None":
+        """Prevent inherited queue-store schema prep from running on companion tables."""
+
+    async def prepare_schema_async(self, driver: "Any") -> "None":
+        """Prevent inherited queue-store schema prep from running on companion tables."""
+
+    def reconcile_storage_options_sync(self, driver: "Any") -> "None":
+        """Prevent inherited queue-store storage options from running on companion tables."""
+
+    async def reconcile_storage_options_async(self, driver: "Any") -> "None":
+        """Prevent inherited queue-store storage options from running on companion tables."""
+
+
+def _oracle_ddl_block(statement: "str", *, ignored_codes: "int | Sequence[int]") -> "str":
+    """Wrap one Oracle DDL statement in a PL/SQL block ignoring expected SQLCODEs."""
+    codes = (ignored_codes,) if isinstance(ignored_codes, int) else tuple(ignored_codes)
+    condition = " AND ".join(f"SQLCODE != {code}" for code in codes)
+    escaped = statement.replace("'", "''")
+    return f"""
+    BEGIN
+        EXECUTE IMMEDIATE '{escaped}';
+    EXCEPTION
+        WHEN OTHERS THEN
+            IF {condition} THEN
+                RAISE;
+            END IF;
+    END;
+    """
 
 
 def _configured_table_name(config: "SQLSpecStoreConfig", table_name: "str | None") -> "str":

@@ -20,7 +20,7 @@ from litestar_queues.worker.heartbeat import SingleTaskBeatSink, WorkerHeartbeat
 from tests.helpers._timing import wait_until
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from litestar_queues.backends.base import ThreadedHeartbeater
 
@@ -703,3 +703,34 @@ async def test_snapshot_touches_sorts_by_task_id() -> "None":
     await manager._tick()
 
     assert [touch.task_id for touch in backend.touch_calls[0]] == [low_id, mid_id, high_id]
+
+
+async def test_heartbeat_tick_preserves_newer_detail_written_during_in_flight_touch() -> "None":
+    task_id = uuid4()
+
+    class _ConcurrentBeatBackend(FakeBackend):
+        __slots__ = ("_on_first_touch",)
+
+        def __init__(self, on_first_touch: "Callable[[], None] | None") -> "None":
+            super().__init__()
+            self._on_first_touch = on_first_touch
+
+        async def touch_heartbeats(self, touches: "Sequence[HeartbeatTouch]") -> "HeartbeatTouchResult":
+            if self._on_first_touch is not None:
+                callback, self._on_first_touch = self._on_first_touch, None
+                callback()
+            return await super().touch_heartbeats(touches)
+
+    manager_ref: "list[WorkerHeartbeatManager]" = []
+    backend = _ConcurrentBeatBackend(lambda: manager_ref[0].record_beat(str(task_id), "step-2"))
+    service = FakeService(backend)
+    manager = WorkerHeartbeatManager(service, interval=30, worker_id="worker-a", jitter_fraction=0)
+    manager_ref.append(manager)
+    manager.register(task_id, expected_retry_count=0)
+    manager.record_beat(str(task_id), "step-1")
+
+    await manager._tick()
+
+    assert manager._beats[task_id] == "step-2"
+    await manager._tick()
+    assert backend.touch_calls[1][0].metadata_patch == {"progress_detail": "step-2"}

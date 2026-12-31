@@ -14,39 +14,32 @@ from sqlspec.utils.serializers import to_json
 from sqlspec.utils.text import quote_backtick_identifier, quote_identifier, split_qualified_identifier
 
 from litestar_queues.backends.sqlspec.schema import (
+    _EVENT_COLUMN_SPECS,
     EVENT_HISTORY_COLUMNS,
     event_history_table_name_for,
     validate_table_name,
 )
-from litestar_queues.backends.sqlspec.stores.base import SQLSpecQueueStore, _adapter_name
+from litestar_queues.backends.sqlspec.stores.base import _adapter_name, _CompanionStoreMixin, _oracle_ddl_block
 from litestar_queues.backends.sqlspec.stores.spanner import SpannerQueueStore
 from litestar_queues.events import (
     EventHistoryExtraColumn,
-    event_actor_key,
     validate_event_extra_filter,
     validate_event_history_extra_columns,
 )
-from litestar_queues.events._history_buffer import _HistoryBuffer
-from litestar_queues.events._log_records import (
-    event_log_record_from_event,
-    optional_float,
-    optional_int,
-    parse_datetime,
-    require_identical_event,
-)
+from litestar_queues.events._history_buffer import _BufferedEventLogMixin, _HistoryBuffer
+from litestar_queues.events._log_records import optional_float, optional_int, parse_datetime, require_identical_event
 from litestar_queues.events.history import EventHistoryConfig, QueueEventLogRecord, QueueEventStageSummary
 from litestar_queues.events.query import QueueEventQuery, event_level_rank, require_unpaginated_query
 from litestar_queues.events.typing import OffsetPagination
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Sequence
+    from collections.abc import Callable, Sequence
     from contextlib import AbstractAsyncContextManager
     from datetime import datetime
 
     from sqlspec.builder import CreateIndex, CreateTable, Delete, DropIndex, DropTable, Select
 
     from litestar_queues.backends.sqlspec._typing import DatetimeParam, SQLSpecDriver, SQLSpecStoreConfig
-    from litestar_queues.events.models import QueueEvent
 
 __all__ = (
     "SQLSpecQueueEventLog",
@@ -58,38 +51,11 @@ __all__ = (
 
 _PORTABLE_INDEX_NAME_LENGTH = 63
 _EVENT_DELETE_CHUNK_SIZE = 500
-_EVENT_COLUMN_SPECS: "tuple[tuple[str, str, bool, bool], ...]" = (
-    ("event_id", "id", True, True),
-    ("event_type", "indexed_text", True, False),
-    ("task_id", "id", False, False),
-    ("task_name", "indexed_text", False, False),
-    ("queue", "indexed_text", False, False),
-    ("worker_id", "indexed_text", False, False),
-    ("execution_backend", "indexed_text", False, False),
-    ("execution_profile", "indexed_text", False, False),
-    ("actor_type", "indexed_text", False, False),
-    ("actor_id", "indexed_text", False, False),
-    ("stage", "indexed_text", False, False),
-    ("level", "indexed_text", False, False),
-    ("message", "text", False, False),
-    ("detail", "json", True, False),
-    ("progress_current", "float", False, False),
-    ("progress_total", "float", False, False),
-    ("progress_percent", "float", False, False),
-    ("duration_ms", "float", False, False),
-    ("sequence", "integer", False, False),
-    ("occurred_at", "timestamp", True, False),
-    ("created_at", "timestamp", True, False),
-    ("scope", "indexed_text", False, False),
-    ("scope_key", "indexed_text", False, False),
-    ("actor", "indexed_text", False, False),
-    ("entity", "indexed_text", False, False),
-)
 
 logger = logging.getLogger(__name__)
 
 
-class SQLSpecQueueEventLogStore(SQLSpecQueueStore):
+class SQLSpecQueueEventLogStore(_CompanionStoreMixin):
     """SQLSpec statement store for backend-managed queue event history."""
 
     __slots__ = ("_extra_columns",)
@@ -200,87 +166,34 @@ class SQLSpecQueueEventLogStore(SQLSpecQueueStore):
             return [self._create_event_table_sql(include_indexes=True)]
         return [self.create_table_statement(), *(stmt for _, stmt in self.companion_indexes())]
 
-    def prepare_schema_sync(self, driver: "Any") -> "None":
-        """No-op hook preventing queue-store schema prep leakage."""
-
-    async def prepare_schema_async(self, driver: "Any") -> "None":
-        """No-op hook preventing queue-store schema prep leakage."""
-
-    def reconcile_storage_options_sync(self, driver: "Any") -> "None":
-        """No-op hook preventing queue-store storage option leakage."""
-
-    async def reconcile_storage_options_async(self, driver: "Any") -> "None":
-        """No-op hook preventing queue-store storage option leakage."""
-
     def drop_statements(self) -> "list[str]":
         """Return statements that drop event-log artifacts."""
         if not self._manage_schema:
             return []
-        if self._event_dialect_name() == "oracle":
-
-            def _oracle_drop(name: "str") -> "str":
-                return f"""
-                BEGIN
-                    EXECUTE IMMEDIATE 'DROP INDEX {self._index_name(name)}';
-                EXCEPTION
-                    WHEN OTHERS THEN
-                        IF SQLCODE != -1418 AND SQLCODE != -942 THEN
-                            RAISE;
-                        END IF;
-                END;
-                """
-
-            def _oracle_drop_tbl() -> "str":
-                return f"""
-                BEGIN
-                    EXECUTE IMMEDIATE 'DROP TABLE {self._quoted_table_name()} CASCADE CONSTRAINTS';
-                EXCEPTION
-                    WHEN OTHERS THEN
-                        IF SQLCODE != -942 THEN
-                            RAISE;
-                        END IF;
-                END;
-                """
-
+        dialect = self._event_dialect_name()
+        if dialect == "mysql":
+            return [self._to_sql(sql.drop_table(self.table_name).if_exists())]
+        suffixes = [suffix for suffix, _ in reversed(self._event_index_definitions())]
+        if dialect == "oracle":
             return [
-                *(_oracle_drop(column.name) for column in reversed(self._extra_columns) if column.indexed),
-                _oracle_drop("occurred_at"),
-                _oracle_drop("actor_id"),
-                _oracle_drop("task_name"),
-                _oracle_drop("task_id"),
-                _oracle_drop_tbl(),
+                *(
+                    _oracle_ddl_block(f"DROP INDEX {self._index_name(suffix)}", ignored_codes=(-1418, -942))
+                    for suffix in suffixes
+                ),
+                _oracle_ddl_block(f"DROP TABLE {self._quoted_table_name()} CASCADE CONSTRAINTS", ignored_codes=-942),
             ]
-        if self._event_dialect_name() == "mssql":
-
-            def _mssql_drop(name: "str") -> "str":
-                return (
-                    "IF EXISTS (SELECT 1 FROM sys.indexes "  # noqa: S608
-                    f"WHERE name = N'{self._index_name(name)}' AND object_id = OBJECT_ID(N'{self.table_name}')) "
-                    f"DROP INDEX [{self._index_name(name)}] ON {self._quoted_table_name()};"
-                )
-
+        if dialect == "mssql":
             return [
-                *(_mssql_drop(column.name) for column in reversed(self._extra_columns) if column.indexed),
-                _mssql_drop("occurred_at"),
-                _mssql_drop("actor_id"),
-                _mssql_drop("task_name"),
-                _mssql_drop("task_id"),
+                *(
+                    "IF EXISTS (SELECT 1 FROM sys.indexes "  # noqa: S608
+                    f"WHERE name = N'{self._index_name(suffix)}' AND object_id = OBJECT_ID(N'{self.table_name}')) "
+                    f"DROP INDEX [{self._index_name(suffix)}] ON {self._quoted_table_name()};"
+                    for suffix in suffixes
+                ),
                 f"IF OBJECT_ID(N'{self.table_name}', N'U') IS NOT NULL DROP TABLE {self._quoted_table_name()};",
             ]
-        if self._event_dialect_name() == "mysql":
-            return [self._to_sql(sql.drop_table(self.table_name).if_exists())]
         return [
-            *(
-                self._to_sql(sql.drop_index(self._index_name(column.name)).if_exists())
-                for column in reversed(self._extra_columns)
-                if column.indexed
-            ),
-            self._to_sql(sql.drop_index(self._index_name("entity")).if_exists()),
-            self._to_sql(sql.drop_index(self._index_name("scope_key")).if_exists()),
-            self._to_sql(sql.drop_index(self._index_name("occurred_at")).if_exists()),
-            self._to_sql(sql.drop_index(self._index_name("actor_id")).if_exists()),
-            self._to_sql(sql.drop_index(self._index_name("task_name")).if_exists()),
-            self._to_sql(sql.drop_index(self._index_name("task_id")).if_exists()),
+            *(self._to_sql(sql.drop_index(self._index_name(suffix)).if_exists()) for suffix in suffixes),
             self._to_sql(sql.drop_table(self.table_name).if_exists()),
         ]
 
@@ -570,18 +483,10 @@ class SQLSpecQueueEventLogStore(SQLSpecQueueStore):
             """
         if dialect == "oracle":
             column_sql = ",\n  ".join(self._raw_event_column_definitions())
-            return f"""
-            BEGIN
-                EXECUTE IMMEDIATE 'CREATE TABLE {self._quoted_table_name()} (
-                    {column_sql}
-                )';
-            EXCEPTION
-                WHEN OTHERS THEN
-                    IF SQLCODE != -955 THEN
-                        RAISE;
-                    END IF;
-            END;
-            """
+            return _oracle_ddl_block(
+                f"CREATE TABLE {self._quoted_table_name()} (\n                    {column_sql}\n                )",
+                ignored_codes=-955,
+            )
         if dialect == "mysql":
             entries = self._raw_event_column_definitions()
             if include_indexes:
@@ -596,16 +501,10 @@ class SQLSpecQueueEventLogStore(SQLSpecQueueStore):
 
     def _oracle_create_index_sql(self, suffix: "str", columns: "tuple[str, ...]") -> "str":
         cols_sql = ", ".join(self._quoted_col(col) for col in columns)
-        return f"""
-        BEGIN
-            EXECUTE IMMEDIATE 'CREATE INDEX {self._index_name(suffix)} ON {self._quoted_table_name()} ({cols_sql})';
-        EXCEPTION
-            WHEN OTHERS THEN
-                IF SQLCODE != -955 AND SQLCODE != -1408 THEN
-                    RAISE;
-                END IF;
-        END;
-        """
+        return _oracle_ddl_block(
+            f"CREATE INDEX {self._index_name(suffix)} ON {self._quoted_table_name()} ({cols_sql})",
+            ignored_codes=(-955, -1408),
+        )
 
     def _float_type(self) -> "str":
         return self._dialect_type("float", fallback="REAL")
@@ -673,21 +572,14 @@ class SpannerQueueEventLogStore(SQLSpecQueueEventLogStore, SpannerQueueStore):
             return []
         return [
             *(
-                f"DROP INDEX {self._quoted_index_name(column.name)}"
-                for column in reversed(self._extra_columns)
-                if column.indexed
+                f"DROP INDEX {self._quoted_index_name(suffix)}"
+                for suffix, _ in reversed(self._event_index_definitions())
             ),
-            f"DROP INDEX {self._quoted_index_name('entity')}",
-            f"DROP INDEX {self._quoted_index_name('scope_key')}",
-            f"DROP INDEX {self._quoted_index_name('occurred_at')}",
-            f"DROP INDEX {self._quoted_index_name('actor_id')}",
-            f"DROP INDEX {self._quoted_index_name('task_name')}",
-            f"DROP INDEX {self._quoted_index_name('task_id')}",
             f"DROP TABLE {self._quoted_table_name()}",
         ]
 
 
-class SQLSpecQueueEventLog:
+class SQLSpecQueueEventLog(_BufferedEventLogMixin):
     """Buffered SQLSpec event-history writer and query interface."""
 
     __slots__ = ("_buffer", "_datetime_serializer", "_logger", "_session_factory", "_store")
@@ -712,27 +604,8 @@ class SQLSpecQueueEventLog:
         """Declared extra scoping columns for this event log."""
         return self._store.extra_columns
 
-    async def publish_event(self, event: "QueueEvent") -> "None":
-        """Accept an immutable event for bounded, timed persistence."""
-        await self._buffer.enqueue(self._record_from_event(event))
-
-    async def publish_event_after_commit(
-        self, event: "QueueEvent", *, release: "Callable[[], Awaitable[None]]", barrier: "bool" = False
-    ) -> "None":
-        """Release the live callback only after history commits."""
-        await self._buffer.enqueue(self._record_from_event(event), release=release, barrier=barrier)
-
-    async def flush_events(self) -> "None":
-        """Attempt accepted history and its ordered live releases."""
-        await self._buffer.flush()
-
-    async def aclose(self) -> "None":
-        """Stop admission and finish the history coordinator before pool cleanup."""
-        await self._buffer.stop()
-
-    def _record_from_event(self, event: "QueueEvent") -> "QueueEventLogRecord":
-        record = event_log_record_from_event(event, extra_columns=self._store.extra_columns)
-        return replace(record, actor=event_actor_key(event.actor))
+    def _history_extra_columns(self) -> "Sequence[EventHistoryExtraColumn]":
+        return self._store.extra_columns
 
     async def _write_history_batch(self, records: "Sequence[QueueEventLogRecord]") -> "None":
         for attempt in range(2):
@@ -961,7 +834,7 @@ class SQLSpecQueueEventLog:
                     chunk = event_ids[start : start + _EVENT_DELETE_CHUNK_SIZE]
                     result = await driver.execute(self._store.delete_events_by_ids(event_ids=chunk))
                     if reliable_rowcount:
-                        deleted_count += int(getattr(result, "rows_affected", 0) or 0)
+                        deleted_count += max(0, int(getattr(result, "rows_affected", 0) or 0))
                     else:
                         deleted_count += len(chunk)
                 await driver.commit()

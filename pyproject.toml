@@ -20,7 +20,7 @@ classifiers = [
   "Topic :: Software Development",
   "Typing :: Typed",
 ]
-dependencies = ["litestar>=2.25.0", "typing_extensions>=4.12.0"]
+dependencies = ["litestar>=2.25.0", "msgspec>=0.19.0", "typing_extensions>=4.12.0"]
 description = "Task queues, workers, schedules, and backend integrations for Litestar"
 keywords = [
   "advanced-alchemy",
@@ -55,17 +55,17 @@ queues = "litestar_queues._cli:queues_group"
 
 [project.optional-dependencies]
 advanced-alchemy = ["advanced-alchemy>=1.13.0rc1", "sqlalchemy>=2.0.41"]
-cloud-tasks = ["google-cloud-tasks>=2.23.0"]
+cli = ["click"]
+cloud-tasks = ["google-auth", "google-cloud-tasks>=2.23.0"]
 cloudrun = ["google-cloud-run>=0.10.0"]
-dishka = ["dishka>=1.10.1,<2"]
 kafka = ["aiokafka>=0.14.0"]
 pubsub = ["google-cloud-pubsub>=2.39.0"]
 rabbitmq = ["aio-pika>=10.0.1"]
-sqs = ["aiobotocore>=3.8.0"]
+sqs = ["aiobotocore>=3.8.0", "botocore"]
 otel = ["opentelemetry-api", "opentelemetry-sdk"]
 prometheus = ["prometheus-client"]
 redis = ["redis>=8.1.0"]
-sqlspec = ["sqlspec>=0.72.2"]
+sqlspec = ["sqlglot", "sqlspec>=0.72.2"]
 valkey = ["valkey>=6.0.0"]
 
 ######################
@@ -97,9 +97,6 @@ exclude = [
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/litestar_queues"]
-
-[tool.hatch.metadata]
-allow-direct-references = true
 
 [tool.bumpversion]
 allow_dirty = true
@@ -181,7 +178,7 @@ docs = [
   "zensical>=0.0.71",
 ]
 e2e = ["playwright>=1.50.0", "pytest-playwright>=0.7.0"]
-examples = ["aiosqlite>=0.20.0", "jinja2>=3.1.0", "litestar-vite>=0.36.2"]
+examples = ["aiosqlite>=0.20.0", "jinja2>=3.1.0", "litestar-vite>=0.38.0"]
 lint = ["mypy", "pyright", "ruff", "slotscheck"]
 test-adapters = [
   "adbc-driver-sqlite",
@@ -215,6 +212,7 @@ test-core = [
   "pytest-sugar",
   "pytest-timeout",
   "pytest-xdist>=3.9.0",
+  "svcs>=24.1.0",
 ]
 tests = [{ include-group = "test-core" }, { include-group = "test-adapters" }]
 
@@ -222,7 +220,7 @@ tests = [{ include-group = "test-core" }, { include-group = "test-adapters" }]
 # Testing           #
 #####################
 [tool.pytest.ini_options]
-addopts = "-ra -q --dist loadgroup"
+addopts = "-ra -q"
 filterwarnings = [
   "ignore::DeprecationWarning:pkg_resources.*",
   "ignore::DeprecationWarning:xdist.*",
@@ -347,7 +345,6 @@ ignore = [
   "FBT003",
   "FIX002",
   "ISC001",
-  "PGH003",
   "PLC0415",
   "PLR0913",
   "PLW0717",
