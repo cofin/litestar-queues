@@ -122,6 +122,7 @@ jobs:
         run: |
           uv venv .venv-bare --python 3.14
           uv pip install --python .venv-bare/bin/python .
+          uv pip uninstall --python .venv-bare/bin/python click rich rich-click
           .venv-bare/bin/python - <<'PY'
           import sys
           from litestar import Litestar
@@ -159,7 +160,7 @@ jobs:
 
       - name: Install dependencies against litestar@main
         run: |
-          uv sync --group test-core --group examples --extra cli
+          uv sync --all-extras --group test-core --group examples
           uv pip install --python .venv/bin/python "litestar @ git+https://github.com/litestar-org/litestar.git@main"
 
       - name: Run unit tests against litestar@main

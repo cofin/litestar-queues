@@ -625,12 +625,19 @@ async def test_prometheus_auto_enables_with_litestar_prometheus_middleware() -> 
     pytest.importorskip("prometheus_client")
 
     from litestar import Litestar
-    from litestar.plugins.prometheus import PrometheusConfig
+    from litestar.middleware import ASGIMiddleware
+    from litestar.plugins.prometheus import PrometheusConfig, PrometheusMiddleware
 
     from litestar_queues.observability import ObservabilityConfig
 
     config = ObservabilityConfig()
-    wired = Litestar(route_handlers=[], middleware=[PrometheusConfig().middleware])
+    prometheus_middleware_cls: Any = PrometheusMiddleware
+    prometheus_middleware: Any = (
+        prometheus_middleware_cls()
+        if issubclass(PrometheusMiddleware, ASGIMiddleware)
+        else PrometheusConfig().middleware
+    )
+    wired = Litestar(route_handlers=[], middleware=[prometheus_middleware])
     bare = Litestar(route_handlers=[])
 
     assert config.should_enable_prometheus(wired) is True

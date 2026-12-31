@@ -1239,8 +1239,8 @@ async def test_standalone_lifespan_restores_event_state_keys_and_refcounts_depen
         def unbind_app_state(self) -> "None":
             events.append("unbind")
 
-        async def __call__(self, task: "Any") -> "dict[str, Any]":
-            del task
+        async def __call__(self, task: "Any", record: "Any", context: "Any") -> "dict[str, object]":
+            del task, record, context
             return {}
 
     group = TaskDependencyGroup((_TrackingProvider(),))

@@ -28,11 +28,11 @@ __all__ = (
 _UNKNOWN = object()
 
 
-def get_litestar_di_symbols() -> "tuple[Any, Any, Any, Any]":
-    """Return ``(Provider, Provide, Dependency, NamedDependency)`` from ``litestar.di``.
+def get_litestar_di_symbols() -> "tuple[Any, Any, Any, Any, Any]":
+    """Return ``(Provider, Provide, Dependency, NamedDependency, TypeDependency)`` from ``litestar.di``.
 
     Returns:
-        A 4-tuple of Litestar DI symbols, with ``None`` for symbols unavailable
+        A 5-tuple of Litestar DI symbols, with ``None`` for symbols unavailable
         in the installed Litestar version.
     """
     import litestar.di as litestar_di
@@ -42,6 +42,7 @@ def get_litestar_di_symbols() -> "tuple[Any, Any, Any, Any]":
         getattr(litestar_di, "Provide", None),
         getattr(litestar_di, "Dependency", None),
         getattr(litestar_di, "NamedDependency", None),
+        getattr(litestar_di, "TypeDependency", None),
     )
 
 

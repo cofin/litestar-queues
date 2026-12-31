@@ -857,10 +857,10 @@ class QueueConfig:
     def signature_namespace(self) -> "dict[str, Any]":
         """Names Litestar must resolve for handler signatures using quoted annotations.
 
-        Route handlers that import ``QueueService``, ``QueueEventProducer``, or
-        Litestar 3 ``NamedDependency`` under ``TYPE_CHECKING`` rely on this
-        namespace on both Litestar 2 and Litestar 3 (``litestar.di`` is not in
-        Litestar's built-in global signature names). Litestar 2 dependency
+        Route handlers that import ``QueueService``, ``QueueEventProducer``,
+        ``NamedDependency``, or ``TypeDependency`` under ``TYPE_CHECKING`` rely
+        on this namespace on both Litestar 2 and Litestar 3 (``litestar.di`` is
+        not in Litestar's built-in global signature names). Litestar 2 dependency
         providers also resolve their quoted return annotations here, while
         Litestar 3 ``Provider`` callables bind runtime annotations directly.
 
@@ -876,9 +876,11 @@ class QueueConfig:
         from litestar_queues.service import QueueService
 
         namespace: "dict[str, Any]" = {"QueueEventProducer": QueueEventProducer, "QueueService": QueueService}
-        _, _, _, named_dependency = get_litestar_di_symbols()
+        _, _, _, named_dependency, type_dependency = get_litestar_di_symbols()
         if named_dependency is not None:
             namespace["NamedDependency"] = named_dependency
+        if type_dependency is not None:
+            namespace["TypeDependency"] = type_dependency
         return namespace
 
     @property
@@ -899,7 +901,7 @@ class QueueConfig:
     def _build_named_dependencies(self, *, scope: "str") -> "dict[str, Any]":
         service_key = cast("str", self.service_dependency_key)
         events_key = cast("str", self.events_dependency_key)
-        provider_cls, provide_cls, _, _ = get_litestar_di_symbols()
+        provider_cls, provide_cls, _, _, _ = get_litestar_di_symbols()
         if provider_cls is None:
             return {
                 service_key: provide_cls(self.provide_service_dependency),
@@ -927,7 +929,7 @@ class QueueConfig:
         }
 
     def _build_v3_type_dependencies(self, *, scope: "str") -> "dict[Any, Any]":
-        provider_cls, _, dependency_fn, _ = get_litestar_di_symbols()
+        provider_cls, _, dependency_fn, _, _ = get_litestar_di_symbols()
         if provider_cls is None or dependency_fn is None:
             return {}
 

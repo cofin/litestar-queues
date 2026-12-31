@@ -1751,11 +1751,12 @@ async def test_advanced_alchemy_insert_task_record_locks_fallback_lookup_on_mysq
             monkeypatch.setattr(
                 service.repository.session, "execute", _noop_execute.__get__(service.repository.session)
             )
-            resolved = await service._insert_task_record(
+            resolved, created = await service._insert_task_record(
                 QueuedTaskRecord(task_name="tasks.keyed.new", key="dup-key"), key="dup-key"
             )
 
         assert resolved.id == existing.id
+        assert created is False
         assert lock_flags == [True]
     finally:
         await backend.close()

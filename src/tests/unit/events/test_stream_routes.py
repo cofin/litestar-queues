@@ -169,7 +169,7 @@ def test_stream_router_applies_guards_and_denies_before_accept() -> None:
         EventStreamConfig(guards=[_deny_guard], scopes={"task"}),
     )
 
-    assert router.guards == [_deny_guard]
+    assert list(router.guards) == [_deny_guard]
     with (
         create_test_client(route_handlers=[router], openapi_config=None) as client,
         pytest.raises((WebSocketDisconnect, ExceptionGroup)) as exc_info,
@@ -329,9 +329,10 @@ def _stream_paths(router: Any) -> "set[str]":
 
 def _stream_handler(router: Any, path: str) -> "WebsocketRouteHandler":
     app = Litestar(route_handlers=[router], openapi_config=None)
+    full_path = f"{router.path.rstrip('/')}{path}"
     for route in app.routes:
         handler = getattr(route, "route_handler", None)
-        if handler is not None and path in handler.paths:
+        if handler is not None and (path in handler.paths or full_path in handler.paths):
             return cast("WebsocketRouteHandler", handler)
     msg = f"No stream handler registered for {path!r}."
     raise AssertionError(msg)
@@ -339,13 +340,16 @@ def _stream_handler(router: Any, path: str) -> "WebsocketRouteHandler":
 
 def _any_route_handler(router: Any, path: str) -> BaseRouteHandler:
     app = Litestar(route_handlers=[router], openapi_config=None)
+    full_path = f"{router.path.rstrip('/')}{path}"
     for route in app.routes:
         handlers = getattr(route, "route_handlers", None)
         if handlers is None:
             handler = getattr(route, "route_handler", None)
             handlers = () if handler is None else (handler,)
         for handler in handlers:
-            if path in handler.paths:
+            if getattr(handler, "http_methods", None) == {"OPTIONS"}:
+                continue
+            if path in handler.paths or full_path in handler.paths:
                 return cast("BaseRouteHandler", handler)
     msg = f"No stream handler registered for {path!r}."
     raise AssertionError(msg)

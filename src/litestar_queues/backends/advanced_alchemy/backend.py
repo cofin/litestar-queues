@@ -297,7 +297,7 @@ class SQLAlchemyBackend(BaseQueueBackend):
         created = False
         try:
             async with self._operation() as service:
-                record, created = await service._enqueue_with_created(  # noqa: SLF001
+                record = await service.enqueue(
                     task_name,
                     args=args,
                     kwargs=dict(kwargs or {}),
@@ -312,6 +312,7 @@ class SQLAlchemyBackend(BaseQueueBackend):
                     metadata=dict(metadata or {}),
                     id=id,
                 )
+                created = bool(getattr(service, "_last_enqueue_created", True))
         except (AdvancedAlchemyIntegrityError, SQLAlchemyIntegrityError):
             if key is None:
                 raise
@@ -334,7 +335,9 @@ class SQLAlchemyBackend(BaseQueueBackend):
         if not requests:
             return []
         async with self._operation() as service:
-            records, created_records = await service._enqueue_many_with_created(requests)  # noqa: SLF001
+            records = await service.enqueue_many(requests)
+            tracked_created = getattr(service, "_last_enqueue_many_created", None)
+            created_records = records if tracked_created is None else tracked_created
         if created_records:
             self._increment_queue_metric("enqueue", float(len(created_records)))
             await self.notify_new_tasks(created_records)

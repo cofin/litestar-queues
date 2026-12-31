@@ -333,21 +333,25 @@ async def test_real_litestar_v3_di_injects_named_and_typed_queue_dependencies() 
 
     from litestar_queues._compat import get_litestar_di_symbols
 
-    provider_cls, _, _, named_dependency = get_litestar_di_symbols()
-    if provider_cls is None or named_dependency is None:
+    provider_cls, _, _, named_dependency, type_dependency = get_litestar_di_symbols()
+    if provider_cls is None or named_dependency is None or type_dependency is None:
         pytest.skip("Litestar 3 Provider DI is not installed")
 
-    @get("/check-v3-di")
-    async def check_handler(
-        queue_service: Any, typed_service: QueueService, typed_events: QueueEventProducer
-    ) -> "dict[str, bool]":
+    async def check_handler(queue_service: Any, typed_service: Any, typed_events: Any) -> "dict[str, bool]":
         return {
             "same_service": queue_service is typed_service,
             "has_events": isinstance(typed_events, QueueEventProducer),
         }
 
+    check_handler.__annotations__ = {
+        "queue_service": named_dependency[QueueService],
+        "typed_service": type_dependency[QueueService],
+        "typed_events": type_dependency[QueueEventProducer],
+        "return": dict[str, bool],
+    }
+
     plugin = QueuePlugin(QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory"))
-    app = Litestar(route_handlers=[check_handler], plugins=[plugin])
+    app = Litestar(route_handlers=[get("/check-v3-di")(check_handler)], plugins=[plugin])
     async with AsyncTestClient(app=app) as client:
         response = await client.get("/check-v3-di")
         assert response.status_code == 200

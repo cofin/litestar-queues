@@ -502,6 +502,9 @@ class QueueTaskReservationService(SQLAlchemyAsyncRepositoryService[Any]):
 class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
     """Persistence operations for Advanced Alchemy queue records."""
 
+    _last_enqueue_created: "bool" = True
+    _last_enqueue_many_created: "list[QueuedTaskRecord] | None" = None
+
     @classmethod
     def for_model(cls, model_class: "type[QueueTaskModelMixin]") -> 'type["QueueTaskService"]':
         """Return a service subclass bound to ``model_class``."""
@@ -525,7 +528,7 @@ class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
         id: "UUID | None" = None,  # noqa: A002
     ) -> "QueuedTaskRecord":
         """Persist a queued task in the current repository session."""
-        record, _ = await self._enqueue_with_created(
+        record, created = await self._enqueue_with_created(
             task_name,
             args=args,
             kwargs=kwargs,
@@ -540,6 +543,7 @@ class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
             metadata=metadata,
             id=id,
         )
+        self._last_enqueue_created = created
         return record
 
     async def _enqueue_with_created(
@@ -592,7 +596,8 @@ class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
         Returns:
             Queue task records in input order.
         """
-        records, _ = await self._enqueue_many_with_created(requests)
+        records, created = await self._enqueue_many_with_created(requests)
+        self._last_enqueue_many_created = created
         return records
 
     async def _enqueue_many_with_created(
@@ -1415,7 +1420,7 @@ class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
             return StaleTaskRecoveryResult()
         cutoff = _utc_now() - stale_after
         model_type = self.model_type
-        stale_heartbeat = or_(model_type.heartbeat_at.is_(None), model_type.heartbeat_at < cutoff)
+        stale_heartbeat = or_(model_type.heartbeat_at.is_(None), model_type.heartbeat_at <= cutoff)
         select_criteria = [model_type.status == "running", stale_heartbeat]
         statement = (
             select(model_type)

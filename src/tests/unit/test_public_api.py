@@ -205,10 +205,18 @@ def test_signature_namespace_carries_only_the_injectable_dependencies() -> "None
     nothing and forced every optional adapter to be imported at startup.
     """
     from litestar_queues import QueueConfig
+    from litestar_queues._compat import get_litestar_di_symbols
+
+    _, _, _, named_dependency, type_dependency = get_litestar_di_symbols()
+    expected = {"QueueEventProducer", "QueueService"}
+    if named_dependency is not None:
+        expected.add("NamedDependency")
+    if type_dependency is not None:
+        expected.add("TypeDependency")
 
     namespace = QueueConfig().signature_namespace
 
-    assert set(namespace) == {"NamedDependency", "QueueEventProducer", "QueueService"}
+    assert set(namespace) == expected
 
 
 def test_consolidated_public_types_are_importable_from_the_package_root() -> "None":

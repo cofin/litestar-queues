@@ -15,10 +15,9 @@ from litestar_queues.backends.base import EXTERNAL_DISPATCH_RESERVATION_PREFIX
 from litestar_queues.backends.memory import InMemoryQueueBackend
 from litestar_queues.events import EventDeliveryConfig, InMemoryQueueEventSink, QueueEventsConfig
 from litestar_queues.exceptions import QueueConfigurationError
-from litestar_queues.execution.base import DispatchRepairResult
+from litestar_queues.execution.base import DispatchRepairResult, _is_not_found_error
 from litestar_queues.execution.cloudrun import CloudRunExecutionBackend, CloudRunExecutionConfig
 from litestar_queues.execution.cloudrun import backend as backend_module
-from litestar_queues.execution.cloudrun.backend import _is_not_found_error
 from litestar_queues.execution.cloudtasks import CloudTasksExecutionBackend, CloudTasksExecutionConfig
 from litestar_queues.maintenance import QueueMaintenanceService
 from litestar_queues.models import QueuedTaskRecord

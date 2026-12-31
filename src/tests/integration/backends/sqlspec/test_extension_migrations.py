@@ -264,9 +264,11 @@ async def test_sqlspec_backend_exposes_packaged_migration_assets() -> "None":
 
     assert [path.name for path in paths] == ["0001_create_queue_tasks.py"]
     migration_content = paths[0].read_text()
-    assert "create_queue_store" in migration_content
-    assert "create_maintenance_store" in migration_content
-    assert "create_task_reservation_store" in migration_content
+    reconcile_content = (migration_directory() / "reconcile.py").read_text()
+    assert "_resolve_queue_stores" in migration_content
+    assert "create_queue_store" in reconcile_content
+    assert "create_maintenance_store" in reconcile_content
+    assert "create_task_reservation_store" in reconcile_content
     assert "return SQLSpecQueueStore(" not in migration_content
     assert "CREATE TABLE IF NOT EXISTS queue_task" not in migration_content
 
