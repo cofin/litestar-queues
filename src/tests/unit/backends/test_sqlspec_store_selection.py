@@ -5,7 +5,6 @@ module resolves to, so a change to a shared dialect base cannot silently alter
 what a given adapter does.
 """
 
-import importlib
 import re
 import sys
 import types
@@ -562,9 +561,12 @@ def test_spanner_queue_store_emits_row_deletion_policy_ddl() -> "None":
         ("spanner", "ROW DELETION POLICY (OLDER_THAN(`completed_at`, INTERVAL 1 DAY))"),
     ],
 )
-async def test_initial_migration_applies_configured_terminal_ttl(adapter: "str", expected_clause: "str") -> "None":
-    """The 0001_create_queue_tasks migration threads terminal_ttl into native DDL."""
-    migration = importlib.import_module("litestar_queues.backends.sqlspec.migrations.0001_create_queue_tasks")
+async def test_reconcile_store_resolution_applies_configured_terminal_ttl(
+    adapter: "str", expected_clause: "str"
+) -> "None":
+    """Reconcile store resolution threads terminal_ttl into native DDL."""
+    from litestar_queues.backends.sqlspec.migrations.reconcile import _resolve_stores
+
     sqlspec_config = _fake_config(adapter, is_async=(adapter != "spanner"), dialect="postgres")
     sqlspec_config.migration_config = {}
     sqlspec_config.set_migration_config = lambda cfg: setattr(sqlspec_config, "migration_config", cfg)
@@ -575,8 +577,9 @@ async def test_initial_migration_applies_configured_terminal_ttl(adapter: "str",
     queue_config = QueueConfig(queue_backend=backend_config)
     backend_config.configure_migrations(queue_config)
 
-    context = types.SimpleNamespace(config=sqlspec_config)
-    statements = await migration.up(cast("Any", context))
+    context = types.SimpleNamespace(config=sqlspec_config, extension_config={})
+    stores = _resolve_stores(cast("Any", context), sqlspec_config)
+    statements = [stmt for store in stores for stmt in store.create_statements()]
     assert any(expected_clause in stmt for stmt in statements)
 
 

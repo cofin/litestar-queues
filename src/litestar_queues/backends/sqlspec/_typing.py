@@ -16,11 +16,8 @@ if TYPE_CHECKING:
 __all__ = (
     "ADVISORY_LOCK_ADAPTERS",
     "DEFAULT_MAINTENANCE_COORDINATION_MODE",
-    "DEFAULT_MIGRATION_MODE",
     "VALID_MAINTENANCE_COORDINATION_MODES",
-    "VALID_MIGRATION_MODES",
     "DatetimeParam",
-    "ExtensionMigrationMode",
     "MaintenanceCoordinationMode",
     "SQLSpecConfig",
     "SQLSpecDriver",
@@ -29,7 +26,6 @@ __all__ = (
     "SQLSpecStoreConfig",
     "validate_advisory_lock_adapter",
     "validate_maintenance_coordination",
-    "validate_migration_mode",
 )
 
 
@@ -48,7 +44,7 @@ class SQLSpecConfig(Protocol):
         migrations_path: "str | Path",
         settings: "dict[str, Any] | None" = None,
         *,
-        migration_mode: "ExtensionMigrationMode | None" = None,
+        migration_mode: 'Literal["reconcile"] | None' = None,
     ) -> None: ...
 
     def remove_extension_migrations(self, name: str) -> bool: ...
@@ -116,9 +112,6 @@ if TYPE_CHECKING:
 
 
 DatetimeParam: TypeAlias = datetime | str
-ExtensionMigrationMode: TypeAlias = Literal["versioned", "reconcile"]
-VALID_MIGRATION_MODES: "frozenset[str]" = frozenset({"versioned", "reconcile"})
-DEFAULT_MIGRATION_MODE: "ExtensionMigrationMode" = "reconcile"
 MaintenanceCoordinationMode: TypeAlias = Literal["table", "advisory_lock"]
 VALID_MAINTENANCE_COORDINATION_MODES: "frozenset[str]" = frozenset({"table", "advisory_lock"})
 DEFAULT_MAINTENANCE_COORDINATION_MODE: "MaintenanceCoordinationMode" = "table"
@@ -131,19 +124,6 @@ try:
     )
 except ImportError:
     _sqlspec_resolve_adapter_name = None
-
-
-def validate_migration_mode(migration_mode: "object") -> "ExtensionMigrationMode":
-    """Validate SQLSpec extension migration mode and reject booleans or unknown strings."""
-    if (
-        isinstance(migration_mode, bool)
-        or not isinstance(migration_mode, str)
-        or migration_mode not in VALID_MIGRATION_MODES
-    ):
-        valid = ", ".join(sorted(VALID_MIGRATION_MODES))
-        msg = f"Invalid SQLSpec migration_mode {migration_mode!r}; expected one of: {valid}."
-        raise QueueConfigurationError(msg)
-    return cast("ExtensionMigrationMode", migration_mode)
 
 
 def validate_maintenance_coordination(mode: "object") -> "MaintenanceCoordinationMode":

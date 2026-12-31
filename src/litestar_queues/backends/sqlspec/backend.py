@@ -177,7 +177,6 @@ class SQLSpecQueueBackend(BaseQueueBackend):
         "_maintenance_store",
         "_maintenance_table_name",
         "_manage_schema",
-        "_migration_mode",
         "_native_json_columns",
         "_native_observability_enabled",
         "_native_uuid_id",
@@ -224,7 +223,6 @@ class SQLSpecQueueBackend(BaseQueueBackend):
         self._native_uuid_id = backend_config.native_uuid_id
         self._queue_store_class = backend_config.queue_store_class
         self._manage_schema = backend_config.manage_schema
-        self._migration_mode = backend_config.migration_mode
         self._terminal_ttl = backend_config.terminal_ttl
         self._sqlspec = backend_config.sqlspec
         self._sqlspec_config: "SQLSpecConfig | SQLSpecStoreConfig | None" = backend_config.sqlspec_config
@@ -540,13 +538,8 @@ class SQLSpecQueueBackend(BaseQueueBackend):
         if not driver_stores and not provision_events_queue:
             return
         async with self._session() as driver:
-            if self._migration_mode == "reconcile":
-                events_store = _events_queue_store(config) if provision_events_queue else None
-                await self._reconcile_schema_session(driver, driver_stores, config, events_store)
-            else:
-                await self._apply_versioned_schema_session(
-                    driver, queue_store, driver_stores, config, provision_events_queue
-                )
+            events_store = _events_queue_store(config) if provision_events_queue else None
+            await self._reconcile_schema_session(driver, driver_stores, config, events_store)
             await driver.commit()
 
     async def enqueue(
@@ -2593,25 +2586,6 @@ class SQLSpecQueueBackend(BaseQueueBackend):
             await reconcile_events_queue_async(driver, events_store, self._wakeup_backend)
 
     @staticmethod
-    async def _apply_versioned_schema_session(
-        driver: "SQLSpecDriver",
-        queue_store: "SQLSpecQueueStore",
-        driver_stores: "Sequence[SQLSpecQueueStore]",
-        config: "SQLSpecConfig",
-        provision_events_queue: "bool",
-    ) -> "None":
-        statements: "list[str]" = []
-        for store in driver_stores:
-            if store is queue_store:
-                statements.extend(await _create_schema_statements(store, driver))
-            else:
-                statements.extend(store.create_statements())
-        if provision_events_queue:
-            statements.extend(cast("list[str]", _events_queue_store(config).create_statements()))
-        for statement in statements:
-            await driver.execute_script(statement)
-
-    @staticmethod
     def _reconcile_sync_session(
         driver: "Any",
         stores: "Sequence[SQLSpecQueueStore]",
@@ -4077,16 +4051,6 @@ def _reservation_from_row(row: "dict[str, Any]") -> "TaskReservation":
         task_name=str(row["task_name"]),
         created_at=_deserialize_datetime(row["created_at"]) or _utc_now(),
     )
-
-
-async def _create_schema_statements(store: "SQLSpecQueueStore", driver: "SQLSpecDriver") -> "list[str]":
-    create_for_driver = getattr(store, "create_statements_for_driver", None)
-    if callable(create_for_driver):
-        result = create_for_driver(driver)
-        if isawaitable(result):
-            return cast("list[str]", await result)
-        return cast("list[str]", result)
-    return store.create_statements()
 
 
 def _resolve_wakeup_transport(*, explicit_transport: "str | None", sqlspec_config: "SQLSpecConfig") -> "str":

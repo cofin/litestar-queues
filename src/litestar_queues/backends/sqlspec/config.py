@@ -7,7 +7,6 @@ from litestar_queues.backends.sqlspec._typing import validate_advisory_lock_adap
 from litestar_queues.backends.sqlspec.extension import (
     configure_events_migration_extension,
     configure_queue_migration_extension,
-    validate_migration_mode,
 )
 from litestar_queues.backends.sqlspec.schema import (
     DEFAULT_TABLE_NAME,
@@ -28,12 +27,7 @@ if TYPE_CHECKING:
     from sqlspec import SQLSpec
     from sqlspec.extensions.events import AsyncEventChannel
 
-    from litestar_queues.backends.sqlspec._typing import (
-        ExtensionMigrationMode,
-        MaintenanceCoordinationMode,
-        SQLSpecConfig,
-        SQLSpecStoreConfig,
-    )
+    from litestar_queues.backends.sqlspec._typing import MaintenanceCoordinationMode, SQLSpecConfig, SQLSpecStoreConfig
     from litestar_queues.config import QueueConfig
 
 __all__ = (
@@ -152,22 +146,18 @@ class SQLSpecBackendConfig:
     """Optional explicit ``SQLSpecQueueStore`` subclass override."""
 
     manage_schema: "bool" = True
-    """Whether migrations and explicit ``create_schema()`` calls may create queue tables.
+    """Whether schema reconciliation and explicit ``create_schema()`` calls may create queue tables.
 
     Neither ``open()`` nor ``QueuePlugin`` invokes ``create_schema()`` automatically.
     """
 
-    migration_mode: "ExtensionMigrationMode" = "reconcile"
-    """SQLSpec extension migration strategy: ``'reconcile'`` or ``'versioned'``."""
-
     terminal_ttl: "float | None" = None
     """Optional retention window in seconds for terminal task rows.
 
-    On CockroachDB, SQLSpec extension schema reconciliation (``reconcile.py`` /
-    ``migration_mode="reconcile"``), ``0001_create_queue_tasks.py``, and
-    ``create_statements()`` embed and converge a native row-level TTL policy
-    scoped to terminal rows. ``reconcile.py`` refuses Spanner; Spanner applies
-    its ``ROW DELETION POLICY`` through ``create_schema()`` and
+    On CockroachDB, SQLSpec extension schema reconciliation (``reconcile.py``)
+    and ``create_statements()`` embed and converge a native row-level TTL
+    policy scoped to terminal rows. ``reconcile.py`` refuses Spanner; Spanner
+    applies its ``ROW DELETION POLICY`` through ``create_schema()`` and
     ``create_statements()``. When ``WorkerConfig.terminal_retention`` is
     ``None``, workers also inherit this retention window for periodic
     ``cleanup_terminal()`` sweeps across all SQL dialects.
@@ -197,7 +187,6 @@ class SQLSpecBackendConfig:
         self.queue_store_class = _validate_queue_store_class(
             self.queue_store_class, name="SQLSpecBackendConfig.queue_store_class"
         )
-        self.migration_mode = validate_migration_mode(self.migration_mode)
         self.maintenance_coordination = validate_maintenance_coordination(self.maintenance_coordination)
         if self.maintenance_coordination == "advisory_lock" and self.sqlspec_config is not None:
             validate_advisory_lock_adapter(self.sqlspec_config, parameter_name="SQLSpecBackendConfig.sqlspec_config")
@@ -237,7 +226,6 @@ class SQLSpecBackendConfig:
             backend=resolve_events_migration_backend(self, cast("SQLSpecConfig", sqlspec_config)),
             queue_table=(self.worker_wakeups.queue_table_name if self.worker_wakeups is not None else None),
             manage_schema=self.manage_schema,
-            migration_mode=self.migration_mode,
         )
 
         extension_config = sqlspec_config.extension_config or {}
@@ -284,5 +272,4 @@ class SQLSpecBackendConfig:
             terminal_ttl=terminal_ttl,
             native_uuid_id=effective_native_uuid_id,
             queue_store_class=effective_queue_store_class,
-            migration_mode=self.migration_mode,
         )

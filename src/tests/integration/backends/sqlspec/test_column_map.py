@@ -3,7 +3,7 @@
 import contextlib
 import sqlite3
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -368,11 +368,8 @@ async def test_column_map_list_tasks_operates_against_adopter_owned_sqlite_table
     assert {first_slice.items[0].id, second_slice.items[0].id} == {completed_record.id, pending_record.id}
 
 
-@pytest.mark.parametrize("migration_mode", ["versioned", "reconcile"])
 async def test_manage_schema_false_emits_no_schema_ddl(
-    tmp_path: "Path",
-    sqlite_config_factory: 'Callable[["Path"], AiosqliteConfig]',
-    migration_mode: 'Literal["versioned", "reconcile"]',
+    tmp_path: "Path", sqlite_config_factory: 'Callable[["Path"], AiosqliteConfig]'
 ) -> "None":
     """Schema creation, drop, migrations, and open() stay hands-off when opted out."""
     from litestar_queues import QueueConfig
@@ -380,7 +377,7 @@ async def test_manage_schema_false_emits_no_schema_ddl(
 
     db_path = tmp_path / "no-schema.db"
     config = sqlite_config_factory(db_path)
-    backend_config = SQLSpecBackendConfig(sqlspec_config=config, manage_schema=False, migration_mode=migration_mode)
+    backend_config = SQLSpecBackendConfig(sqlspec_config=config, manage_schema=False)
     backend = SQLSpecQueueBackend(backend_config=backend_config)
 
     store = create_queue_store(config, manage_schema=False)

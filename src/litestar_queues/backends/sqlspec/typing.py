@@ -8,7 +8,6 @@ matching a concrete adapter.
 
 from litestar_queues.backends.sqlspec._typing import (
     DatetimeParam,
-    ExtensionMigrationMode,
     MaintenanceCoordinationMode,
     SQLSpecConfig,
     SQLSpecDriver,
@@ -19,7 +18,6 @@ from litestar_queues.backends.sqlspec._typing import (
 
 __all__ = (
     "DatetimeParam",
-    "ExtensionMigrationMode",
     "MaintenanceCoordinationMode",
     "SQLSpecConfig",
     "SQLSpecDriver",
