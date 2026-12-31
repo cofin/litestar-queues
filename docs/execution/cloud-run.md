@@ -52,7 +52,7 @@ config = QueueConfig(
 
 ## Job Container Command & Environment Contract
 
-Configure your Cloud Run Job container entrypoint to invoke the one-shot task consumer CLI (`litestar queues run-task` or `python -m litestar_queues.consumer`):
+Configure your Cloud Run Job container entrypoint to invoke the one-shot task consumer CLI (`litestar queues run-task`, which requires the `cli` extra, or `python -m litestar_queues.consumer` with no Click dependency):
 
 ```dockerfile
 ENTRYPOINT ["litestar", "--app", "my_app.main:app", "queues", "run-task"]

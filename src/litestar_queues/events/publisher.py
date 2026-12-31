@@ -239,7 +239,7 @@ class QueueEventPublisher:
             resolved.append(QueueChannels.global_channel(namespace=self._namespace))
         if channels:
             resolved.extend(channels)
-        return _dedupe(resolved or [QueueChannels.global_channel(namespace=self._namespace)])
+        return tuple(dict.fromkeys(resolved or [QueueChannels.global_channel(namespace=self._namespace)]))
 
     @staticmethod
     def _validate_event_log(event_log: "_QueueEventHistoryWriter | None") -> None:
@@ -303,10 +303,6 @@ class QueueEventPublisher:
             return
         self._live_failure_signature = signature
         self._logger.warning("Queue event batch publish failed", exc_info=exc, extra={"queue_event_count": count})
-
-
-def _dedupe(channels: "Sequence[str]") -> "tuple[str, ...]":
-    return tuple(dict.fromkeys(channels))
 
 
 def _event_transport(sink: "QueueEventSink") -> "str":

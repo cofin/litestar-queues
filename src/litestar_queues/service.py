@@ -527,29 +527,27 @@ class QueueService:
         Returns:
             A result handle for the queued record.
         """
-        return await self._enqueue_with_options(
+        return await self._enqueue(
             task,
             args=args,
             kwargs=kwargs,
-            options=_EnqueueOptions(
-                scheduled_at=scheduled_at,
-                run_after=run_after,
-                expires_in=expires_in,
-                expires_at=expires_at,
-                key=key,
-                queue=queue,
-                priority=priority,
-                retries=retries,
-                retry_backoff=retry_backoff,
-                timeout=timeout,
-                execution_backend=execution_backend,
-                execution_profile=execution_profile,
-                description=description,
-                log_level=log_level,
-                log_success=log_success,
-                requeue_on_stale=requeue_on_stale,
-                metadata=metadata,
-            ),
+            scheduled_at=scheduled_at,
+            run_after=run_after,
+            expires_in=expires_in,
+            expires_at=expires_at,
+            key=key,
+            queue=queue,
+            priority=priority,
+            retries=retries,
+            retry_backoff=retry_backoff,
+            timeout=timeout,
+            execution_backend=execution_backend,
+            execution_profile=execution_profile,
+            description=description,
+            log_level=log_level,
+            log_success=log_success,
+            requeue_on_stale=requeue_on_stale,
+            metadata=metadata,
         )
 
     async def _enqueue(
@@ -561,18 +559,7 @@ class QueueService:
         **option_kwargs: "Any",
     ) -> "TaskResult":
         """Internal enqueue shared by ``QueueService.enqueue`` and ``Task.enqueue``."""
-        return await self._enqueue_with_options(
-            task, args=args, kwargs=kwargs, options=_EnqueueOptions(**option_kwargs)
-        )
-
-    async def _enqueue_with_options(
-        self,
-        task: "str | Task[Any, Any]",
-        *,
-        args: "tuple[Any, ...]",
-        kwargs: "dict[str, Any] | None",
-        options: "_EnqueueOptions",
-    ) -> "TaskResult":
+        options = _EnqueueOptions(**option_kwargs)
         task_obj = self.resolve_task(task)
         call_kwargs = dict(kwargs) if kwargs is not None else {}
         request = self._prepare_enqueue(task_obj, args=args, kwargs=call_kwargs, options=options)
@@ -791,7 +778,12 @@ class QueueService:
         for record in persisted:
             if telemetry_enabled and runtime is not None:
                 runtime.record_counter("litestar_queues.enqueue", attributes=_queue_metric_attributes(record))
-            current = expired_by_id.get(record.id, record)
+            current = expired_by_id.get(record.id)
+            if current is None:
+                if record.status in {"pending", "scheduled"} and record.is_expired:
+                    current = await self.get_queue_backend().get_task(record.id) or record
+                else:
+                    current = record
             scheduled = await self.schedule_persisted(current)
             results.append(await self._run_immediate(scheduled))
         return results
@@ -1637,26 +1629,6 @@ class QueueService:
                 extra={"queue_task_id": str(record.id), "queue_task_name": record.task_name},
             )
 
-    async def _safe_redispatch(
-        self,
-        record: "QueuedTaskRecord",
-        *,
-        warning_message: "str",
-        isolate_errors: "bool" = True,
-        propagate_dispatch_error: "bool" = False,
-    ) -> "QueuedTaskRecord":
-        try:
-            return await self.schedule_persisted(record)
-        except Exception:
-            if not isolate_errors or propagate_dispatch_error:
-                raise
-            self._logger.warning(
-                warning_message,
-                exc_info=True,
-                extra={"queue_task_id": str(record.id), "queue_task_name": record.task_name},
-            )
-            return record
-
     async def _post_fail_record(
         self,
         updated: "QueuedTaskRecord",
@@ -1680,12 +1652,16 @@ class QueueService:
             not respect_horizon
             or not self._beyond_scheduling_horizon(updated.scheduled_at, execution_backend=updated.execution_backend)
         ):
-            return await self._safe_redispatch(
-                updated,
-                warning_message="Failed to redispatch task after retryable failure",
-                isolate_errors=isolate_errors,
-                propagate_dispatch_error=propagate_dispatch_error,
-            )
+            try:
+                return await self.schedule_persisted(updated)
+            except Exception:
+                if not isolate_errors or propagate_dispatch_error:
+                    raise
+                self._logger.warning(
+                    "Failed to redispatch task after retryable failure",
+                    exc_info=True,
+                    extra={"queue_task_id": str(updated.id), "queue_task_name": updated.task_name},
+                )
         return updated
 
     async def _fail_record(

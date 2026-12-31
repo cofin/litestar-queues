@@ -875,6 +875,15 @@ async def test_task_result_wait_rejects_invalid_poll_interval(bad_interval: "Any
         await result.wait(poll_interval=bad_interval)
 
 
+@pytest.mark.parametrize("bad_timeout", [-1.0, -0.01, float("inf"), float("nan")])
+async def test_task_result_wait_rejects_negative_or_non_finite_timeout(bad_timeout: "float") -> "None":
+    record = QueuedTaskRecord(task_name="tasks.bad_timeout", status="completed")
+    result = TaskResult(record.id, record.task_name, record=record)
+
+    with pytest.raises(ValueError, match="timeout"):
+        await result.wait(timeout=bad_timeout)
+
+
 async def test_task_result_wait_uses_longer_timeout_for_durable_push_backend() -> "None":
     recorded_timeouts: "list[float | None]" = []
 

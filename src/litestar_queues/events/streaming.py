@@ -13,6 +13,7 @@ import asyncio
 import contextlib
 import inspect
 import logging
+import sys
 import time
 from collections import OrderedDict
 from collections.abc import Container, Coroutine, Sequence
@@ -94,34 +95,53 @@ def _lookup_app_state(connection: "Any", key: "str") -> "Any | None":
     return None
 
 
+async def _await_task_shielded(
+    task: "asyncio.Task[Any]", *, deadline: "float"
+) -> "tuple[asyncio.CancelledError | None, bool]":
+    """Wait for ``task`` until completion or ``deadline``, returning ``(cancelled_exc, timed_out)``."""
+    cancelled_exc: "asyncio.CancelledError | None" = None
+    while not task.done():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            done, _ = await asyncio.wait({task}, timeout=remaining)
+            if done:
+                break
+        except asyncio.CancelledError as exc:
+            cancelled_exc = exc
+    if task.done():
+        return cancelled_exc, False
+    task.cancel()
+    while not task.done():
+        try:
+            await asyncio.wait({task})
+        except asyncio.CancelledError as exc:
+            cancelled_exc = exc
+    return cancelled_exc, True
+
+
 async def _run_shielded_cleanup(
     coro: "Coroutine[Any, Any, Any]", *, timeout: "float" = _CLEANUP_TIMEOUT_SECONDS
 ) -> "None":
     """Await teardown work shielded from outer cancellation up to ``timeout`` seconds."""
     task: "asyncio.Task[Any]" = asyncio.create_task(coro)
     deadline = time.monotonic() + timeout
-    cancelled = False
-    while not task.done():
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            task.cancel()
-            with contextlib.suppress(BaseException):
-                await task
-            break
-        try:
-            await asyncio.wait_for(asyncio.shield(task), timeout=remaining)
-            break
-        except TimeoutError:
-            task.cancel()
-            with contextlib.suppress(BaseException):
-                await task
-            break
-        except asyncio.CancelledError:
-            cancelled = True
+    anyio_mod = sys.modules.get("anyio")
+    cancel_scope_cls = getattr(anyio_mod, "CancelScope", None) if anyio_mod is not None else None
+    if cancel_scope_cls is not None:
+        with cancel_scope_cls(shield=True):
+            cancelled_exc, timed_out = await _await_task_shielded(task, deadline=deadline)
+    else:
+        cancelled_exc, timed_out = await _await_task_shielded(task, deadline=deadline)
+
     if task.done() and not task.cancelled():
-        task.result()
-    if cancelled:
-        raise asyncio.CancelledError
+        if timed_out:
+            task.exception()
+        else:
+            task.result()
+    if cancelled_exc is not None:
+        raise cancelled_exc
 
 
 async def _cancel_tasks(tasks: "Sequence[asyncio.Task[Any]]") -> "None":
@@ -250,13 +270,14 @@ async def _stream_queue_events_ws(
     max_stream_duration: "float | None" = None,
     stream_metrics: StreamMetrics | None = None,
     scope: QueueEventScope = "task",
+    config: "QueueConfig | None" = None,
 ) -> None:
     """Stream queue events to a WebSocket with a heartbeat and serialized sends.
 
     The caller owns route paths, guards, tenant filtering, and authorization.
     Subscriber backpressure is intentionally left to the configured Channels backend.
     """
-    backend = channels_backend or _resolve_channels_backend(socket)
+    backend = channels_backend or _resolve_channels_backend(socket, config=config)
     if backend is None:
         msg = "A Litestar Channels backend or plugin is required to stream queue events."
         raise RuntimeError(msg)
@@ -469,31 +490,26 @@ def _build_stream_router(
     async def _relay(socket: "WebSocket", scope: "QueueEventScope", key: str | None, channel: str) -> None:
         stream_metrics = _resolve_stream_metrics(socket, config)
         await _authorize(socket, scope, key, websocket=True, stream_metrics=stream_metrics)
-        backend = configured_channels_backend
-        if backend is None:
-            backend = _resolve_channels_backend(socket, config=config)
         await _stream_queue_events_ws(
             socket,
             [channel],
             history=history,
-            channels_backend=backend,
+            channels_backend=configured_channels_backend,
             heartbeat_interval=stream_config.heartbeat_interval,
             max_stream_duration=stream_config.max_stream_duration,
             stream_metrics=stream_metrics,
             scope=scope,
+            config=config,
         )
 
     async def _sse(connection: Any, scope: "QueueEventScope", key: str | None, channel: str) -> ServerSentEvent:
         stream_metrics = _resolve_stream_metrics(connection, config)
         await _authorize(connection, scope, key, websocket=False, stream_metrics=stream_metrics)
-        backend = configured_channels_backend
-        if backend is None:
-            backend = _resolve_channels_backend(connection, config=config)
         return _stream_queue_events_sse(
             connection,
             [channel],
             history=history,
-            channels_backend=backend,
+            channels_backend=configured_channels_backend,
             heartbeat_interval=stream_config.heartbeat_interval,
             max_stream_duration=stream_config.max_stream_duration,
             retry_ms=stream_config.retry_ms,
@@ -570,7 +586,7 @@ async def _sse_events(
     channels: Sequence[str],
     *,
     history: int,
-    channels_backend: "ChannelsLike | None",
+    channels_backend: "ChannelsLike",
     heartbeat_interval: float,
     max_stream_duration: "float | None" = None,
     retry_ms: "int | None" = None,
@@ -579,16 +595,11 @@ async def _sse_events(
     scope_key: "str | None" = None,
     config: "QueueConfig | None" = None,
 ) -> "AsyncIterator[SSEData]":
-    backend = channels_backend or _resolve_channels_backend(connection, config=config)
-    if backend is None:
-        msg = "A Litestar Channels backend or plugin is required to stream queue events."
-        raise RuntimeError(msg)
-
     last_event_id = _read_last_event_id(connection)
     subscription_history = 0 if last_event_id is not None else history
     event_log = _resolve_event_log(connection, config) if last_event_id is not None and history > 0 else None
 
-    stream_context = _event_stream(backend, channels, history=subscription_history)
+    stream_context = _event_stream(channels_backend, channels, history=subscription_history)
     events = await stream_context.__aenter__()
     started_at = time.perf_counter()
     connected = False
@@ -602,7 +613,7 @@ async def _sse_events(
         seen_event_ids: "OrderedDict[str, None] | None" = OrderedDict() if last_event_id is not None else None
         if last_event_id is not None and history > 0:
             replayed = await _load_replay_after_id(
-                backend,
+                channels_backend,
                 channels,
                 event_log=event_log,
                 scope=scope,
@@ -636,7 +647,7 @@ async def _sse_events(
             yield frame
     finally:
         try:
-            await _run_shielded_cleanup(stream_context.__aexit__(None, None, None))
+            await stream_context.__aexit__(None, None, None)
         finally:
             if connected and stream_metrics is not None:
                 stream_metrics.on_disconnect(scope, time.perf_counter() - started_at)
@@ -860,9 +871,8 @@ def _append_stream_handler(
 
     async def handler(*args: Any, **kwargs: Any) -> Any:
         connection = args[0] if args else kwargs[conn_param]
-        key = args[1] if len(args) > 1 else (kwargs[param_name] if param_name is not None else None)
-        result = await relay(connection, spec.scope, key, _build_scope_channel(spec.scope, key, namespace))
-        return cast("ServerSentEvent", result) if is_sse else None
+        key = kwargs[param_name] if param_name is not None else None
+        return await relay(connection, spec.scope, key, _build_scope_channel(spec.scope, key, namespace))
 
     params = [inspect.Parameter(conn_param, inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=conn_type)]
     annotations: "dict[str, Any]" = {conn_param: conn_type, "return": return_type}

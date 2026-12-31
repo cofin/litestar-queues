@@ -18,13 +18,13 @@ from litestar_queues.backends.base import (
     is_external_dispatch_reservation,
 )
 from litestar_queues.events import QueueEvent
-from litestar_queues.events.sinks import _select_lifecycle_error
 from litestar_queues.exceptions import MissingDependencyError, QueueConfigurationError
 from litestar_queues.execution.base import (
     BaseExecutionBackend,
     DispatchRepairResult,
     ExecutionCancelResult,
     _close_owned_client,
+    _close_resources,
     _is_not_found_error,
     _queue_metric_attributes,
     _queue_observability_attributes,
@@ -108,28 +108,20 @@ class CloudRunExecutionBackend(BaseExecutionBackend):
 
         Injected clients belong to whoever built them and are left untouched.
         """
-        errors: "list[BaseException]" = []
+        closers: "list[Any]" = []
         if self._owns_jobs_client:
             client = self.jobs_client
             self.jobs_client = None
             self._owns_jobs_client = False
             if client is not None:
-                try:
-                    await _close_owned_client(client)
-                except BaseException as exc:
-                    errors.append(exc)
+                closers.append(lambda owned=client: _close_owned_client(owned))
         if self._owns_executions_client:
             exec_client = self.executions_client
             self.executions_client = None
             self._owns_executions_client = False
             if exec_client is not None:
-                try:
-                    await _close_owned_client(exec_client)
-                except BaseException as exc:
-                    errors.append(exc)
-        error = _select_lifecycle_error(errors)
-        if error is not None:
-            raise error
+                closers.append(lambda owned=exec_client: _close_owned_client(owned))
+        await _close_resources(closers)
 
     @property
     def is_external(self) -> "bool":
@@ -706,7 +698,7 @@ class CloudRunExecutionBackend(BaseExecutionBackend):
         if self.jobs_client is None:
             try:
                 run_v2 = import_module("google.cloud.run_v2")
-            except ImportError as exc:
+            except ModuleNotFoundError as exc:
                 raise MissingDependencyError(_GOOGLE_CLOUD_RUN_PACKAGE, _CLOUDRUN_EXTRA) from exc
             self.jobs_client = cast("CloudRunJobsClient", run_v2.JobsAsyncClient())
             self._owns_jobs_client = True
@@ -716,7 +708,7 @@ class CloudRunExecutionBackend(BaseExecutionBackend):
         if self.executions_client is None:
             try:
                 run_v2 = import_module("google.cloud.run_v2")
-            except ImportError as exc:
+            except ModuleNotFoundError as exc:
                 raise MissingDependencyError(_GOOGLE_CLOUD_RUN_PACKAGE, _CLOUDRUN_EXTRA) from exc
             self.executions_client = cast("CloudRunExecutionsClient", run_v2.ExecutionsAsyncClient())
             self._owns_executions_client = True

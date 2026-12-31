@@ -7,7 +7,7 @@ import os
 import warnings
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, cast
 
 from litestar.channels import ChannelsPlugin
 from litestar.plugins import CLIPlugin, InitPlugin
@@ -16,7 +16,6 @@ from litestar_queues._compat import (
     channels_plugin_allows_arbitrary,
     channels_plugin_is_started,
     get_channels_plugin_backend,
-    unwrap_channels_backend,
 )
 from litestar_queues.config import MigrationConfiguringBackend, QueueConfig, execution_backend_name, queue_backend_name
 from litestar_queues.events.sinks import _raise_lifecycle_errors
@@ -71,7 +70,7 @@ _STANDALONE_WORKER_SERVICES: "ContextVar[tuple[tuple[int, QueueService], ...]]" 
 
 
 def _find_registered_channels_plugin(plugins: "Iterable[object]") -> "ChannelsLike | None":
-    return next((plugin for plugin in plugins if isinstance(plugin, ChannelsPlugin)), None)
+    return cast("ChannelsLike | None", next((plugin for plugin in plugins if isinstance(plugin, ChannelsPlugin)), None))
 
 
 def _process_local_channels_backend(channels: "object | None") -> "str | None":
@@ -85,7 +84,8 @@ def _process_local_channels_backend(channels: "object | None") -> "str | None":
     """
     if channels is None:
         return None
-    backend = unwrap_channels_backend(channels)
+    inner = get_channels_plugin_backend(channels)
+    backend = channels if inner is None else inner
     name = type(backend).__name__
     return name if name in _PROCESS_LOCAL_CHANNELS_BACKENDS else None
 

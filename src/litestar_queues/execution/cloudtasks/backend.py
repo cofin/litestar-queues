@@ -566,7 +566,7 @@ class CloudTasksExecutionBackend(BaseExecutionBackend):
         if self.client is None:
             try:
                 tasks_v2 = import_module("google.cloud.tasks_v2")
-            except ImportError as exc:
+            except ModuleNotFoundError as exc:
                 raise MissingDependencyError(_GOOGLE_CLOUD_TASKS_PACKAGE, _CLOUD_TASKS_EXTRA) from exc
             self.client = cast("CloudTasksClient", tasks_v2.CloudTasksAsyncClient())
             self._owns_client = True

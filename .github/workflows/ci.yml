@@ -160,7 +160,7 @@ jobs:
 
       - name: Install dependencies against litestar@main
         run: |
-          uv sync --all-extras --group test-core --group examples
+          uv sync --all-extras --group tests --group examples
           uv pip install --python .venv/bin/python "litestar @ git+https://github.com/litestar-org/litestar.git@main"
 
       - name: Run unit tests against litestar@main

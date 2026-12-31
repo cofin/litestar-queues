@@ -73,7 +73,7 @@ queue_config = QueueConfig(
 app = Litestar(plugins=[QueuePlugin(config=queue_config)])
 ```
 
-When you also register `ChannelsPlugin` for live event delivery or browser streams, place it before `QueuePlugin` in `plugins=[channels_plugin, QueuePlugin(config=queue_config)]` and pass `arbitrary_channels_allowed=True` to `ChannelsPlugin` so LIFO shutdown drains worker events before the channels backend closes.
+When using `ChannelsPlugin` for live delivery or browser streams, register it before `QueuePlugin` with `arbitrary_channels_allowed=True` (see [Realtime Streams](../events/streams.md)).
 
 ## Multi-Backend Execution Routing
 

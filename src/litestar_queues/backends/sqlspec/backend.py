@@ -2797,10 +2797,9 @@ class SQLSpecQueueBackend(BaseQueueBackend):
             else:
                 try:
                     from sqlspec.adapters.aiosqlite import AiosqliteConfig
-                except ImportError as exc:
+                except ModuleNotFoundError as exc:
                     package = exc.name or "aiosqlite"
-                    extra = "sqlspec"
-                    raise MissingDependencyError(package, extra) from exc
+                    raise MissingDependencyError(package) from exc
 
                 self._sqlspec_config = cast("SQLSpecConfig", AiosqliteConfig())
             self._sqlspec_config_validated = True
@@ -3301,6 +3300,8 @@ class SQLSpecQueueBackend(BaseQueueBackend):
             try:
                 if self._owns_heartbeat_pool:
                     await _close_pool(cast("SQLSpecConfig", self._heartbeat_pool_config))
+            except Exception:
+                self._logger.debug("SQLSpecQueueBackend heartbeat pool close failed.", exc_info=True)
             finally:
                 self._heartbeat_pool_registered = False
 
@@ -3451,7 +3452,7 @@ class SQLSpecQueueBackend(BaseQueueBackend):
                 if reused is not None:
                     results.append(reused)
                     continue
-            record = self._record_from_request(request, now)
+            record = build_record_from_request(request, now=now)
             results.append(record)
             to_insert.append(record)
             if key is not None:
@@ -3479,10 +3480,6 @@ class SQLSpecQueueBackend(BaseQueueBackend):
             terminal_keys_to_clear.append(active.id)
             del existing_by_key[key]
         return None
-
-    @staticmethod
-    def _record_from_request(request: "TaskRequest", now: "datetime") -> "QueuedTaskRecord":
-        return build_record_from_request(request, now=now)
 
     async def _bulk_insert(
         self, driver: "SQLSpecDriver", store: "SQLSpecQueueStore", records: "list[QueuedTaskRecord]"

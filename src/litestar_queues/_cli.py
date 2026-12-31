@@ -538,14 +538,12 @@ class _CLIStopCoordinator:
 
     __slots__ = ("force", "graceful", "on_stop", "stop_count", "watchdog")
 
-    def __init__(
-        self, watchdog: "ShutdownWatchdog | None" = None, *, on_stop: "Callable[[], Any] | None" = None
-    ) -> "None":
+    def __init__(self, watchdog: "ShutdownWatchdog | None" = None) -> "None":
         self.graceful = asyncio.Event()
         self.force = asyncio.Event()
         self.stop_count = 0
         self.watchdog = watchdog
-        self.on_stop = on_stop
+        self.on_stop: "Callable[[], Any] | None" = None
 
     def request_stop(self, signum: "int" = signal.SIGTERM) -> "None":
         self.stop_count += 1

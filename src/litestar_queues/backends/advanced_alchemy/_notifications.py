@@ -170,9 +170,11 @@ class _AsyncpgNotificationListener:
     async def _connect(self) -> "Any":
         try:
             asyncpg = import_module("asyncpg")
-        except ImportError as exc:
-            package = "asyncpg"
-            raise MissingDependencyError(package) from exc
+        except ModuleNotFoundError as exc:
+            if (exc.name or "").split(".", 1)[0] == "asyncpg":
+                package = "asyncpg"
+                raise MissingDependencyError(package) from exc
+            raise
         kwargs = dict(self._connect_args)
         kwargs.pop("async_creator_fn", None)
         kwargs.pop("prepared_statement_cache_size", None)
@@ -248,9 +250,11 @@ class _PsycopgNotificationListener:
     async def _connect(self) -> "Any":
         try:
             psycopg = import_module("psycopg")
-        except ImportError as exc:
-            package = "psycopg"
-            raise MissingDependencyError(package) from exc
+        except ModuleNotFoundError as exc:
+            if (exc.name or "").split(".", 1)[0] == "psycopg":
+                package = "psycopg"
+                raise MissingDependencyError(package) from exc
+            raise
         kwargs = dict(self._connect_args)
         kwargs.pop("async_creator_fn", None)
         kwargs.pop("conninfo", None)

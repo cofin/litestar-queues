@@ -1,5 +1,5 @@
 import asyncio
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
 import pytest
@@ -164,7 +164,7 @@ async def test_failed_client_enter_does_not_store_client_context(monkeypatch: "p
             return FailingContext()
 
     monkeypatch.setattr(
-        "litestar_queues.execution.sqs.backend.import_module",
+        "litestar_queues.execution.base.import_module",
         lambda name: (
             type("M", (), {"get_session": FakeSession})
             if name == "aiobotocore.session"
@@ -239,3 +239,37 @@ async def test_concurrent_close_exits_owned_context_once() -> "None":
     await first
 
     assert context.exit_calls == 1
+
+
+async def test_sqs_zero_visibility_timeout_omits_receive_override_and_skips_extension() -> "None":
+    receive_calls: "list[dict[str, object]]" = []
+    visibility_changes: "list[dict[str, object]]" = []
+    first_call = asyncio.Event()
+
+    class _ZeroVisibilityClient:
+        async def receive_message(self, **kwargs: "object") -> "dict[str, object]":
+            receive_calls.append(dict(kwargs))
+            first_call.set()
+            await asyncio.Event().wait()
+            return {"Messages": []}
+
+        async def change_message_visibility(self, **kwargs: "object") -> "None":
+            visibility_changes.append(dict(kwargs))
+
+    backend = SqsExecutionBackend(
+        execution_config=SqsExecutionConfig(queue_url="http://sqs.test/queue", visibility_timeout=0),
+        client=_ZeroVisibilityClient(),
+    )
+    consumer_task = asyncio.create_task(
+        backend.run_consumer(cast("Any", object()), max_concurrency=1, drain_timeout=0.05)
+    )
+    try:
+        await asyncio.wait_for(first_call.wait(), timeout=1.0)
+    finally:
+        consumer_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await consumer_task
+
+    assert len(receive_calls) == 1
+    assert "VisibilityTimeout" not in receive_calls[0]
+    assert visibility_changes == []

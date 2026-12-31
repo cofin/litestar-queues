@@ -1452,3 +1452,43 @@ async def test_run_task_with_plugin_returns_missing_config_factory_on_config_err
     )
 
     assert code == int(TaskExitCode.MISSING_CONFIG_FACTORY)
+
+
+@pytest.mark.parametrize("use_fallback", [False, True])
+def test_install_stop_signal_handlers_registers_and_restores(
+    monkeypatch: "pytest.MonkeyPatch", use_fallback: "bool"
+) -> "None":
+    added: "list[signal.Signals]" = []
+    removed: "list[signal.Signals]" = []
+    installed_fallback: "dict[int, Any]" = {}
+    previous_handlers = {signal.SIGTERM: object(), signal.SIGINT: object()}
+
+    class _FakeLoop:
+        def add_signal_handler(self, sig: "signal.Signals", _callback: "Any") -> "None":
+            if use_fallback:
+                raise NotImplementedError
+            added.append(sig)
+
+        def remove_signal_handler(self, sig: "signal.Signals") -> "bool":
+            removed.append(sig)
+            return True
+
+        def is_closed(self) -> "bool":
+            return False
+
+    monkeypatch.setattr(signal, "getsignal", lambda sig: previous_handlers[sig])
+    monkeypatch.setattr(signal, "signal", lambda sig, handler: installed_fallback.__setitem__(int(sig), handler))
+
+    restore = _cli._install_stop_signal_handlers(cast("Any", _FakeLoop()), lambda _sig: None, cast("Any", object()))
+    if use_fallback:
+        assert set(installed_fallback) == {int(signal.SIGTERM), int(signal.SIGINT)}
+        assert installed_fallback[int(signal.SIGTERM)] is not previous_handlers[signal.SIGTERM]
+    else:
+        assert added == [signal.SIGTERM, signal.SIGINT]
+
+    restore()
+    if use_fallback:
+        assert installed_fallback[int(signal.SIGTERM)] is previous_handlers[signal.SIGTERM]
+        assert installed_fallback[int(signal.SIGINT)] is previous_handlers[signal.SIGINT]
+    else:
+        assert removed == [signal.SIGTERM, signal.SIGINT]

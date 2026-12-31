@@ -40,7 +40,7 @@ license = { text = "MIT" }
 name = "litestar-queues"
 readme = "README.md"
 requires-python = ">=3.11"
-version = "0.21.0"
+version = "0.22.0"
 
 [project.urls]
 Changelog = "https://cofin.github.io/litestar-queues/changelog"
@@ -56,16 +56,16 @@ queues = "litestar_queues._cli:queues_group"
 [project.optional-dependencies]
 advanced-alchemy = ["advanced-alchemy>=1.13.0rc1", "sqlalchemy>=2.0.41"]
 cli = ["click"]
-cloud-tasks = ["google-auth", "google-cloud-tasks>=2.23.0"]
+cloud-tasks = ["google-cloud-tasks>=2.23.0"]
 cloudrun = ["google-cloud-run>=0.10.0"]
 kafka = ["aiokafka>=0.14.0"]
 pubsub = ["google-cloud-pubsub>=2.39.0"]
 rabbitmq = ["aio-pika>=10.0.1"]
-sqs = ["aiobotocore>=3.8.0", "botocore"]
+sqs = ["aiobotocore>=3.8.0"]
 otel = ["opentelemetry-api", "opentelemetry-sdk"]
 prometheus = ["prometheus-client"]
 redis = ["redis>=8.1.0"]
-sqlspec = ["sqlglot", "sqlspec>=0.72.2"]
+sqlspec = ["sqlspec>=0.72.2"]
 valkey = ["valkey>=6.0.0"]
 
 ######################
@@ -102,7 +102,7 @@ packages = ["src/litestar_queues"]
 allow_dirty = true
 commit = false
 commit_args = "--no-verify"
-current_version = "0.21.0"
+current_version = "0.22.0"
 ignore_missing_files = false
 ignore_missing_version = false
 message = "chore(release): bump to v{new_version}"

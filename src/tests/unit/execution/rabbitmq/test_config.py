@@ -2,7 +2,7 @@ import pytest
 
 from litestar_queues import QueueConfig
 from litestar_queues.exceptions import QueueConfigurationError
-from litestar_queues.execution.rabbitmq import RabbitMQExecutionConfig
+from litestar_queues.execution.rabbitmq import RabbitMQExecutionBackend, RabbitMQExecutionConfig
 from litestar_queues.execution.rabbitmq.config import _execution_config_from_queue_config
 
 
@@ -49,7 +49,5 @@ def test_rabbitmq_config_resolves_from_execution_backends_mapping() -> "None":
 
 
 def test_rabbitmq_backend_standalone_default_fills_queue_name() -> "None":
-    from litestar_queues.execution.rabbitmq import RabbitMQExecutionBackend
-
     backend = RabbitMQExecutionBackend(execution_config=RabbitMQExecutionConfig(amqp_url="amqps://rabbit.example/"))
     assert backend.execution_config.queue_name == "litestar-queues-rabbitmq"

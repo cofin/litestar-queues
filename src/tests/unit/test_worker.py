@@ -19,6 +19,7 @@ from litestar_queues import (
     Worker,
     WorkerConfig,
     beat,
+    clear_task_registry,
     get_current_task_context,
     non_retryable,
     task,
@@ -3100,3 +3101,62 @@ async def test_worker_preserves_unsealed_kwargs_across_assign_worker(threaded_he
         assert len(threaded_touches) >= 2
     else:
         assert threaded_touches == []
+
+
+async def test_worker_drains_task_claimed_after_stop_side_drain_completed() -> "None":
+    """A task tracked after ``stop()`` finished an empty drain is still awaited on shutdown."""
+    clear_task_registry()
+    claim_entered = asyncio.Event()
+    release_claim = asyncio.Event()
+    task_started = asyncio.Event()
+    release_task = asyncio.Event()
+    completed_marker: "list[str]" = []
+
+    @task("tasks.late_claim_drain")
+    async def late_claim_task() -> "str":
+        task_started.set()
+        await release_task.wait()
+        completed_marker.append("done")
+        return "finished"
+
+    class _GatedClaimBackend(InMemoryQueueBackend):
+        async def claim_many_with_expired(
+            self,
+            *,
+            limit: "int",
+            queues: "tuple[str, ...]" = (),
+            execution_backend: "str | None" = None,
+            queue_limits: "Mapping[str, int] | None" = None,
+        ) -> "tuple[list[QueuedTaskRecord], list[QueuedTaskRecord]]":
+            if not claim_entered.is_set():
+                claim_entered.set()
+                await release_claim.wait()
+            return await super().claim_many_with_expired(
+                limit=limit, queues=queues, execution_backend=execution_backend, queue_limits=queue_limits
+            )
+
+    backend = _GatedClaimBackend()
+    config = QueueConfig(
+        queue_backend="memory",
+        execution_backend="local",
+        worker=WorkerConfig(placement="external", poll_interval=0.01, graceful_shutdown_timeout=2.0),
+    )
+    async with QueueService(config, queue_backend=backend) as service:
+        result = await service.enqueue(late_claim_task)
+        worker = Worker(service)
+        worker_task = asyncio.create_task(worker.start())
+        await asyncio.wait_for(claim_entered.wait(), timeout=2.0)
+
+        await worker.stop()
+        release_claim.set()
+        await asyncio.wait_for(task_started.wait(), timeout=2.0)
+        assert not worker_task.done()
+
+        release_task.set()
+        await asyncio.wait_for(worker_task, timeout=2.0)
+        stored = await backend.get_task(result.id)
+
+    assert completed_marker == ["done"]
+    assert stored is not None
+    assert stored.status == "completed"
+    assert stored.result == "finished"

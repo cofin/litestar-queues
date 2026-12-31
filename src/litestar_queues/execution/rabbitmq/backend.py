@@ -2,10 +2,9 @@
 
 import asyncio
 from contextlib import suppress
-from dataclasses import replace
 from typing import TYPE_CHECKING, Any, ClassVar
 
-from litestar_queues.consumer import consume_one
+from litestar_queues.consumer import TaskExitCode, consume_one
 from litestar_queues.exceptions import QueueConfigurationError
 from litestar_queues.execution.base import (
     ATTEMPT_METADATA_KEY,
@@ -14,7 +13,6 @@ from litestar_queues.execution.base import (
     _import_optional_module,
 )
 from litestar_queues.execution.rabbitmq.config import RabbitMQExecutionConfig, _execution_config_from_queue_config
-from litestar_queues.namespace import QueueNamespace
 
 if TYPE_CHECKING:
     from litestar_queues.config import QueueConfig
@@ -63,8 +61,9 @@ class RabbitMQExecutionBackend(BaseConsumerExecutionBackend):
         if self._execution_config is None:
             self._execution_config = _execution_config_from_queue_config(self.config)
         elif self._execution_config.queue_name is None:
-            names = self.config.names if self.config is not None else QueueNamespace()
-            self._execution_config = replace(self._execution_config, queue_name=names.resource("rabbitmq"))
+            self._execution_config = self._execution_config.resolve(
+                self.config.names if self.config is not None else None
+            )
         return self._execution_config
 
     @property
@@ -223,7 +222,9 @@ class RabbitMQExecutionBackend(BaseConsumerExecutionBackend):
             outcome = await consume_one(
                 service, task_id, expected_retry_count=retry_count, expected_execution_ref=attempt
             )
-            if not await self._finalize_failure_outcome(service, task_id, attempt=attempt, outcome=outcome):
+            if not await self._finalize_failure_outcome(
+                service, task_id, attempt=attempt, failed=outcome is TaskExitCode.FAILURE
+            ):
                 await message.nack(requeue=True)
                 return
             await message.ack()

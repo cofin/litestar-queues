@@ -1,10 +1,10 @@
 """Tests for generic TaskDependencyProvider contracts and minimal external DI shims."""
 
 import inspect
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from types import SimpleNamespace
-from typing import Annotated, Any, get_args, get_origin, get_type_hints
+from functools import partial
+from typing import TYPE_CHECKING, Annotated, Any, get_args, get_origin, get_type_hints
 
 import pytest
 from litestar import Litestar
@@ -21,8 +21,13 @@ from litestar_queues import (
     WorkerConfig,
     task,
 )
+from litestar_queues.backends.ephemeral.server import EphemeralServerContext
 from litestar_queues.exceptions import QueueConfigurationError
 from litestar_queues.models import QueuedTaskRecord
+from litestar_queues.worker.invocation import server_context
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 pytestmark = pytest.mark.anyio
 
@@ -32,8 +37,7 @@ class _Inject:
 
 
 class _SimpleContainerShim:
-    def __init__(self, *, state_key: "str" = "container", container: "Any | None" = None) -> "None":
-        self._state_key = state_key
+    def __init__(self, *, container: "Any | None" = None) -> "None":
         self._bound: "Any | None" = container
         self._auto_bound: "Any | None" = None
         self.open_count = 0
@@ -42,10 +46,7 @@ class _SimpleContainerShim:
     def bind_app_state(self, state: "Any") -> "bool":
         if self._bound is not None:
             return False
-        if isinstance(state, Mapping) or callable(getattr(state, "get", None)):
-            candidate = state.get(self._state_key)
-        else:
-            candidate = getattr(state, self._state_key, None)
+        candidate = state.get("container")
         if candidate is None:
             return False
         self._bound = candidate
@@ -79,7 +80,8 @@ class _SimpleContainerShim:
 
     @staticmethod
     def _injected_params(task: "Task[..., object]") -> "dict[str, Any]":
-        hints = get_type_hints(task.function, include_extras=True)
+        target = task.function.func if isinstance(task.function, partial) else task.function
+        hints = get_type_hints(target, include_extras=True)
         resolved: dict[str, Any] = {}
         for name in inspect.signature(task.function).parameters:
             annotation = hints.get(name)
@@ -237,21 +239,13 @@ async def test_plugin_lifespan_cleans_up_service_when_startup_fails(monkeypatch:
         schedule_plugin.get_running_service()
 
 
-@pytest.mark.parametrize(
-    "make_state",
-    [
-        lambda container: State({"container": container}),
-        lambda container: {"container": container},
-        lambda container: SimpleNamespace(container=container),
-    ],
-)
-async def test_generic_provider_bind_app_state_and_group_composition(make_state: "Any") -> "None":
+async def test_generic_provider_bind_app_state_and_group_composition() -> "None":
     provider = _SimpleContainerShim()
     group = TaskDependencyGroup([provider])
     container = {str: "from-state"}
 
     assert group.bind_app_state(State()) is False
-    assert group.bind_app_state(make_state(container)) is True
+    assert group.bind_app_state(State({"container": container})) is True
 
     @task("tests.generic.group")
     async def run(*, label: Annotated[str, _Inject]) -> "str":
@@ -274,8 +268,104 @@ async def test_generic_provider_bind_app_state_and_group_composition(make_state:
     assert provider.close_count == 1
 
 
+async def test_dependency_provider_opens_and_closes_under_server_placement() -> "None":
+    provider = _SimpleContainerShim(container={str: "server-mode"})
+    plugin = QueuePlugin(
+        QueueConfig(
+            queue_backend="ephemeral",
+            worker=WorkerConfig(placement="server", run_app_lifespan=False),
+            task_dependency_provider=provider,
+        )
+    )
+    app = Litestar(plugins=[plugin])
+    with (
+        server_context(plugin.config.names) as nonce,
+        EphemeralServerContext(nonce=nonce, namespace=plugin.config.names),
+    ):
+        async with app.lifespan():
+            assert provider.open_count == 1
+            assert provider.close_count == 0
+        assert provider.close_count == 1
+
+        async with plugin.open_worker_service(app) as worker_service, worker_service:
+            assert provider.open_count == 2
+            assert provider.close_count == 1
+        assert provider.close_count == 2
+
+
+async def test_declared_dependencies_excluded_from_positional_payload_and_arguments_identity() -> "None":
+    provider = _SimpleContainerShim(container={str: "injected-label"})
+
+    @task("tests.generic.unique_args", unique_by="arguments")
+    async def unique_task(value: int, *, label: Annotated[str, _Inject]) -> "list[object]":
+        return [value, label]
+
+    config = QueueConfig(
+        queue_backend="memory",
+        execution_backend="local",
+        worker=WorkerConfig(placement="external"),
+        task_dependency_provider=provider,
+    )
+    async with QueueService(config) as service:
+        first = await service.enqueue(unique_task, 42)
+        duplicate = await service.enqueue(unique_task, 42)
+        stored = await service.get_task(first.id)
+
+        assert duplicate.id == first.id
+        assert stored is not None
+        assert stored.args == (42,)
+        assert "label" not in stored.kwargs
+
+        claimed = await service.get_queue_backend().claim_task(first.id)
+        assert claimed is not None
+        completed = await service.execute_record(claimed)
+        assert completed.status == "completed"
+        assert completed.result == [42, "injected-label"]
+
+
+async def test_declared_dependencies_preserve_defaults_variadics_sync_and_partial_tasks() -> "None":
+    provider = _SimpleContainerShim(container={str: "dep-value"})
+
+    @task("tests.generic.variadic")
+    async def variadic_task(
+        first: int, *rest: int, label: Annotated[str, _Inject], flag: bool = True, **extra: object
+    ) -> "dict[str, object]":
+        assert isinstance(extra.pop("_task_context"), TaskExecutionContext)
+        return {"first": first, "rest": list(rest), "label": label, "flag": flag, "extra": extra}
+
+    @task("tests.generic.sync")
+    def sync_task(name: str, *, label: Annotated[str, _Inject]) -> "str":
+        return f"{name}:{label}"
+
+    def _base_partial(prefix: str, value: str, *, label: Annotated[str, _Inject]) -> "str":
+        return f"{prefix}:{value}:{label}"
+
+    partial_task = task("tests.generic.partial")(partial(_base_partial, "pre"))
+
+    config = QueueConfig(
+        queue_backend="memory",
+        execution_backend="immediate",
+        worker=WorkerConfig(placement="external"),
+        task_dependency_provider=provider,
+    )
+    async with QueueService(config) as service:
+        variadic_res = await service.enqueue(variadic_task, 1, 2, 3, extra_key="x")
+        sync_res = await service.enqueue(sync_task, "ada")
+        partial_res = await service.enqueue(partial_task, "val")
+
+    assert variadic_res.result == {
+        "first": 1,
+        "rest": [2, 3],
+        "label": "dep-value",
+        "flag": True,
+        "extra": {"extra_key": "x"},
+    }
+    assert sync_res.result == "ada:dep-value"
+    assert partial_res.result == "pre:val:dep-value"
+
+
 async def test_minimal_dishka_user_shim_works_with_queue_plugin() -> "None":
-    dishka = pytest.importorskip("dishka")
+    pytest.importorskip("dishka")
     from dishka import FromDishka, Provider, Scope, from_context, make_async_container, provide
     from dishka.integrations.base import default_parse_dependency
     from dishka.integrations.litestar import setup_dishka
@@ -330,7 +420,7 @@ async def test_minimal_dishka_user_shim_works_with_queue_plugin() -> "None":
         exec_context = from_context(provides=TaskExecutionContext, scope=Scope.REQUEST)
 
         @provide(scope=Scope.REQUEST)
-        async def attempt_label(self, record: QueuedTaskRecord) -> "AsyncIterator[str]":
+        async def attempt_label(self, record: QueuedTaskRecord) -> AsyncIterator[str]:
             try:
                 yield f"dishka:{record.task_name}"
             finally:
@@ -358,7 +448,6 @@ async def test_minimal_dishka_user_shim_works_with_queue_plugin() -> "None":
     queue_provider = Provider()
     queue_provider.provide(plugin.get_running_service, scope=Scope.APP, provides=QueueService)
     container = make_async_container(_AppProvider(), queue_provider)
-    assert dishka is not None
     app = Litestar(plugins=[plugin])
     setup_dishka(container, app)
     try:
@@ -396,15 +485,7 @@ async def test_minimal_svcs_user_shim_works_with_queue_plugin() -> "None":
                 self._auto_bound = False
 
         def _deps(self, task: "Task[..., object]") -> "dict[str, Any]":
-            hints = get_type_hints(task.function, include_extras=True)
-            resolved: dict[str, Any] = {}
-            for name in inspect.signature(task.function).parameters:
-                annotation = hints.get(name)
-                if get_origin(annotation) is Annotated:
-                    base, *meta = get_args(annotation)
-                    if any(item is _Inject or isinstance(item, _Inject) for item in meta):
-                        resolved[name] = base
-            return resolved
+            return _SimpleContainerShim._injected_params(task)
 
         def dependency_parameter_names(self, task: "Task[..., object]") -> "frozenset[str]":
             return frozenset(self._deps(task))

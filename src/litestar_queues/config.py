@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal, Protocol, cast, get_args, runtime_checkable
 
-from litestar_queues._compat import get_litestar_di_symbols, get_litestar_state_type, resolve_app_dependency_scope
+from litestar_queues._compat import get_litestar_di_symbols, resolve_app_dependency_scope
 from litestar_queues.events.sinks import _call_optional_lifecycle, _raise_lifecycle_errors
 from litestar_queues.exceptions import QueueConfigurationError
 from litestar_queues.namespace import DEFAULT_NAMESPACE, QueueNamespace
@@ -876,11 +876,11 @@ class QueueConfig:
         from litestar_queues.service import QueueService
 
         namespace: "dict[str, Any]" = {"QueueEventProducer": QueueEventProducer, "QueueService": QueueService}
-        _, _, _, named_dependency, type_dependency = get_litestar_di_symbols()
-        if named_dependency is not None:
-            namespace["NamedDependency"] = named_dependency
-        if type_dependency is not None:
-            namespace["TypeDependency"] = type_dependency
+        di_symbols = get_litestar_di_symbols()
+        if di_symbols.named_dependency is not None:
+            namespace["NamedDependency"] = di_symbols.named_dependency
+        if di_symbols.type_dependency is not None:
+            namespace["TypeDependency"] = di_symbols.type_dependency
         return namespace
 
     @property
@@ -901,26 +901,28 @@ class QueueConfig:
     def _build_named_dependencies(self, *, scope: "str") -> "dict[str, Any]":
         service_key = cast("str", self.service_dependency_key)
         events_key = cast("str", self.events_dependency_key)
-        provider_cls, provide_cls, _, _, _ = get_litestar_di_symbols()
-        if provider_cls is None:
+        di_symbols = get_litestar_di_symbols()
+        if di_symbols.provider is None:
+            provide = cast("Any", di_symbols.provide)
             return {
-                service_key: provide_cls(self.provide_service_dependency),
-                events_key: provide_cls(self.provide_event_producer_dependency),
+                service_key: provide(self.provide_service_dependency),
+                events_key: provide(self.provide_event_producer_dependency),
             }
+        from litestar.datastructures import State
+
         from litestar_queues.events import QueueEventProducer
         from litestar_queues.service import QueueService
 
-        state_cls = get_litestar_state_type()
         return {
-            service_key: provider_cls(
-                _build_v3_state_provider(state_cls, QueueService, self.get_service),
+            service_key: di_symbols.provider(
+                _build_v3_state_provider(State, QueueService, self.get_service),
                 key=service_key,
                 kind="named",
                 scope=scope,
                 sync_to_thread=False,
             ),
-            events_key: provider_cls(
-                _build_v3_state_provider(state_cls, QueueEventProducer, self._resolve_event_producer),
+            events_key: di_symbols.provider(
+                _build_v3_state_provider(State, QueueEventProducer, self._resolve_event_producer),
                 key=events_key,
                 kind="named",
                 scope=scope,
@@ -929,8 +931,8 @@ class QueueConfig:
         }
 
     def _build_v3_type_dependencies(self, *, scope: "str") -> "dict[Any, Any]":
-        provider_cls, _, dependency_fn, _, _ = get_litestar_di_symbols()
-        if provider_cls is None or dependency_fn is None:
+        di_symbols = get_litestar_di_symbols()
+        if di_symbols.provider is None or di_symbols.dependency is None:
             return {}
 
         from litestar_queues.events import QueueEventProducer
@@ -938,15 +940,15 @@ class QueueConfig:
 
         return {
             QueueService: _build_v3_type_alias_provider(
-                provider_cls,
-                dependency_fn,
+                di_symbols.provider,
+                di_symbols.dependency,
                 named_key=cast("str", self.service_dependency_key),
                 target_type=QueueService,
                 scope=scope,
             ),
             QueueEventProducer: _build_v3_type_alias_provider(
-                provider_cls,
-                dependency_fn,
+                di_symbols.provider,
+                di_symbols.dependency,
                 named_key=cast("str", self.events_dependency_key),
                 target_type=QueueEventProducer,
                 scope=scope,

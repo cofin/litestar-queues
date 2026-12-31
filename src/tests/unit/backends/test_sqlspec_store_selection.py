@@ -2127,8 +2127,8 @@ def test_store_drop_statements_include_dispatch_repair_index(adapter: "str", dia
     store = create_queue_store(
         _fake_config(adapter, is_async=(adapter != "pymssql"), dialect=dialect), manage_schema=True
     )
-    dropped = "\n".join(store.drop_statements())
-    assert "dispatch_repair" in dropped
+    index_name = store._index_name("dispatch_repair")
+    assert any("DROP INDEX" in stmt and index_name in stmt for stmt in store.drop_statements())
 
 
 def test_complete_returning_sql_only_fences_running_when_guarded() -> "None":
@@ -2146,8 +2146,9 @@ def test_complete_returning_sql_only_fences_running_when_guarded() -> "None":
         .split("RETURNING", maxsplit=1)[0]
     )
 
-    assert "status" not in unfenced_where
-    assert "'running'" in fenced_where
+    assert "IN ('pending', 'scheduled', 'running')" in unfenced_where
+    assert "= 'running'" not in unfenced_where
+    assert "= 'running'" in fenced_where
 
 
 @pytest.mark.parametrize(("adapter", "dialect"), [("oracledb", "oracle"), ("pymssql", "tsql")])
@@ -2159,9 +2160,10 @@ def test_event_store_drop_statements_include_entity_and_scope_key(adapter: "str"
         queue_table_name="queue_task",
         manage_schema=True,
     )
-    dropped = "\n".join(event_store.drop_statements())
-    assert "entity" in dropped
-    assert "scope_key" in dropped
+    statements = event_store.drop_statements()
+    for suffix in ("entity", "scope_key"):
+        index_name = event_store._index_name(suffix)
+        assert any("DROP INDEX" in stmt and index_name in stmt for stmt in statements)
 
 
 def test_oracle_create_index_block_ignores_ora_01408() -> "None":

@@ -502,9 +502,6 @@ class QueueTaskReservationService(SQLAlchemyAsyncRepositoryService[Any]):
 class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
     """Persistence operations for Advanced Alchemy queue records."""
 
-    _last_enqueue_created: "bool" = True
-    _last_enqueue_many_created: "list[QueuedTaskRecord] | None" = None
-
     @classmethod
     def for_model(cls, model_class: "type[QueueTaskModelMixin]") -> 'type["QueueTaskService"]':
         """Return a service subclass bound to ``model_class``."""
@@ -528,7 +525,7 @@ class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
         id: "UUID | None" = None,  # noqa: A002
     ) -> "QueuedTaskRecord":
         """Persist a queued task in the current repository session."""
-        record, created = await self._enqueue_with_created(
+        record, _ = await self.enqueue_with_created(
             task_name,
             args=args,
             kwargs=kwargs,
@@ -543,10 +540,9 @@ class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
             metadata=metadata,
             id=id,
         )
-        self._last_enqueue_created = created
         return record
 
-    async def _enqueue_with_created(
+    async def enqueue_with_created(
         self,
         task_name: "str",
         *,
@@ -563,6 +559,7 @@ class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
         metadata: "dict[str, Any]",
         id: "UUID | None" = None,  # noqa: A002
     ) -> "tuple[QueuedTaskRecord, bool]":
+        """Persist a queued task and return ``(record, created)``."""
         if key is not None:
             existing = await self._select_task_by_key(key)
             if existing is not None:
@@ -596,19 +593,19 @@ class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
         Returns:
             Queue task records in input order.
         """
-        records, created = await self._enqueue_many_with_created(requests)
-        self._last_enqueue_many_created = created
+        records, _ = await self.enqueue_many_with_created(requests)
         return records
 
-    async def _enqueue_many_with_created(
+    async def enqueue_many_with_created(
         self, requests: "Sequence[TaskRequest]"
     ) -> "tuple[list[QueuedTaskRecord], list[QueuedTaskRecord]]":
+        """Persist many task requests and return ``(all_records, newly_created_records)``."""
         records: "list[QueuedTaskRecord]" = []
         created: "list[QueuedTaskRecord]" = []
         unkeyed_models: "list[Any]" = []
         for request in requests:
             if request.key is not None:
-                record, was_created = await self._enqueue_with_created(
+                record, was_created = await self.enqueue_with_created(
                     request.task_name,
                     args=request.args,
                     kwargs=dict(request.kwargs or {}),
@@ -1017,6 +1014,8 @@ class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
         criteria = [model_type.id == task_id]
         if expected_retry_count is not None or expected_execution_ref is not None:
             criteria.append(model_type.status == "running")
+        else:
+            criteria.append(model_type.status.in_(("pending", "scheduled", "running")))
         if expected_retry_count is not None:
             criteria.append(model_type.retry_count == expected_retry_count)
         if expected_execution_ref is not None:
@@ -1421,7 +1420,10 @@ class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
         cutoff = _utc_now() - stale_after
         model_type = self.model_type
         stale_heartbeat = or_(model_type.heartbeat_at.is_(None), model_type.heartbeat_at <= cutoff)
-        select_criteria = [model_type.status == "running", stale_heartbeat]
+        use_heartbeat_cutoff = stale_after.total_seconds() > 0
+        select_criteria = [model_type.status == "running"]
+        if use_heartbeat_cutoff:
+            select_criteria.append(stale_heartbeat)
         statement = (
             select(model_type)
             .where(*select_criteria)
@@ -1438,8 +1440,9 @@ class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
                 model_type.id == model.id,
                 model_type.status == "running",
                 model_type.retry_count == int(model.retry_count),
-                stale_heartbeat,
             ]
+            if use_heartbeat_cutoff:
+                update_criteria.append(stale_heartbeat)
             if requeue_on_stale and attempts_consumed(record) < int(model.max_retries):
                 queued_at, retry_at = retry_schedule(record)
                 update_result = await self.repository.session.execute(

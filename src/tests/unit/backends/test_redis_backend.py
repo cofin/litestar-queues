@@ -1646,6 +1646,15 @@ async def test_redis_rebuild_maintenance_indexes_retries_noscript() -> "None":
     assert client.strings[backend._maintenance_index_version_key] == "3"
 
 
+def test_redis_reserve_and_complete_scripts_preserve_expiry_events_and_terminal_guards() -> "None":
+    assert "mark_terminal" not in redis_backend_module._RESERVE_EXTERNAL_DISPATCH_SCRIPT
+    assert "expires > 0 and expires <= now" in redis_backend_module._RESERVE_EXTERNAL_DISPATCH_SCRIPT
+    assert (
+        "status ~= 'pending' and status ~= 'scheduled' and status ~= 'running'" in redis_backend_module._COMPLETE_SCRIPT
+    )
+    assert "mark_terminal(prefix, hkey, task_id, status, 'completed'" in redis_backend_module._COMPLETE_SCRIPT
+
+
 async def test_redis_bounded_scans_advance_past_non_matching_live_entries() -> "None":
     client = _CountingRedisClient()
     backend = RedisQueueBackend(backend_config=RedisBackendConfig(client=cast("Any", client)))

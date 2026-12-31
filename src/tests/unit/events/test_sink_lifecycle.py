@@ -92,7 +92,7 @@ async def test_channels_sink_does_not_manage_lifecycle_by_default() -> "None":
     assert calls == []
 
 
-async def test_channels_sink_enters_exact_plugin_context_and_retains_result() -> "None":
+async def test_channels_sink_enters_and_exits_plugin_context_once() -> "None":
     calls: "list[tuple[str, object]]" = []
     plugin = _RecordingChannelsPlugin(calls)
     sink = ChannelsQueueEventSink(plugin, manage_lifecycle=True)
@@ -101,13 +101,11 @@ async def test_channels_sink_enters_exact_plugin_context_and_retains_result() ->
     await sink.open()
 
     assert calls == [("enter", plugin.entered)]
-    assert sink._lifecycle_opened is True
 
     await sink.close()
     await sink.close()
 
     assert calls == [("enter", plugin.entered), ("exit", (None, None, None))]
-    assert sink._lifecycle_opened is False
 
 
 async def test_channels_sink_uses_public_backend_lifecycle_fallback() -> "None":

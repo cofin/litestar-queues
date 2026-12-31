@@ -4655,3 +4655,35 @@ async def test_queue_config_retry_backoff_applies_to_named_enqueue_many_and_sche
         scheduled_by_name["tasks.schedule_backoff_zero"].metadata["retry_backoff"]
         == RetryBackoff(initial_delay=0.0).as_metadata()
     )
+
+
+async def test_enqueue_many_refetches_concurrently_expired_record_when_sweep_returns_empty() -> "None":
+    clear_task_registry()
+    executed: "list[str]" = []
+
+    @task("tasks.concurrent_expiry_batch")
+    async def batch_task() -> "str":
+        executed.append("ran")
+        return "ran"
+
+    class _ConcurrentExpiryBackend(InMemoryQueueBackend):
+        async def expire_overdue(self, *, limit: "int | None" = None) -> "list[QueuedTaskRecord]":
+            await super().expire_overdue(limit=limit)
+            return []
+
+    backend = _ConcurrentExpiryBackend()
+    config = QueueConfig(
+        worker=WorkerConfig(placement="external"), queue_backend="memory", execution_backend="immediate"
+    )
+    async with QueueService(config, queue_backend=backend) as service:
+        results = await service.enqueue_many([
+            TaskRequest(
+                task_name=batch_task.name,
+                execution_backend="immediate",
+                expires_at=datetime.now(UTC) - timedelta(seconds=1),
+            )
+        ])
+
+    assert executed == []
+    assert len(results) == 1
+    assert results[0].status == "expired"

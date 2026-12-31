@@ -1673,7 +1673,7 @@ async def test_ephemeral_backend_reconciliation_fences_on_fail_cancel_and_comple
 
 
 @pytest.mark.parametrize("limit", [0, -1])
-async def test_ephemeral_backend_non_positive_limits_and_naive_datetimes(
+async def test_ephemeral_backend_non_positive_limits_return_empty(
     backend: "EphemeralQueueBackend", limit: "int"
 ) -> "None":
     record = await backend.enqueue("tasks.ephemeral_limits")
@@ -1684,7 +1684,24 @@ async def test_ephemeral_backend_non_positive_limits_and_naive_datetimes(
     assert await backend.cleanup_terminal(datetime.now(UTC) + timedelta(minutes=1), limit=limit) == 0
     assert await backend.get_task(record.id) is not None
 
+
+async def test_ephemeral_backend_normalizes_naive_datetimes_and_guards_terminal_complete_and_overdue_reserve(
+    backend: "EphemeralQueueBackend",
+) -> "None":
+    record = await backend.enqueue("tasks.ephemeral_naive")
+    assert await backend.complete_task(record.id, result="ok") is not None
+    assert await backend.complete_task(record.id, result="overwrite") is None
+
     naive_past = (datetime.now(UTC) - timedelta(minutes=1)).replace(tzinfo=None)
     naive_future = (datetime.now(UTC) + timedelta(minutes=1)).replace(tzinfo=None)
-    assert len(await backend.list_completed_by_task("tasks.ephemeral_limits", since=naive_past, limit=10)) == 1
+    assert len(await backend.list_completed_by_task("tasks.ephemeral_naive", since=naive_past, limit=10)) == 1
     assert await backend.cleanup_terminal(naive_future, limit=10) == 1
+
+    overdue = await backend.enqueue(
+        "tasks.ephemeral_overdue", execution_backend="cloudrun", expires_at=datetime.now(UTC) - timedelta(seconds=1)
+    )
+    assert await backend.reserve_external_dispatch(overdue.id, "cloudrun", "ref-1") is None
+    still_pending = await backend.get_task(overdue.id)
+    assert still_pending is not None
+    assert still_pending.status == "pending"
+    assert [item.id for item in await backend.expire_overdue()] == [overdue.id]

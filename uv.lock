@@ -2638,7 +2638,7 @@ wheels = [
 
 [[package]]
 name = "litestar-queues"
-version = "0.21.0"
+version = "0.22.0"
 source = { editable = "." }
 dependencies = [
     { name = "litestar" },
@@ -2655,7 +2655,6 @@ cli = [
     { name = "click" },
 ]
 cloud-tasks = [
-    { name = "google-auth" },
     { name = "google-cloud-tasks" },
 ]
 cloudrun = [
@@ -2681,12 +2680,10 @@ redis = [
     { name = "redis" },
 ]
 sqlspec = [
-    { name = "sqlglot" },
     { name = "sqlspec" },
 ]
 sqs = [
     { name = "aiobotocore" },
-    { name = "botocore" },
 ]
 valkey = [
     { name = "valkey" },
@@ -2877,9 +2874,7 @@ requires-dist = [
     { name = "aio-pika", marker = "extra == 'rabbitmq'", specifier = ">=10.0.1" },
     { name = "aiobotocore", marker = "extra == 'sqs'", specifier = ">=3.8.0" },
     { name = "aiokafka", marker = "extra == 'kafka'", specifier = ">=0.14.0" },
-    { name = "botocore", marker = "extra == 'sqs'" },
     { name = "click", marker = "extra == 'cli'" },
-    { name = "google-auth", marker = "extra == 'cloud-tasks'" },
     { name = "google-cloud-pubsub", marker = "extra == 'pubsub'", specifier = ">=2.39.0" },
     { name = "google-cloud-run", marker = "extra == 'cloudrun'", specifier = ">=0.10.0" },
     { name = "google-cloud-tasks", marker = "extra == 'cloud-tasks'", specifier = ">=2.23.0" },
@@ -2890,7 +2885,6 @@ requires-dist = [
     { name = "prometheus-client", marker = "extra == 'prometheus'" },
     { name = "redis", marker = "extra == 'redis'", specifier = ">=8.1.0" },
     { name = "sqlalchemy", marker = "extra == 'advanced-alchemy'", specifier = ">=2.0.41" },
-    { name = "sqlglot", marker = "extra == 'sqlspec'" },
     { name = "sqlspec", marker = "extra == 'sqlspec'", specifier = ">=0.72.2" },
     { name = "typing-extensions", specifier = ">=4.12.0" },
     { name = "valkey", marker = "extra == 'valkey'", specifier = ">=6.0.0" },

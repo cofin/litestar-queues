@@ -66,7 +66,7 @@ config = QueueConfig(
 
 ## Running the Dispatcher & Consumer Group
 
-Start the dispatcher (`litestar queues run`) and one or more Kafka consumer group members (`litestar queues run-consumer --backend kafka`):
+Start the dispatcher (`litestar queues run`) and one or more Kafka consumer group members (`litestar queues run-consumer --backend kafka`). Running `litestar queues` commands requires the `cli` extra (`litestar-queues[kafka,cli]`):
 
 ```bash
 litestar --app my_app.main:app queues run

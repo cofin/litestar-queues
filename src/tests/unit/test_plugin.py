@@ -308,10 +308,18 @@ def test_litestar_v3_di_preserves_user_overrides_suppresses_multi_plugin_types_a
     assert override_deps[QueueService] is custom_override
     assert override_deps["queue_service"] is custom_named_override
     assert isinstance(override_deps[QueueEventProducer], fake_di.Provider)
-    assert override_deps[single_plugin.config.events_dependency_key].scope == "outer"
-    assert override_deps[QueueEventProducer].scope == "outer"
+    assert override_deps[single_plugin.config.events_dependency_key].scope == "app"
+    assert override_deps[QueueEventProducer].scope == "app"
     assert override_config.signature_namespace["QueueService"] is custom_namespace_override
     assert override_config.signature_namespace["QueueEventProducer"] is QueueEventProducer
+
+    no_app_plugin = QueuePlugin(QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory"))
+    no_app_config = AppConfig(plugins=[no_app_plugin])
+    setattr(no_app_config, "dependency_scopes", ("outer", "request", "handler"))
+    no_app_plugin.on_app_init(no_app_config)
+    no_app_deps: "dict[Any, Any]" = no_app_config.dependencies
+    assert no_app_deps[no_app_plugin.config.service_dependency_key].scope == "outer"
+    assert no_app_deps[QueueService].scope == "outer"
 
     alpha = QueuePlugin(
         QueueConfig(namespace="alpha", worker=WorkerConfig(placement="external"), queue_backend="memory")
@@ -333,8 +341,8 @@ async def test_real_litestar_v3_di_injects_named_and_typed_queue_dependencies() 
 
     from litestar_queues._compat import get_litestar_di_symbols
 
-    provider_cls, _, _, named_dependency, type_dependency = get_litestar_di_symbols()
-    if provider_cls is None or named_dependency is None or type_dependency is None:
+    di_symbols = get_litestar_di_symbols()
+    if di_symbols.provider is None or di_symbols.named_dependency is None or di_symbols.type_dependency is None:
         pytest.skip("Litestar 3 Provider DI is not installed")
 
     async def check_handler(queue_service: Any, typed_service: Any, typed_events: Any) -> "dict[str, bool]":
@@ -344,9 +352,9 @@ async def test_real_litestar_v3_di_injects_named_and_typed_queue_dependencies() 
         }
 
     check_handler.__annotations__ = {
-        "queue_service": named_dependency[QueueService],
-        "typed_service": type_dependency[QueueService],
-        "typed_events": type_dependency[QueueEventProducer],
+        "queue_service": di_symbols.named_dependency[QueueService],
+        "typed_service": di_symbols.type_dependency[QueueService],
+        "typed_events": di_symbols.type_dependency[QueueEventProducer],
         "return": dict[str, bool],
     }
 
@@ -356,3 +364,29 @@ async def test_real_litestar_v3_di_injects_named_and_typed_queue_dependencies() 
         response = await client.get("/check-v3-di")
         assert response.status_code == 200
         assert response.json() == {"same_service": True, "has_events": True}
+
+
+@pytest.mark.parametrize(
+    ("attrs", "expected_backend", "expected_started", "expected_arbitrary"),
+    [
+        ({"backend": "pub", "is_running": True, "arbitrary_channels_allowed": True}, "pub", True, True),
+        ({"backend": "pub", "is_running": lambda: False, "arbitrary_channels_allowed": False}, "pub", False, False),
+        ({"_backend": "priv", "_pub_queue": object(), "_arbitrary_channels_allowed": True}, "priv", True, True),
+        ({"_backend": "priv", "_pub_queue": None, "_arbitrary_channels_allowed": False}, "priv", False, False),
+    ],
+)
+def test_compat_channels_helpers_probe_public_attributes_before_private_fallbacks(
+    attrs: "dict[str, Any]", expected_backend: "str", expected_started: "bool", expected_arbitrary: "bool"
+) -> "None":
+    from types import SimpleNamespace
+
+    from litestar_queues._compat import (
+        channels_plugin_allows_arbitrary,
+        channels_plugin_is_started,
+        get_channels_plugin_backend,
+    )
+
+    plugin = SimpleNamespace(**attrs)
+    assert get_channels_plugin_backend(plugin) == expected_backend
+    assert channels_plugin_is_started(plugin) is expected_started
+    assert channels_plugin_allows_arbitrary(plugin) is expected_arbitrary

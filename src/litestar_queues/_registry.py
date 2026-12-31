@@ -17,7 +17,7 @@ _BackendT = TypeVar("_BackendT")
 class _BackendRegistry(Generic[_BackendT]):
     """Lazy registry and factory for queue and execution backends."""
 
-    __slots__ = ("_builtins", "_config_kwarg", "_extras", "_kind", "entries")
+    __slots__ = ("_builtins", "_config_kwarg", "_config_label", "_extras", "_kind", "entries")
 
     def __init__(
         self,
@@ -26,9 +26,11 @@ class _BackendRegistry(Generic[_BackendT]):
         config_kwarg: "str",
         builtins: "Mapping[str, str]",
         extras: "Mapping[str, tuple[tuple[str, ...], str]] | None" = None,
+        config_label: "str | None" = None,
     ) -> "None":
         self._kind = kind
         self._config_kwarg = config_kwarg
+        self._config_label = config_label or kind
         self._builtins = builtins
         self._extras = extras or {}
         self.entries: "dict[str, type[_BackendT]]" = {}
@@ -56,12 +58,11 @@ class _BackendRegistry(Generic[_BackendT]):
             module_path, class_name = self._builtins[backend_path].split(":", 1)
             try:
                 module = import_module(module_path)
-            except ImportError as exc:
+            except ModuleNotFoundError as exc:
                 extra_info = self._extras.get(backend_path)
-                if extra_info is not None:
-                    missing = _matching_optional_package(exc, extra_info[0])
-                    if missing is not None:
-                        raise MissingDependencyError(missing, extra_info[1]) from exc
+                root_name = (exc.name or "").split(".", 1)[0]
+                if extra_info is not None and root_name in extra_info[0]:
+                    raise MissingDependencyError(root_name, extra_info[1]) from exc
                 raise
             backend_class = cast("type[_BackendT]", getattr(module, class_name))
             self.entries[backend_path] = backend_class
@@ -94,7 +95,7 @@ class _BackendRegistry(Generic[_BackendT]):
         if typed_config is not None and not accepts_kwargs and self._config_kwarg not in init_signature.parameters:
             msg = (
                 f"{backend_class.__name__} must accept {self._config_kwarg} "
-                f"when selected by a typed {self._kind} config."
+                f"when selected by a typed {self._config_label} config."
             )
             raise TypeError(msg)
         if not accepts_kwargs:
@@ -104,11 +105,3 @@ class _BackendRegistry(Generic[_BackendT]):
     def list_names(self) -> "list[str]":
         """Return sorted registered and built-in backend names."""
         return sorted({*self.entries, *self._builtins})
-
-
-def _matching_optional_package(exc: "ImportError", packages: "tuple[str, ...]") -> "str | None":
-    missing_name = exc.name
-    if not missing_name:
-        return None
-    root_name = missing_name.split(".", 1)[0]
-    return root_name if root_name in packages else None

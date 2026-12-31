@@ -2,10 +2,9 @@
 
 import asyncio
 import hashlib
-from importlib import import_module
 from typing import TYPE_CHECKING, Any, ClassVar
 
-from litestar_queues.consumer import consume_one
+from litestar_queues.consumer import TaskExitCode, consume_one
 from litestar_queues.execution.base import (
     ATTEMPT_METADATA_KEY,
     BaseConsumerExecutionBackend,
@@ -85,12 +84,8 @@ class SqsExecutionBackend(BaseConsumerExecutionBackend):
             return self._client
         async with self._client_lock:
             if self._client is None:
-                session_module = _import_optional_module(
-                    "aiobotocore.session", package="aiobotocore", extra="sqs", importer=import_module
-                )
-                config_module = _import_optional_module(
-                    "botocore.config", package="botocore", extra="sqs", importer=import_module
-                )
+                session_module = _import_optional_module("aiobotocore.session", package="aiobotocore", extra="sqs")
+                config_module = _import_optional_module("botocore.config", package="botocore", extra="sqs")
                 session = session_module.get_session()
                 client_context = session.create_client(
                     "sqs",
@@ -126,13 +121,15 @@ class SqsExecutionBackend(BaseConsumerExecutionBackend):
                     done, _ = await asyncio.wait(running, return_when=asyncio.FIRST_COMPLETED)
                     running.difference_update(done)
                     continue
-                response = await client.receive_message(
-                    QueueUrl=self.execution_config.queue_url,
-                    MaxNumberOfMessages=min(self.execution_config.receive_batch_size, available),
-                    WaitTimeSeconds=self.execution_config.wait_time_seconds,
-                    VisibilityTimeout=self.execution_config.visibility_timeout,
-                    MessageAttributeNames=[ATTEMPT_ATTRIBUTE],
-                )
+                receive_kwargs: "dict[str, Any]" = {
+                    "QueueUrl": self.execution_config.queue_url,
+                    "MaxNumberOfMessages": min(self.execution_config.receive_batch_size, available),
+                    "WaitTimeSeconds": self.execution_config.wait_time_seconds,
+                    "MessageAttributeNames": [ATTEMPT_ATTRIBUTE],
+                }
+                if self.execution_config.visibility_timeout > 0:
+                    receive_kwargs["VisibilityTimeout"] = self.execution_config.visibility_timeout
+                response = await client.receive_message(**receive_kwargs)
                 for message in response.get("Messages", ()):
                     task = asyncio.create_task(self._consume_message(service, message, semaphore))
                     running.add(task)
@@ -203,7 +200,7 @@ class SqsExecutionBackend(BaseConsumerExecutionBackend):
                 await _stop_background_task(visibility_task)
                 runtime.end_span(span)
             if not await self._finalize_failure_outcome(
-                service, task_id, attempt=attempt, outcome=outcome, record_metric=True
+                service, task_id, attempt=attempt, failed=outcome is TaskExitCode.FAILURE, record_metric=True
             ):
                 return
             if receipt:

@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, cast
 from uuid import UUID
 
 from litestar_queues.backends._notification_wait import PendingNativeRead
-from litestar_queues.backends._transitions import build_new_record
+from litestar_queues.backends._transitions import build_new_record, build_record_from_request
 from litestar_queues.backends.base import (
     EXTERNAL_DISPATCH_RESERVATION_PREFIX,
     STALE_HEARTBEAT_ERROR,
@@ -69,7 +69,6 @@ if TYPE_CHECKING:
 __all__ = ("RedisQueueBackend",)
 
 _DUE_STATUSES = {"pending", "scheduled"}
-_TERMINAL_STATUSES = TERMINAL_STATUSES
 _MAINTENANCE_INDEX_VERSION = "3"
 _CLAIMED_OUTCOME = 1
 _EXPIRED_OUTCOME = 2
@@ -703,7 +702,11 @@ local terminal_ttl_ms = tonumber(ARGV[8]) or 0
 local expected_ref = ARGV[9] or ''
 
 local status = redis.call('HGET', hkey, 'status')
-if status ~= 'running' then
+if expected ~= '' or expected_ref ~= '' then
+    if status ~= 'running' then
+        return {0}
+    end
+elseif status ~= 'pending' and status ~= 'scheduled' and status ~= 'running' then
     return {0}
 end
 if expected ~= '' then
@@ -719,7 +722,7 @@ if expected_ref ~= '' then
     end
 end
 redis.call('HSET', hkey, 'result', result_json, 'error', '')
-mark_terminal(prefix, hkey, task_id, 'running', 'completed', completed_at, completed_score, terminal_ttl_ms, channel)
+mark_terminal(prefix, hkey, task_id, status, 'completed', completed_at, completed_score, terminal_ttl_ms, channel)
 return {1, redis.call('HGETALL', hkey)}
 """
 )
@@ -1053,7 +1056,7 @@ return {redis.call('HDEL', KEYS[1], ARGV[1])}
 """
 
 _RESERVE_EXTERNAL_DISPATCH_SCRIPT = (
-    _TERMINAL_HELPERS_LUA
+    _REPAIR_INDEX_LUA
     + """
 local hkey = KEYS[1]
 local status = redis.call('HGET', hkey, 'status')
@@ -1067,11 +1070,7 @@ local execution_ref = redis.call('HGET', hkey, 'execution_ref')
 if ARGV[6] ~= '' and redis.call('HGET', hkey, 'retry_count') ~= ARGV[6] then
     return {0}
 end
-if (scheduled and tonumber(scheduled) > now) or (execution_ref and execution_ref ~= '') then
-    return {0}
-end
-if expires > 0 and expires <= now then
-    mark_terminal(ARGV[7], hkey, ARGV[1], status, 'expired', ARGV[8], ARGV[2], tonumber(ARGV[9]) or 0, ARGV[10] or '')
+if (scheduled and tonumber(scheduled) > now) or (expires > 0 and expires <= now) or (execution_ref and execution_ref ~= '') then
     return {0}
 end
 local previous_repair_key = redis.call('HGET', hkey, 'repair_index_key')
@@ -1447,7 +1446,7 @@ class RedisQueueBackend(BaseQueueBackend):
         Returns:
             The created or deduplicated queued task record.
         """
-        record = self._create_record(
+        record = build_new_record(
             task_name,
             args=args,
             kwargs=kwargs,
@@ -1460,9 +1459,9 @@ class RedisQueueBackend(BaseQueueBackend):
             execution_backend=execution_backend,
             execution_profile=execution_profile,
             metadata=metadata,
+            now=_utc_now(),
+            task_id=id,
         )
-        if id is not None:
-            record.id = id
         if key is not None:
             return await self._enqueue_keyed(record, key, publish=True)
         await self._save_new_record(record, publish=True)
@@ -1482,20 +1481,7 @@ class RedisQueueBackend(BaseQueueBackend):
         records: "list[QueuedTaskRecord]" = []
         calls: "list[tuple[str, Sequence[str], Sequence[str]]]" = []
         for request in requests:
-            record = self._create_record(
-                request.task_name,
-                args=request.args,
-                kwargs=request.kwargs,
-                queue=request.queue,
-                priority=request.priority,
-                max_retries=request.max_retries,
-                scheduled_at=request.scheduled_at,
-                expires_at=request.expires_at,
-                key=request.key,
-                execution_backend=request.execution_backend,
-                execution_profile=request.execution_profile,
-                metadata=request.metadata,
-            )
+            record = build_record_from_request(request, now=_utc_now())
             records.append(record)
             keys = [self._ready_key, self._scheduled_key, self._queue_index_key(record.queue)]
             args = self._enqueue_args(record, publish=False)
@@ -2258,10 +2244,6 @@ class RedisQueueBackend(BaseQueueBackend):
                 execution_profile or "",
                 reservation_ref,
                 "" if expected_retry_count is None else str(expected_retry_count),
-                self._key_prefix,
-                _serialize_datetime(now),
-                str(self._terminal_ttl_ms),
-                self._completion_channel if self._notifications else "",
             ],
         )
         if not outcome or int(outcome[0]) != 1:
@@ -2362,9 +2344,6 @@ class RedisQueueBackend(BaseQueueBackend):
         record = await self.get_task(task_id)
         if record is None:
             return None
-        record.execution_backend = execution_backend
-        record.execution_profile = execution_profile
-        record.execution_ref = None
         due = record.status in _DUE_STATUSES and record.is_due
         publish_channel = self._wakeup_channel if (self._notifications and due) else ""
         committed = await self._commit_transition(
@@ -2552,7 +2531,7 @@ class RedisQueueBackend(BaseQueueBackend):
             return 0
         before_utc = _as_utc(before)
         if limit is None:
-            records = await self._list_records_by_statuses(tuple(sorted(_TERMINAL_STATUSES)))
+            records = await self._list_records_by_statuses(tuple(sorted(TERMINAL_STATUSES)))
             zset_ids = [
                 str(_decode(member))
                 for member in await client.zrangebyscore(
@@ -2572,7 +2551,7 @@ class RedisQueueBackend(BaseQueueBackend):
         candidates = [
             record
             for record in records
-            if record.status in _TERMINAL_STATUSES
+            if record.status in TERMINAL_STATUSES
             and record.completed_at is not None
             and record.completed_at < before_utc
         ]
@@ -2634,7 +2613,7 @@ class RedisQueueBackend(BaseQueueBackend):
                         "key": record.key or "",
                     })
                     if self._terminal_ttl_ms > 0
-                    and record.status in _TERMINAL_STATUSES
+                    and record.status in TERMINAL_STATUSES
                     and record.completed_at is not None
                     else ""
                 )
@@ -2847,7 +2826,7 @@ class RedisQueueBackend(BaseQueueBackend):
             self._completion_waiters.setdefault(target, set()).add(waiter)
         try:
             record = await self.get_task(task_id)
-            if record is not None and record.status in _TERMINAL_STATUSES:
+            if record is not None and record.status in TERMINAL_STATUSES:
                 return True
             if timeout is None:
                 return await waiter
@@ -3128,38 +3107,6 @@ class RedisQueueBackend(BaseQueueBackend):
         if record.status in _DUE_STATUSES:
             return "scheduled", repr(_scheduled_score(record.scheduled_at))
         return "remove", ""
-
-    def _create_record(
-        self,
-        task_name: "str",
-        *,
-        args: "tuple[Any, ...]",
-        kwargs: "dict[str, Any] | None",
-        queue: "str",
-        priority: "int",
-        max_retries: "int",
-        scheduled_at: "datetime | None",
-        expires_at: "datetime | None",
-        key: "str | None",
-        execution_backend: "str",
-        execution_profile: "str | None",
-        metadata: "dict[str, Any] | None",
-    ) -> "QueuedTaskRecord":
-        return build_new_record(
-            task_name,
-            args=args,
-            kwargs=kwargs,
-            queue=queue,
-            priority=priority,
-            max_retries=max_retries,
-            scheduled_at=scheduled_at,
-            expires_at=expires_at,
-            key=key,
-            execution_backend=execution_backend,
-            execution_profile=execution_profile,
-            metadata=metadata,
-            now=_utc_now(),
-        )
 
     async def _save_new_record(self, record: "QueuedTaskRecord", *, publish: "bool") -> "None":
         client = await self._get_client()
@@ -3445,7 +3392,7 @@ class RedisQueueBackend(BaseQueueBackend):
             execution_profile=str(mapping["execution_profile"]) if mapping.get("execution_profile") else None,
             execution_ref=str(mapping["execution_ref"]) if mapping.get("execution_ref") else None,
             worker_id=str(mapping["worker_id"]) if mapping.get("worker_id") else None,
-            status=_coerce_status(mapping.get("status")),
+            status=coerce_task_status(_decode(mapping.get("status")), source="Redis-protocol queue backend"),
             priority=int(str(mapping.get("priority") or 0)),
             max_retries=int(str(mapping.get("max_retries") or 0)),
             retry_count=int(str(mapping.get("retry_count") or 0)),
@@ -3499,10 +3446,6 @@ def _reservation_from_payload(raw: "Any") -> "TaskReservation":
         task_name=str(data["task_name"]),
         created_at=_deserialize_datetime(data.get("created_at")) or _utc_now(),
     )
-
-
-def _coerce_status(value: "Any") -> "TaskStatus":
-    return coerce_task_status(_decode(value), source="Redis-protocol queue backend")
 
 
 async def _receive_pubsub_message(pubsub: "PubSubLike") -> "bool":

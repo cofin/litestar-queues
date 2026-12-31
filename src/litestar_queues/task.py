@@ -56,6 +56,8 @@ P = ParamSpec("P")
 T = TypeVar("T")
 T_co = TypeVar("T_co", covariant=True)
 R = TypeVar("R")
+_FirstT = TypeVar("_FirstT")
+_SecondT = TypeVar("_SecondT")
 T_Result_co = TypeVar("T_Result_co", covariant=True, default=Any)
 TaskCallable = Callable[P, T | Awaitable[T]]
 AnyTaskCallable = Callable[..., Any]
@@ -955,11 +957,11 @@ class Task(Generic[P, T_co]):
             resolved_key = self._key
             resolved_unique_by = self._unique_by
 
-        resolved_run_after, resolved_scheduled_at = _resolve_exclusive_override(
-            run_after,
+        resolved_scheduled_at, resolved_run_after = _resolve_exclusive_override(
             scheduled_at,
-            self._run_after,
+            run_after,
             self._scheduled_at,
+            self._run_after,
             first_name="scheduled_at",
             second_name="run_after",
         )
@@ -1275,8 +1277,10 @@ def task(
         A task wrapper when used bare, otherwise a decorator.
 
     Raises:
-        ValueError: If both cron and interval are configured, or both a
+        ValueError: If both cron and interval are configured, schedule-only
+            options are supplied without ``cron`` or ``interval``, or both a
             positional task/name and keyword ``name`` are passed.
+        QueueConfigurationError: If ``timeout`` is not a finite positive number.
     """
     if func_or_name is not None and name is not None:
         msg = "Cannot pass both a positional task/name and the 'name' keyword argument."
@@ -1540,8 +1544,14 @@ def _cron_day_matches(parsed: "_ParsedCron", *, day: "int", weekday: "int") -> "
 
 
 def _resolve_exclusive_override(
-    new_first: "Any", new_second: "Any", old_first: "Any", old_second: "Any", *, first_name: "str", second_name: "str"
-) -> "tuple[Any, Any]":
+    new_first: "_FirstT | None",
+    new_second: "_SecondT | None",
+    old_first: "_FirstT | None",
+    old_second: "_SecondT | None",
+    *,
+    first_name: "str",
+    second_name: "str",
+) -> "tuple[_FirstT | None, _SecondT | None]":
     if new_first is not None and new_second is not None:
         msg = f"Cannot specify both {first_name} and {second_name}."
         raise ValueError(msg)

@@ -42,7 +42,7 @@ async def test_one_touch_call_per_tick_for_many_tasks() -> "None":
     assert len(backend.touch_calls[0]) == 1000
     assert {touch.task_id for touch in backend.touch_calls[0]} == set(task_ids)
     assert service.observability_runtime.counters == [
-        ("litestar_queues.heartbeat.flush", 1000, {"queue.backend": "FakeBackend"})
+        ("litestar_queues.heartbeat.flush", 1000, {"queue.backend": "memory"})
     ]
     assert service.observability_runtime.durations[0][0] == "litestar_queues.heartbeat.flush.duration"
 
@@ -61,11 +61,7 @@ async def test_single_miss_does_not_claim_lost() -> "None":
     assert service.claim_lost_calls == []
     assert task_id in manager._registrations
     assert manager._registrations[task_id].consecutive_misses == 1
-    assert (
-        "litestar_queues.heartbeat.flush",
-        0,
-        {"queue.backend": "FakeBackend"},
-    ) in service.observability_runtime.counters
+    assert ("litestar_queues.heartbeat.flush", 0, {"queue.backend": "memory"}) in service.observability_runtime.counters
 
 
 async def test_second_consecutive_miss_claims_lost() -> "None":
@@ -492,7 +488,7 @@ def test_single_task_beat_sink_is_thread_safe_and_caps_detail() -> "None":
     sink.record_beat(str(task_id), "x" * 300)
     assert sink.peek_detail() == "x" * 256
 
-    sink.clear_detail()
+    sink.clear_detail("x" * 256)
     assert sink.peek_detail() is None
 
 
@@ -546,7 +542,7 @@ class FakeService:
 
     def __init__(self, backend: "FakeBackend") -> "None":
         self.backend = backend
-        self.config = SimpleNamespace(names=QueueNamespace())
+        self.config = SimpleNamespace(names=QueueNamespace(), queue_backend="memory")
         self.observability_runtime = FakeObservabilityRuntime()
         self.claim_lost_calls: "list[tuple[QueuedTaskRecord, str, str, int | None]]" = []
 
@@ -730,7 +726,53 @@ async def test_heartbeat_tick_preserves_newer_detail_written_during_in_flight_to
     manager.record_beat(str(task_id), "step-1")
 
     await manager._tick()
-
-    assert manager._beats[task_id] == "step-2"
     await manager._tick()
+
+    assert backend.touch_calls[0][0].metadata_patch == {"progress_detail": "step-1"}
     assert backend.touch_calls[1][0].metadata_patch == {"progress_detail": "step-2"}
+
+
+def test_threaded_heartbeat_tick_preserves_newer_detail_written_during_in_flight_touch() -> "None":
+    task_id = uuid4()
+    seen_patches: "list[dict[str, str] | None]" = []
+    manager_ref: "list[WorkerHeartbeatManager]" = []
+
+    class _ConcurrentThreadedHeartbeater:
+        def __init__(self) -> "None":
+            self._first = True
+
+        def touch_heartbeats(self, touches: "Sequence[HeartbeatTouch]") -> "HeartbeatTouchResult":
+            seen_patches.append(dict(touches[0].metadata_patch) if touches[0].metadata_patch else None)
+            if self._first:
+                self._first = False
+                manager_ref[0].record_beat(str(task_id), "threaded-step-2")
+            return HeartbeatTouchResult(touched_task_ids={touch.task_id for touch in touches})
+
+        def close(self) -> "None":
+            return None
+
+    service = FakeService(FakeBackend())
+    manager = WorkerHeartbeatManager(service, interval=30, worker_id="worker-a", jitter_fraction=0)
+    manager_ref.append(manager)
+    manager._heartbeater = _ConcurrentThreadedHeartbeater()
+    manager.register(task_id, expected_retry_count=0)
+    manager.record_beat(str(task_id), "threaded-step-1")
+
+    manager._tick_threaded()
+    manager._tick_threaded()
+
+    assert seen_patches == [{"progress_detail": "threaded-step-1"}, {"progress_detail": "threaded-step-2"}]
+
+
+def test_single_task_beat_sink_clear_detail_preserves_newer_beat() -> "None":
+    task_id = uuid4()
+    sink = SingleTaskBeatSink(task_id)
+    sink.record_beat(str(task_id), "step-1")
+    inflight = sink.peek_detail()
+    sink.record_beat(str(task_id), "step-2")
+
+    sink.clear_detail(inflight)
+    assert sink.peek_detail() == "step-2"
+
+    sink.clear_detail("step-2")
+    assert sink.peek_detail() is None

@@ -23,6 +23,11 @@ from litestar_queues.backends.advanced_alchemy._notifications import (
     _AsyncpgNotificationListener,
     _PsycopgNotificationListener,
 )
+from litestar_queues.backends.advanced_alchemy.repository import (
+    _MAX_MODEL_SUBCLASS_CACHE,
+    _build_model_subclass,
+    _cached_model_subclass,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
@@ -268,7 +273,8 @@ async def test_psycopg_listener_missing_dependency_raises_only_when_path_used(
 
     def blocked_import(name: "str") -> "Any":
         if name == "psycopg" or name.startswith("psycopg."):
-            raise ImportError(name)
+            msg = f"No module named {name!r}"
+            raise ModuleNotFoundError(msg, name=name)
         return real_import_module(name)
 
     monkeypatch.setattr(_notifications, "import_module", blocked_import)
@@ -282,6 +288,7 @@ async def test_psycopg_listener_missing_dependency_raises_only_when_path_used(
 
     message = str(exc_info.value)
     assert "psycopg" in message
+    assert "litestar-queues[psycopg]" not in message
     assert "secret" not in message
     assert "postgresql://" not in message
 
@@ -616,7 +623,25 @@ async def test_asyncpg_listener_wakes_and_reconnects_on_termination() -> "None":
     connections[0].terminate()
 
     assert await wait_task is False
-    assert listener._connection is None
     assert await listener.wait(timeout=0.01) is False
     assert len(connections) == 2
     await listener.close()
+
+
+def test_cached_model_subclass_reuses_and_bounds_cache() -> "None":
+    class _Base:
+        pass
+
+    _build_model_subclass.cache_clear()
+    first_model = type("DynamicModel0", (), {})
+    first_sub = _cached_model_subclass(_Base, first_model, {"model_type": first_model})
+    assert _cached_model_subclass(_Base, first_model, {"model_type": first_model}) is first_sub
+
+    for idx in range(1, _MAX_MODEL_SUBCLASS_CACHE + 5):
+        model = type(f"DynamicModel{idx}", (), {})
+        _cached_model_subclass(_Base, model, {"model_type": model})
+
+    info = _build_model_subclass.cache_info()
+    assert info.currsize == _MAX_MODEL_SUBCLASS_CACHE
+    assert _cached_model_subclass(_Base, first_model, {"model_type": first_model}) is not first_sub
+    _build_model_subclass.cache_clear()

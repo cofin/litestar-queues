@@ -39,7 +39,7 @@ class _Blocked:
     def find_spec(self, fullname, path=None, target=None):
         if fullname == "google.cloud.tasks_v2" or fullname.startswith("google.cloud.tasks_v2."):
             msg = "simulated missing extra"
-            raise ImportError(msg)
+            raise ModuleNotFoundError(msg, name=fullname)
         return None
 
 

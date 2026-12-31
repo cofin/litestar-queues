@@ -3,6 +3,7 @@
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from enum import StrEnum
+from functools import partial
 from hashlib import sha256
 from inspect import isawaitable
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
@@ -359,17 +360,12 @@ def _sync_oracle_column_json_storage(store: "SQLSpecQueueStore", driver: "Any") 
     return _json_storage_from_columns(store, get_columns(driver, table=table, schema=schema))
 
 
-def _sync_oracle_column_json_storage_driver(
-    driver: "Any", store: "SQLSpecQueueStore"
-) -> "_OracleJSONStorageType | None":
-    return _sync_oracle_column_json_storage(store, driver)
-
-
 async def _oracle_column_json_storage(store: "SQLSpecQueueStore", driver: "Any") -> "_OracleJSONStorageType | None":
     run_sync = getattr(driver, "run_sync", None)
     if callable(run_sync):
         return cast(
-            "_OracleJSONStorageType | None", await cast("Any", run_sync)(_sync_oracle_column_json_storage_driver, store)
+            "_OracleJSONStorageType | None",
+            await cast("Any", run_sync)(partial(_sync_oracle_column_json_storage, store)),
         )
     sync_driver = getattr(driver, "_driver", None)
     if sync_driver is not None:

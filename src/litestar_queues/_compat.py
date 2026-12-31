@@ -5,72 +5,74 @@ module. Public Litestar import paths and attributes are tried first; private
 fallbacks remain isolated here until upstream public exports ship.
 """
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
 from litestar_queues.exceptions import MissingDependencyError
 
 if TYPE_CHECKING:
     from litestar.config.app import AppConfig
-    from litestar.datastructures import State
 
 __all__ = (
+    "LitestarDISymbols",
     "channels_plugin_allows_arbitrary",
     "channels_plugin_is_started",
     "get_channels_history_source",
     "get_channels_plugin_backend",
     "get_litestar_di_symbols",
-    "get_litestar_state_type",
     "load_litestar_cli_helpers",
     "resolve_app_dependency_scope",
-    "unwrap_channels_backend",
 )
 
 _UNKNOWN = object()
 
 
-def get_litestar_di_symbols() -> "tuple[Any, Any, Any, Any, Any]":
-    """Return ``(Provider, Provide, Dependency, NamedDependency, TypeDependency)`` from ``litestar.di``.
+@dataclass(frozen=True, slots=True)
+class LitestarDISymbols:
+    """Resolved Litestar DI exports available in the installed Litestar version."""
+
+    provider: "Any | None"
+    provide: "Any | None"
+    dependency: "Any | None"
+    named_dependency: "Any | None"
+    type_dependency: "Any | None"
+
+
+def get_litestar_di_symbols() -> "LitestarDISymbols":
+    """Return resolved Litestar DI exports from ``litestar.di``.
 
     Returns:
-        A 5-tuple of Litestar DI symbols, with ``None`` for symbols unavailable
+        A ``LitestarDISymbols`` snapshot with ``None`` for symbols unavailable
         in the installed Litestar version.
     """
     import litestar.di as litestar_di
 
-    return (
-        getattr(litestar_di, "Provider", None),
-        getattr(litestar_di, "Provide", None),
-        getattr(litestar_di, "Dependency", None),
-        getattr(litestar_di, "NamedDependency", None),
-        getattr(litestar_di, "TypeDependency", None),
+    return LitestarDISymbols(
+        provider=getattr(litestar_di, "Provider", None),
+        provide=getattr(litestar_di, "Provide", None),
+        dependency=getattr(litestar_di, "Dependency", None),
+        named_dependency=getattr(litestar_di, "NamedDependency", None),
+        type_dependency=getattr(litestar_di, "TypeDependency", None),
     )
 
 
-def get_litestar_state_type() -> "type[State]":
-    """Lazily import and return ``litestar.datastructures.State``.
-
-    Keeping this import lazy avoids pulling ``litestar`` and optional
-    integrations during bare package imports.
-
-    Returns:
-        The Litestar ``State`` class.
-    """
-    from litestar.datastructures import State
-
-    return State
-
-
 def resolve_app_dependency_scope(app_config: "AppConfig") -> "str":
-    """Return the outermost app-lifetime DI scope name for ``app_config``.
+    """Return the app-lifetime DI scope name for ``app_config``.
+
+    Prefers ``"app"`` whenever it is present in ``app_config.dependency_scopes``
+    because Litestar's built-in ``State`` provider is bound to scope ``"app"``
+    and providers in an outer scope cannot depend on ``State``. Falls back to
+    ``app_config.dependency_scopes[0]`` when ``"app"`` is not declared.
 
     Returns:
-        ``app_config.dependency_scopes[0]`` when configured and non-empty,
-        otherwise ``"app"``.
+        ``"app"`` when configured or unset, otherwise ``app_config.dependency_scopes[0]``.
     """
     configured_scopes = getattr(app_config, "dependency_scopes", None)
-    if configured_scopes:
-        return str(configured_scopes[0])
-    return "app"
+    if not configured_scopes:
+        return "app"
+    if "app" in configured_scopes:
+        return "app"
+    return str(configured_scopes[0])
 
 
 def load_litestar_cli_helpers() -> "tuple[Any, Any]":
@@ -87,8 +89,8 @@ def load_litestar_cli_helpers() -> "tuple[Any, Any]":
     """
     try:
         import litestar.cli as litestar_cli
-    except ImportError as exc:
-        if exc.name == "click":
+    except ModuleNotFoundError as exc:
+        if exc.name == "click" or (exc.name is not None and exc.name.startswith("click.")):
             package = "click"
             extra = "cli"
             raise MissingDependencyError(package, extra) from exc
@@ -116,19 +118,6 @@ def get_channels_plugin_backend(plugin: "object") -> "Any | None":
     if backend is not None:
         return backend
     return getattr(plugin, "_backend", None)
-
-
-def unwrap_channels_backend(channels: "object | None") -> "Any | None":
-    """Return the underlying backend for a ``ChannelsPlugin`` or pass through a backend.
-
-    Returns:
-        The inner backend when ``channels`` wraps one, otherwise ``channels``
-        itself (or ``None``).
-    """
-    if channels is None:
-        return None
-    inner = get_channels_plugin_backend(channels)
-    return channels if inner is None else inner
 
 
 def channels_plugin_is_started(plugin: "object") -> "bool":

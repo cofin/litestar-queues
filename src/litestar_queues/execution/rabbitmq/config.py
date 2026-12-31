@@ -6,6 +6,7 @@ from urllib.parse import urlsplit
 
 from litestar_queues.exceptions import QueueConfigurationError
 from litestar_queues.execution.base import resolve_execution_config
+from litestar_queues.namespace import QueueNamespace
 
 if TYPE_CHECKING:
     from litestar_queues.config import QueueConfig
@@ -61,6 +62,13 @@ class RabbitMQExecutionConfig:
             msg = "consumer_timeout_ms must be positive when configured."
             raise QueueConfigurationError(msg)
 
+    def resolve(self, names: "QueueNamespace | None" = None) -> "RabbitMQExecutionConfig":
+        """Return a config with ``queue_name`` defaulted from ``names``."""
+        if self.queue_name is not None:
+            return self
+        effective_names = names if names is not None else QueueNamespace()
+        return replace(self, queue_name=effective_names.resource("rabbitmq"))
+
 
 def _execution_config_from_queue_config(config: "QueueConfig | None") -> "RabbitMQExecutionConfig":
     resolved = resolve_execution_config(
@@ -69,6 +77,4 @@ def _execution_config_from_queue_config(config: "QueueConfig | None") -> "Rabbit
         backend_name="rabbitmq",
         error_message="RabbitMQ execution requires QueueConfig.execution_backend=RabbitMQExecutionConfig(...).",
     )
-    if resolved.queue_name is None and config is not None:
-        return replace(resolved, queue_name=config.names.resource("rabbitmq"))
-    return resolved
+    return resolved.resolve(config.names if config is not None else None)

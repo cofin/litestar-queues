@@ -288,7 +288,7 @@ class InMemoryQueueBackend(BaseQueueBackend):
             due_records = [
                 record
                 for record in self._records.values()
-                if record.status in {"pending", "scheduled"}
+                if record.status in ACTIVE_STATUSES
                 and record.is_due
                 and not record.is_expired
                 and not is_external_dispatch_reservation(record.execution_ref)
@@ -365,7 +365,7 @@ class InMemoryQueueBackend(BaseQueueBackend):
                 eligible: "list[QueuedTaskRecord]" = []
                 expired: "list[QueuedTaskRecord]" = []
                 for record in self._records.values():
-                    if record.status not in {"pending", "scheduled"}:
+                    if record.status not in ACTIVE_STATUSES:
                         continue
                     if queues and record.queue not in queues:
                         continue
@@ -494,21 +494,17 @@ class InMemoryQueueBackend(BaseQueueBackend):
         include_running: "bool" = False,
     ) -> "int":
         """Cancel all tasks matching the provided filter predicates."""
-        cancellable_statuses = {"pending", "scheduled", "running"} if include_running else {"pending", "scheduled"}
         cancelled = 0
+        now = _utc_now()
         async with self._lock:
             with self._heartbeat_thread_lock:
                 for record in self._records.values():
-                    if record.status not in cancellable_statuses:
-                        continue
                     if not record_matches_filters(
                         record, task_name=task_name, queue=queue, kwargs=kwargs, metadata=metadata
                     ):
                         continue
-                    record.status = "cancelled"
-                    record.completed_at = _utc_now()
-                    record.heartbeat_at = None
-                    cancelled += 1
+                    if apply_cancel_task(record, now=now, include_running=include_running):
+                        cancelled += 1
         return cancelled
 
     def _touch_heartbeats_sync(self, touches: "Sequence[HeartbeatTouch]") -> "HeartbeatTouchResult":
@@ -622,7 +618,7 @@ class InMemoryQueueBackend(BaseQueueBackend):
                     record
                     for record in self._records.values()
                     if record.execution_backend == execution_backend
-                    and record.status in {"pending", "scheduled"}
+                    and record.status in ACTIVE_STATUSES
                     and (record.expires_at is None or record.expires_at > now)
                 ),
                 key=lambda record: (record.dispatch_checked_at or record.created_at, str(record.id)),
@@ -650,7 +646,7 @@ class InMemoryQueueBackend(BaseQueueBackend):
                 or record.execution_backend != execution_backend
                 or record.retry_count != expected_retry_count
                 or record.execution_ref != expected_execution_ref
-                or record.status not in {"pending", "scheduled"}
+                or record.status not in ACTIVE_STATUSES
                 or (record.expires_at is not None and record.expires_at <= now)
             ):
                 return None
@@ -672,7 +668,7 @@ class InMemoryQueueBackend(BaseQueueBackend):
             record = self._records.get(task_id)
             if record is None:
                 return None
-            reserved, _ = apply_reserve_external_dispatch(
+            reserved = apply_reserve_external_dispatch(
                 record,
                 now=now,
                 execution_backend=execution_backend,
@@ -917,7 +913,7 @@ class InMemoryQueueBackend(BaseQueueBackend):
 
     async def notify_new_task(self, record: "QueuedTaskRecord") -> "None":
         """Signal in-process worker waiters when ``record`` is due."""
-        if record.status in {"pending", "scheduled"} and record.is_due:
+        if record.status in ACTIVE_STATUSES and record.is_due:
             self._notification_event.set()
             self._record_wakeup_emitted()
 
@@ -954,7 +950,7 @@ class InMemoryQueueBackend(BaseQueueBackend):
             upcoming = [
                 record.scheduled_at
                 for record in self._records.values()
-                if record.status in {"pending", "scheduled"}
+                if record.status in ACTIVE_STATUSES
                 and record.scheduled_at is not None
                 and record.scheduled_at > now
                 and (not queues or record.queue in queues)

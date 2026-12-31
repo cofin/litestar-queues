@@ -82,14 +82,11 @@ class Worker:
         "_heartbeat_manager",
         "_is_running",
         "_last_cancellation_check_at",
-        "_last_expiry_check_at",
-        "_last_reconcile_at",
-        "_last_stale_check_at",
-        "_last_terminal_check_at",
         "_listener_reconnect_pending",
         "_logger",
         "_max_concurrency",
         "_max_interruptions",
+        "_periodic_check_times",
         "_poll_backoff_max",
         "_poll_backoff_multiplier",
         "_poll_interval",
@@ -168,11 +165,8 @@ class Worker:
         self._startup_completion: "asyncio.Future[BaseException | None] | None" = None
         self._is_running = False
         self._shutdown_drained = False
-        self._last_reconcile_at = -float("inf")
-        self._last_expiry_check_at = -float("inf")
+        self._periodic_check_times: "dict[str, float]" = {}
         self._last_cancellation_check_at = -float("inf")
-        self._last_stale_check_at = -float("inf")
-        self._last_terminal_check_at = -float("inf")
         self._listener_reconnect_pending = False
         self._wakeup_started_at: "float | None" = None
 
@@ -420,6 +414,7 @@ class Worker:
         return records
 
     def _track_execution(self, record: "QueuedTaskRecord") -> "asyncio.Task[None]":
+        self._shutdown_drained = False
         task = asyncio.create_task(self._execute_claimed(record))
         self._running_tasks[task] = record
         task.add_done_callback(self._on_execution_done)
@@ -544,13 +539,13 @@ class Worker:
         return dispatched
 
     async def _try_periodic_lock(
-        self, attr_name: "str", interval: "float", lock_name: "str", *, enforce_interval: "bool" = True
+        self, lock_name: "str", interval: "float", *, enforce_interval: "bool" = True
     ) -> "bool":
         if enforce_interval:
             now = asyncio.get_running_loop().time()
-            if now - float(getattr(self, attr_name)) < interval:
+            if now - self._periodic_check_times.get(lock_name, -float("inf")) < interval:
                 return False
-            setattr(self, attr_name, now)
+            self._periodic_check_times[lock_name] = now
         return await self._service.get_queue_backend().acquire_worker_lock(
             lock_name, ttl=timedelta(seconds=max(interval, 1.0))
         )
@@ -558,7 +553,7 @@ class Worker:
     async def _maybe_requeue_stale(self) -> "None":
         if self._stale_after is None:
             return
-        if not await self._try_periodic_lock("_last_stale_check_at", self._stale_check_interval, "stale_recovery"):
+        if not await self._try_periodic_lock("stale_recovery", self._stale_check_interval):
             return
         result = await self._service.recover_stale_tasks(stale_after=self._stale_after, worker_id=self._worker_id)
         outcomes = (
@@ -575,7 +570,7 @@ class Worker:
         interval = self._expiry_check_interval
         if interval is None:
             return
-        if not await self._try_periodic_lock("_last_expiry_check_at", interval, "expiry_sweep"):
+        if not await self._try_periodic_lock("expiry_sweep", interval):
             return
         expired = await self._service.expire_overdue_tasks(worker_id=self._worker_id)
         if expired:
@@ -585,10 +580,7 @@ class Worker:
         if not any(backend.is_external for backend in self._service.get_execution_backends().values()):
             return
         if not await self._try_periodic_lock(
-            "_last_reconcile_at",
-            self._reconcile_interval,
-            "external_reconcile",
-            enforce_interval=self._reconcile_interval > 0,
+            "external_reconcile", self._reconcile_interval, enforce_interval=self._reconcile_interval > 0
         ):
             return
         await self.reconcile_external(limit=self._batch_size)
@@ -596,9 +588,7 @@ class Worker:
     async def _maybe_cleanup_terminal(self) -> "None":
         if self._terminal_retention is None:
             return
-        if not await self._try_periodic_lock(
-            "_last_terminal_check_at", self._terminal_check_interval, "terminal_cleanup"
-        ):
+        if not await self._try_periodic_lock("terminal_cleanup", self._terminal_check_interval):
             return
         cutoff = datetime.now(UTC) - self._terminal_retention
         deleted = await self._service.get_queue_backend().cleanup_terminal(cutoff, limit=self._batch_size * 10)
@@ -706,12 +696,16 @@ class Worker:
                 if not task.done():
                     task.cancel()
             await asyncio.gather(*child_tasks, return_exceptions=True)
-        if control_task in done and await self._consume_control_task(control_task):
+        if control_task in done and await self._consume_listener_task(
+            control_task, error_outcome="control_read_failed", backoff_on_error=False
+        ):
             self._last_cancellation_check_at = -float("inf")
             await self._maybe_cancel_running()
         outcome: "bool | None" = None
         if notification_task in done:
-            outcome = await self._consume_wait_task(notification_task)
+            outcome = await self._consume_listener_task(
+                notification_task, error_outcome="read_failed", backoff_on_error=True
+            )
             if outcome:
                 self._wakeup_started_at = time.perf_counter()
         elapsed = time.perf_counter() - started_at
@@ -747,14 +741,6 @@ class Worker:
                 await self._backoff_after_loop_error()
                 return None
             return False
-
-    async def _consume_wait_task(self, task: "asyncio.Task[bool]") -> "bool | None":
-        return await self._consume_listener_task(task, error_outcome="read_failed", backoff_on_error=True)
-
-    async def _consume_control_task(self, task: "asyncio.Task[bool]") -> "bool":
-        return bool(
-            await self._consume_listener_task(task, error_outcome="control_read_failed", backoff_on_error=False)
-        )
 
     async def _backoff_after_loop_error(self) -> "None":
         timeout = min(max(self._poll_interval, 0.01), 1.0)

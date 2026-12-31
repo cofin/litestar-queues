@@ -6,7 +6,7 @@ import time
 from contextlib import suppress
 from dataclasses import dataclass
 from importlib import import_module
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, Self, TypeVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, TypeVar, cast
 from uuid import UUID, uuid4
 
 from litestar_queues.events.sinks import _select_lifecycle_error
@@ -19,11 +19,11 @@ if TYPE_CHECKING:
     from types import TracebackType
 
     from litestar_queues.config import QueueConfig
-    from litestar_queues.consumer import TaskExitCode
     from litestar_queues.models import QueuedTaskRecord, TaskRequest
     from litestar_queues.service import QueueService
 
 __all__ = (
+    "ATTEMPT_METADATA_KEY",
     "BaseConsumerExecutionBackend",
     "BaseExecutionBackend",
     "DispatchRepairResult",
@@ -60,14 +60,16 @@ def resolve_execution_config(
     raise QueueConfigurationError(error_message)
 
 
-def _import_optional_module(
-    module_name: "str", *, package: "str", extra: "str", importer: "Callable[[str], Any]" = import_module
-) -> "Any":
+def _import_optional_module(module_name: "str", *, package: "str", extra: "str") -> "Any":
     """Import an optional dependency module or raise ``MissingDependencyError``."""
     try:
-        return importer(module_name)
-    except ImportError as exc:
-        raise MissingDependencyError(package, extra) from exc
+        return import_module(module_name)
+    except ModuleNotFoundError as exc:
+        root_name = (exc.name or "").split(".", 1)[0]
+        expected_roots = {module_name.split(".", 1)[0], package.replace("-", "_")}
+        if not root_name or root_name in expected_roots:
+            raise MissingDependencyError(package, extra) from exc
+        raise
 
 
 def _is_not_found_error(exc: "BaseException") -> "bool":
@@ -126,19 +128,9 @@ async def _run_repair_page(
     )
 
 
-class _OwnedAsyncClient(Protocol):
-    """Async client resource owned and closed by an execution backend."""
-
-    async def __aexit__(
-        self, exc_type: "type[BaseException] | None", exc_val: "BaseException | None", exc_tb: "TracebackType | None"
-    ) -> "object":
-        """Close the owned client resource."""
-        ...
-
-
 async def _close_owned_client(client: "object") -> "None":
     """Close an owned async context-manager client."""
-    await cast("_OwnedAsyncClient", client).__aexit__(None, None, None)
+    await cast("Any", client).__aexit__(None, None, None)
 
 
 def _queue_observability_attributes(operation: "str", record: "QueuedTaskRecord | TaskRequest") -> "dict[str, object]":
@@ -522,13 +514,7 @@ class BaseConsumerExecutionBackend(BaseExecutionBackend):
         return task_id, retry_count, attempt
 
     async def _finalize_failure_outcome(
-        self,
-        service: "QueueService",
-        task_id: "UUID",
-        *,
-        attempt: "str",
-        outcome: "TaskExitCode",
-        record_metric: "bool" = False,
+        self, service: "QueueService", task_id: "UUID", *, attempt: "str", failed: "bool", record_metric: "bool" = False
     ) -> "bool":
         """Clear the external ref when a failed task was rescheduled for retry.
 
@@ -536,7 +522,7 @@ class BaseConsumerExecutionBackend(BaseExecutionBackend):
             ``True`` when the caller may acknowledge/delete the broker message,
             or ``False`` when the broker should redeliver.
         """
-        if outcome.name != "FAILURE":
+        if not failed:
             return True
         latest = await service.get_task(task_id)
         if latest is None:

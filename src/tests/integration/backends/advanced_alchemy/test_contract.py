@@ -372,7 +372,9 @@ async def test_advanced_alchemy_enqueue_many_rolls_back_and_skips_notification_o
         backend_config=SQLAlchemyBackendConfig(sqlalchemy_config=config, model_class=ContractQueueTask)
     )
     await backend.open()
-    failing_service = type("FailingBulkService", (backend._service_class,), {"enqueue_many": _failing_enqueue_many})
+    failing_service = type(
+        "FailingBulkService", (backend._service_class,), {"enqueue_many_with_created": _failing_enqueue_many}
+    )
     backend._service_class = failing_service
     try:
         with pytest.raises(RuntimeError, match="bulk failed"):
@@ -1624,7 +1626,7 @@ async def test_advanced_alchemy_enqueue_reraises_integrity_error_for_terminal_ex
             statement = "INSERT"
             raise IntegrityError(statement, {}, RuntimeError("duplicate"))
 
-        monkeypatch.setattr(QueueTaskService, "enqueue", _raise_integrity)
+        monkeypatch.setattr(QueueTaskService, "enqueue_with_created", _raise_integrity)
         with pytest.raises(IntegrityError):
             await backend.enqueue("tasks.dup.term", key="term:1")
     finally:
@@ -1758,5 +1760,35 @@ async def test_advanced_alchemy_insert_task_record_locks_fallback_lookup_on_mysq
         assert resolved.id == existing.id
         assert created is False
         assert lock_flags == [True]
+    finally:
+        await backend.close()
+
+
+async def test_advanced_alchemy_stale_zero_cutoff_recovers_future_heartbeat_and_complete_rejects_terminal(
+    tmp_path: "Path",
+) -> "None":
+    config = _sqlite_config(tmp_path / "stale-zero-and-terminal.db")
+    await create_tables(config, ContractQueueTask)
+    backend = SQLAlchemyBackend(
+        backend_config=SQLAlchemyBackendConfig(sqlalchemy_config=config, model_class=ContractQueueTask)
+    )
+    await backend.open()
+    try:
+        record = await backend.enqueue("tasks.stale_zero", max_retries=1)
+        claimed = await backend.claim_task(record.id)
+        assert claimed is not None
+
+        async with backend._operation() as service:
+            model = await service._select_task(record.id)
+            assert model is not None
+            model.heartbeat_at = datetime.now(UTC) + timedelta(minutes=5)
+
+        recovered = await backend.requeue_stale_running(stale_after=timedelta(0))
+        assert recovered.requeued == 1
+
+        completed = await backend.complete_task(record.id, result="done")
+        assert completed is not None
+        assert completed.status == "completed"
+        assert await backend.complete_task(record.id, result="overwrite") is None
     finally:
         await backend.close()

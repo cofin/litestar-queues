@@ -5,7 +5,7 @@ import logging
 from collections import defaultdict
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
-from litestar_queues.consumer import consume_one
+from litestar_queues.consumer import TaskExitCode, consume_one
 from litestar_queues.execution.base import (
     ATTEMPT_METADATA_KEY,
     BaseConsumerExecutionBackend,
@@ -20,7 +20,6 @@ if TYPE_CHECKING:
     from uuid import UUID
 
     from litestar_queues.config import QueueConfig
-    from litestar_queues.consumer import TaskExitCode
     from litestar_queues.execution.pubsub._typing import PubSubPublisherClient, PubSubSubscriberClient
     from litestar_queues.models import QueuedTaskRecord
     from litestar_queues.service import QueueService
@@ -227,7 +226,7 @@ class PubSubExecutionBackend(BaseConsumerExecutionBackend):
         requests: "_StreamingPullRequests",
     ) -> "None":
         if not await self._finalize_failure_outcome(
-            service, task_id, attempt=attempt, outcome=outcome, record_metric=True
+            service, task_id, attempt=attempt, failed=outcome is TaskExitCode.FAILURE, record_metric=True
         ):
             await requests.nack(ack_id)
             return

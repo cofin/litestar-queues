@@ -4,7 +4,7 @@ import asyncio
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
-from litestar_queues.consumer import consume_one
+from litestar_queues.consumer import TaskExitCode, consume_one
 from litestar_queues.exceptions import MissingDependencyError
 from litestar_queues.execution.base import (
     ATTEMPT_METADATA_KEY,
@@ -231,7 +231,9 @@ class KafkaExecutionBackend(BaseConsumerExecutionBackend):
             outcome = await consume_one(
                 service, task_id, expected_retry_count=retry_count, expected_execution_ref=attempt
             )
-            return await self._finalize_failure_outcome(service, task_id, attempt=attempt, outcome=outcome)
+            return await self._finalize_failure_outcome(
+                service, task_id, attempt=attempt, failed=outcome is TaskExitCode.FAILURE
+            )
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 -- leave the offset uncommitted for broker redelivery

@@ -117,9 +117,11 @@ class SQLSpecQueueEventSink:
         if self._sqlspec is None:
             try:
                 from sqlspec import SQLSpec
-            except ImportError as exc:
-                package = "sqlspec"
-                raise MissingDependencyError(package, package) from exc
+            except ModuleNotFoundError as exc:
+                if (exc.name or "").split(".", 1)[0] == "sqlspec":
+                    package = "sqlspec"
+                    raise MissingDependencyError(package, package) from exc
+                raise
 
             self._sqlspec = SQLSpec()
         return self._sqlspec
@@ -165,10 +167,9 @@ def _default_event_config() -> "Any":
     """
     try:
         from sqlspec.adapters.aiosqlite import AiosqliteConfig
-    except ImportError as exc:
+    except ModuleNotFoundError as exc:
         package = exc.name or "aiosqlite"
-        extra = "sqlspec"
-        raise MissingDependencyError(package, extra) from exc
+        raise MissingDependencyError(package) from exc
 
     return AiosqliteConfig()
 

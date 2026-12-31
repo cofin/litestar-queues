@@ -142,9 +142,8 @@ def _unlink_within_deadline(target: "Path") -> "bool":
         return True
 
 
-def _remove_directory_within_deadline(directory: "Path", *, runtime_logger: "logging.Logger | None" = None) -> "None":
+def _remove_directory_within_deadline(directory: "Path", *, runtime_logger: "logging.Logger") -> "None":
     """Remove the private directory once it is empty, or warn and leave it."""
-    active_logger = runtime_logger if runtime_logger is not None else logging.getLogger(__name__)
     deadline = time.monotonic() + _CLEANUP_DEADLINE
     while True:
         try:
@@ -153,7 +152,7 @@ def _remove_directory_within_deadline(directory: "Path", *, runtime_logger: "log
             return
         except OSError:
             if time.monotonic() >= deadline:
-                active_logger.warning(_CLEANUP_WARNING)
+                runtime_logger.warning(_CLEANUP_WARNING)
                 return
             time.sleep(_CLEANUP_RETRY)
             continue

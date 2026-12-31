@@ -458,6 +458,8 @@ class SQLSpecQueueStore:
             where = f"{self._quoted_col('id')} = :id"
             if fence_retry_count or fence_execution_ref:
                 where += f" AND {self._quoted_col('status')} = 'running'"
+            else:
+                where += f" AND {self._quoted_col('status')} IN ('pending', 'scheduled', 'running')"
             if fence_retry_count:
                 where += f" AND {self._quoted_col('retry_count')} = :expected_retry_count"
             if fence_execution_ref:
@@ -815,6 +817,8 @@ class SQLSpecQueueStore:
         )
         if expected_retry_count is not None or expected_execution_ref is not None:
             statement = statement.where_eq(self._col("status"), "running")
+        else:
+            statement = statement.where_in(self._col("status"), ("pending", "scheduled", "running"))
         if expected_retry_count is not None:
             statement = statement.where_eq(self._col("retry_count"), expected_retry_count)
         if expected_execution_ref is not None:

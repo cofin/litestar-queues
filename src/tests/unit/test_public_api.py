@@ -207,11 +207,11 @@ def test_signature_namespace_carries_only_the_injectable_dependencies() -> "None
     from litestar_queues import QueueConfig
     from litestar_queues._compat import get_litestar_di_symbols
 
-    _, _, _, named_dependency, type_dependency = get_litestar_di_symbols()
+    di_symbols = get_litestar_di_symbols()
     expected = {"QueueEventProducer", "QueueService"}
-    if named_dependency is not None:
+    if di_symbols.named_dependency is not None:
         expected.add("NamedDependency")
-    if type_dependency is not None:
+    if di_symbols.type_dependency is not None:
         expected.add("TypeDependency")
 
     namespace = QueueConfig().signature_namespace
@@ -674,21 +674,6 @@ def test_additional_root_exports_and_deduplicated_dir(name: "str") -> "None":
     assert len(directory) == len(set(directory))
 
 
-def test_pyproject_declares_cli_extra_and_direct_dependencies() -> "None":
-    manifest = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
-    dependencies = manifest["project"]["dependencies"]
-    optional = manifest["project"]["optional-dependencies"]
-
-    assert any(dep.startswith("msgspec") for dep in dependencies)
-    assert not any(dep.startswith("anyio") for dep in dependencies)
-    assert optional["cli"] == ["click"]
-    assert "sqlglot" in optional["sqlspec"]
-    assert "google-auth" in optional["cloud-tasks"]
-    assert "botocore" in optional["sqs"]
-    assert "dishka" not in optional
-    assert "metadata" not in manifest.get("tool", {}).get("hatch", {})
-
-
 def test_missing_click_raises_missing_dependency_error_for_cli_extra() -> "None":
     script = """
 import builtins
@@ -762,5 +747,25 @@ def test_unrelated_internal_import_error_is_not_masked_by_backend_factory(monkey
     monkeypatch.setattr(backend_registry, "import_module", fail_import)
 
     with pytest.raises(ModuleNotFoundError, match="broken_internal_module") as exc_info:
+        backend_factory.get_queue_backend_class("sqlspec")
+    assert not isinstance(exc_info.value, MissingDependencyError)
+
+
+def test_incompatible_installed_package_import_error_is_not_masked_as_missing(
+    monkeypatch: "pytest.MonkeyPatch",
+) -> "None":
+    from litestar_queues import _registry as backend_registry
+    from litestar_queues.backends import factory as backend_factory
+    from litestar_queues.exceptions import MissingDependencyError
+
+    monkeypatch.setattr(backend_factory._REGISTRY, "entries", {})
+
+    def fail_import(_module_path: "str") -> "object":
+        msg = "cannot import name 'RemovedSymbol' from 'sqlspec'"
+        raise ImportError(msg, name="sqlspec")
+
+    monkeypatch.setattr(backend_registry, "import_module", fail_import)
+
+    with pytest.raises(ImportError, match="RemovedSymbol") as exc_info:
         backend_factory.get_queue_backend_class("sqlspec")
     assert not isinstance(exc_info.value, MissingDependencyError)

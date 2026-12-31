@@ -38,7 +38,6 @@ __all__ = (
     "apply_touch_heartbeat",
     "build_new_record",
     "build_record_from_request",
-    "check_fenced_record",
     "expire_record",
 )
 
@@ -111,7 +110,7 @@ def expire_record(record: "QueuedTaskRecord", completed_at: "datetime") -> "None
     record.heartbeat_at = None
 
 
-def check_fenced_record(
+def _check_fenced_record(
     record: "QueuedTaskRecord",
     *,
     expected_retry_count: "int | None",
@@ -175,7 +174,9 @@ def apply_complete_task(
     expected_execution_ref: "str | None" = None,
 ) -> "bool":
     """Transition ``record`` to ``completed`` when fences hold."""
-    if not check_fenced_record(
+    if record.is_terminal:
+        return False
+    if not _check_fenced_record(
         record, expected_retry_count=expected_retry_count, expected_execution_ref=expected_execution_ref
     ):
         return False
@@ -201,7 +202,7 @@ def apply_fail_task(
     clear_execution_ref: "bool" = False,
 ) -> "bool":
     """Transition ``record`` to a retryable or terminal failure when fences hold."""
-    if not check_fenced_record(
+    if not _check_fenced_record(
         record,
         expected_retry_count=expected_retry_count,
         expected_execution_ref=expected_execution_ref,
@@ -317,26 +318,24 @@ def apply_reserve_external_dispatch(
     reservation_ref: "str",
     execution_profile: "str | None" = None,
     expected_retry_count: "int | None" = None,
-) -> "tuple[bool, bool]":
-    """Reserve a due task for external dispatch or expire it if overdue.
+) -> "bool":
+    """Reserve a due, unexpired task for external dispatch without expiring overdue rows.
 
     Returns:
-        ``(reserved, expired)`` where at most one element is ``True``.
+        ``True`` when the record was reserved, ``False`` otherwise.
     """
     if (
         record.status not in ACTIVE_STATUSES
         or not record.is_due
         or record.execution_ref is not None
+        or (record.expires_at is not None and record.expires_at <= now)
         or (expected_retry_count is not None and record.retry_count != expected_retry_count)
     ):
-        return False, False
-    if record.expires_at is not None and record.expires_at <= now:
-        expire_record(record, now)
-        return False, True
+        return False
     record.execution_backend = execution_backend
     record.execution_profile = execution_profile
     record.execution_ref = reservation_ref
-    return True, False
+    return True
 
 
 def apply_replace_execution_ref(

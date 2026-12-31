@@ -81,10 +81,9 @@ class SpannerQueueStore(SQLSpecQueueStore):
         if canonical in self._native_json_columns:
             try:
                 from sqlspec.adapters.spanner import spanner_json
-            except ImportError as exc:
+            except ModuleNotFoundError as exc:
                 package = exc.name or "google-cloud-spanner"
-                extra = "sqlspec"
-                raise MissingDependencyError(package, extra) from exc
+                raise MissingDependencyError(package) from exc
 
             return spanner_json(value)
         return super().serialize_json(canonical, value)

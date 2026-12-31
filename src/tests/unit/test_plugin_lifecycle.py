@@ -791,19 +791,19 @@ async def test_plugin_auto_binds_and_rebinds_dependency_provider_from_app_state(
 
 
 async def test_plugin_preserves_explicit_dependency_provider_binding_over_app_state() -> "None":
-    class _AppStateProvider:
+    class _ExplicitProvider:
         def __init__(self, explicit_label: "str") -> "None":
-            self.bound_label: "str | None" = explicit_label
-            self.auto_bound = False
+            self.bound_label = explicit_label
+            self.bind_calls = 0
+            self.unbind_calls = 0
 
         def bind_app_state(self, state: "Any") -> "bool":
             del state
+            self.bind_calls += 1
             return False
 
         def unbind_app_state(self) -> "None":
-            if self.auto_bound:
-                self.bound_label = None
-                self.auto_bound = False
+            self.unbind_calls += 1
 
         def dependency_parameter_names(self, task: "Any") -> "frozenset[str]":
             del task
@@ -812,14 +812,13 @@ async def test_plugin_preserves_explicit_dependency_provider_binding_over_app_st
         @contextlib.asynccontextmanager
         async def __call__(self, task: "Any", record: "Any", context: "Any") -> "AsyncIterator[dict[str, object]]":
             del task, record, context
-            assert self.bound_label is not None
             yield {"label": self.bound_label}
 
     @task("tests.provider.explicit_bind")
     async def explicit_bind_task(*, label: str) -> "str":
         return label
 
-    provider = _AppStateProvider("explicit")
+    provider = _ExplicitProvider("explicit")
     plugin = QueuePlugin(
         QueueConfig(
             queue_backend="memory",
@@ -835,8 +834,8 @@ async def test_plugin_preserves_explicit_dependency_provider_binding_over_app_st
         assert result.status == "completed", result.error
         assert result.result == "explicit"
 
-    assert provider.bound_label == "explicit"
-    assert provider.auto_bound is False
+    assert provider.bind_calls == 1
+    assert provider.unbind_calls == 0
 
 
 async def test_queue_config_provide_service_binds_and_restores_default() -> "None":

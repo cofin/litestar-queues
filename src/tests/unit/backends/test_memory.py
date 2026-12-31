@@ -1197,7 +1197,7 @@ async def test_memory_backend_reconciliation_fences_on_fail_cancel_and_complete(
 
 
 @pytest.mark.parametrize("limit", [0, -1])
-async def test_memory_backend_non_positive_limits_and_naive_datetimes(limit: "int") -> "None":
+async def test_memory_backend_non_positive_limits_return_empty(limit: "int") -> "None":
     backend = InMemoryQueueBackend()
     record = await backend.enqueue("tasks.limits")
     await backend.set_execution_ref(record.id, "cloudrun", "executions/run-1")
@@ -1213,7 +1213,29 @@ async def test_memory_backend_non_positive_limits_and_naive_datetimes(limit: "in
     assert await backend.list_completed_by_task("tasks.limits", limit=limit) == []
     assert await backend.cleanup_terminal(datetime.now(UTC) + timedelta(minutes=1), limit=limit) == 0
 
+
+async def test_memory_backend_normalizes_naive_datetimes_and_guards_terminal_complete_and_overdue_reserve() -> "None":
+    backend = InMemoryQueueBackend()
+    record = await backend.enqueue("tasks.naive")
+    assert await backend.complete_task(record.id, result="ok") is not None
+    assert await backend.complete_task(record.id, result="overwrite") is None
+
     naive_past = (datetime.now(UTC) - timedelta(minutes=1)).replace(tzinfo=None)
     naive_future = (datetime.now(UTC) + timedelta(minutes=1)).replace(tzinfo=None)
-    assert len(await backend.list_completed_by_task("tasks.limits", since=naive_past, limit=10)) == 1
+    assert len(await backend.list_completed_by_task("tasks.naive", since=naive_past, limit=10)) == 1
     assert await backend.cleanup_terminal(naive_future, limit=10) == 1
+
+    overdue = await backend.enqueue(
+        "tasks.overdue_reserve", execution_backend="cloudrun", expires_at=datetime.now(UTC) - timedelta(seconds=1)
+    )
+    assert await backend.reserve_external_dispatch(overdue.id, "cloudrun", "ref-1") is None
+    still_pending = await backend.get_task(overdue.id)
+    assert still_pending is not None
+    assert still_pending.status == "pending"
+    assert [item.id for item in await backend.expire_overdue()] == [overdue.id]
+
+    event_log = backend.get_event_log(EventHistoryConfig())
+    assert event_log is not None
+    await event_log.publish_event(QueueEvent(type="task.completed", scope="task", task_id=str(record.id)))
+    assert await event_log.cleanup_events(before=naive_future, limit=-1) == 0
+    assert await event_log.cleanup_events(before=naive_future, limit=10) == 1

@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn, Protocol, cast
 
+from litestar_queues._compat import load_litestar_cli_helpers
 from litestar_queues.backends.ephemeral.schema import SCHEMA_VERSION, read_environment, read_runtime
 from litestar_queues.config import queue_backend_name
 from litestar_queues.exceptions import QueueConfigurationError, QueueError
@@ -336,8 +337,6 @@ def _worker_process_main(spec: "_WorkerLaunchSpec", stop_event: "_EventLike", co
             os.setsid()
         parent = _get_parent_process()
         stage = "load_app"
-        from litestar_queues._compat import load_litestar_cli_helpers
-
         litestar_env_cls, _ = load_litestar_cli_helpers()
         env = litestar_env_cls.from_env(spec.app_path, Path(spec.app_dir))
         _reset_child_logging(spec.log_level)

@@ -806,7 +806,7 @@ class EphemeralQueueBackend(BaseQueueBackend):
             if row is None:
                 return None
             record = _decode(row)
-            reserved, expired = apply_reserve_external_dispatch(
+            reserved = apply_reserve_external_dispatch(
                 record,
                 now=_utc_now(),
                 execution_backend=execution_backend,
@@ -814,7 +814,7 @@ class EphemeralQueueBackend(BaseQueueBackend):
                 execution_profile=execution_profile,
                 expected_retry_count=expected_retry_count,
             )
-            if reserved or expired:
+            if reserved:
                 _write(connection, record)
             return record if reserved else None
 
@@ -1049,11 +1049,9 @@ class EphemeralQueueBackend(BaseQueueBackend):
                 record = _decode(row)
                 if not record_matches_filters(record, kwargs=kwargs, metadata=metadata):
                     continue
-                record.status = "cancelled"
-                record.completed_at = now
-                record.heartbeat_at = None
-                _write(connection, record)
-                cancelled += 1
+                if apply_cancel_task(record, now=now, include_running=include_running):
+                    _write(connection, record)
+                    cancelled += 1
             return cancelled
 
         return await self._transaction(operation)

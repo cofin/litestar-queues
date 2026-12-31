@@ -315,16 +315,10 @@ async def _run_task(
 ) -> "TaskExitCode":
     environ = os.environ if env is None else env
     has_task_id_override = task_id is not None
-    uses_config_factory = config_factory is not None or (
-        _requires_config_factory(config=config, service=service, service_factory=service_factory)
-        and bool(environ.get(CONFIG_FACTORY_ENV))
-    )
+    requires_factory = _requires_config_factory(config=config, service=service, service_factory=service_factory)
+    uses_config_factory = config_factory is not None or (requires_factory and bool(environ.get(CONFIG_FACTORY_ENV)))
 
-    if (
-        config_factory is None
-        and _requires_config_factory(config=config, service=service, service_factory=service_factory)
-        and not environ.get(CONFIG_FACTORY_ENV)
-    ):
+    if config_factory is None and requires_factory and not environ.get(CONFIG_FACTORY_ENV):
         if not has_task_id_override and not environ.get(TASK_ID_ENV):
             return TaskExitCode.MISSING_TASK_ID
         _runtime_logger(config=config, service=service).error("External consumer process missing CONFIG_FACTORY")

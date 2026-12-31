@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from typing import Protocol
 
     from litestar_queues.backends.base import ThreadedHeartbeater
+    from litestar_queues.config import QueueBackendConfig
     from litestar_queues.models import HeartbeatTouchResult, QueuedTaskRecord
     from litestar_queues.namespace import QueueNamespace
 
@@ -31,6 +32,9 @@ if TYPE_CHECKING:
     class _HeartbeatConfig(Protocol):
         @property
         def names(self) -> "QueueNamespace": ...
+
+        @property
+        def queue_backend(self) -> "QueueBackendConfig": ...
 
     class _ObservabilityRuntime(Protocol):
         def record_counter(self, name: "str", value: "int" = 1, *, attributes: "Mapping[str, str]") -> "None": ...
@@ -54,8 +58,6 @@ if TYPE_CHECKING:
 
 
 __all__ = ("SingleTaskBeatSink", "WorkerHeartbeatManager")
-
-_UNSET = object()
 
 logger = logging.getLogger(__name__)
 
@@ -96,14 +98,14 @@ class SingleTaskBeatSink:
         with self._lock:
             return self._detail
 
-    def clear_detail(self, expected: "object" = _UNSET) -> "None":
+    def clear_detail(self, expected: "str | None") -> "None":
         """Clear the pending detail after a successful heartbeat touch.
 
-        When ``expected`` is provided, clears the stored detail only if no
-        newer ``record_beat()`` replaced it while the touch was in flight.
+        Clears the stored detail only when no newer ``record_beat()`` replaced
+        ``expected`` while the touch was in flight.
         """
         with self._lock:
-            if expected is _UNSET or self._detail == expected:
+            if self._detail == expected:
                 self._detail = None
 
 
@@ -285,11 +287,7 @@ class WorkerHeartbeatManager:
         return attributes
 
     def _apply_touch_result(
-        self,
-        result: "HeartbeatTouchResult",
-        *,
-        remove_claim_lost: "bool",
-        sent_beats: "dict[UUID, str | None] | None" = None,
+        self, result: "HeartbeatTouchResult", *, remove_claim_lost: "bool", sent_beats: "dict[UUID, str | None]"
     ) -> "tuple[int, list[tuple[UUID, int | None]]]":
         missed_count = 0
         claim_lost: "list[tuple[UUID, int | None]]" = []
@@ -298,7 +296,7 @@ class WorkerHeartbeatManager:
                 touched_registration = self._registrations.get(task_id)
                 if touched_registration is not None:
                     touched_registration.consecutive_misses = 0
-                    if sent_beats is None or self._beats.get(task_id) == sent_beats.get(task_id):
+                    if self._beats.get(task_id) == sent_beats.get(task_id):
                         self._beats.pop(task_id, None)
             for task_id in result.missed_task_ids:
                 missed_registration = self._registrations.get(task_id)
@@ -319,7 +317,7 @@ class WorkerHeartbeatManager:
         result: "HeartbeatTouchResult",
         *,
         remove_claim_lost: "bool",
-        sent_beats: "dict[UUID, str | None] | None" = None,
+        sent_beats: "dict[UUID, str | None]",
     ) -> "list[tuple[UUID, int | None]]":
         attributes = self._record_flush_metrics(started_at, result)
         missed_count, claim_lost = self._apply_touch_result(
@@ -334,7 +332,7 @@ class WorkerHeartbeatManager:
     @staticmethod
     def _sent_beat_map(touches: "list[HeartbeatTouch]") -> "dict[UUID, str | None]":
         return {
-            touch.task_id: str(touch.metadata_patch["progress_detail"])
+            touch.task_id: touch.metadata_patch["progress_detail"]
             if touch.metadata_patch and "progress_detail" in touch.metadata_patch
             else None
             for touch in touches
@@ -472,13 +470,7 @@ class WorkerHeartbeatManager:
         return max(0.0, self._interval * (1 + jitter))
 
     def _metric_attributes(self) -> "dict[str, str]":
-        backend_selector = getattr(self._service.config, "queue_backend", None)
-        backend_name = (
-            queue_backend_name(backend_selector)
-            if backend_selector is not None
-            else type(self._service.get_queue_backend()).__name__
-        )
-        return {"queue.backend": backend_name}
+        return {"queue.backend": queue_backend_name(self._service.config.queue_backend)}
 
     def record_failure(self, exc: "BaseException", message: "str" = "Queue worker heartbeat tick failed") -> "None":
         """Record and log a heartbeat failure.

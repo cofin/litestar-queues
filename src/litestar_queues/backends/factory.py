@@ -29,7 +29,11 @@ _BUILTIN_BACKEND_EXTRAS: "dict[str, tuple[tuple[str, ...], str]]" = {
 }
 
 _REGISTRY: "_BackendRegistry[BaseQueueBackend]" = _BackendRegistry(
-    kind="queue", config_kwarg="backend_config", builtins=_BUILTIN_BACKENDS, extras=_BUILTIN_BACKEND_EXTRAS
+    kind="queue",
+    config_kwarg="backend_config",
+    config_label="backend",
+    builtins=_BUILTIN_BACKENDS,
+    extras=_BUILTIN_BACKEND_EXTRAS,
 )
 _queue_backend_registry = _REGISTRY.entries
 
