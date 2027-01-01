@@ -20,6 +20,7 @@ from sqlspec.utils.sync_tools import async_
 from litestar_queues.backends._notification_wait import PendingNativeRead
 from litestar_queues.backends._transitions import build_new_record, build_record_from_request
 from litestar_queues.backends.base import (
+    NEXT_DUE_LOOKBACK_SECONDS,
     STALE_HEARTBEAT_ERROR,
     BaseQueueBackend,
     DispatchRepairCandidates,
@@ -2418,9 +2419,13 @@ class SQLSpecQueueBackend(BaseQueueBackend):
             upcoming scheduled work.
         """
         now = _utc_now()
+        lookback = now - timedelta(seconds=NEXT_DUE_LOOKBACK_SECONDS)
         async with self._session() as driver:
             row = await self._select_one_row(
-                driver, self._get_store().next_scheduled_at(now=self._serialize_datetime(now), queues=queues)
+                driver,
+                self._get_store().next_scheduled_at(
+                    now=self._serialize_datetime(lookback), expires_now=self._serialize_datetime(now), queues=queues
+                ),
             )
         if row is None:
             return None

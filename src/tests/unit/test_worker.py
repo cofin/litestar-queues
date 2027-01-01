@@ -3192,17 +3192,20 @@ async def test_worker_drains_task_claimed_after_stop_side_drain_completed() -> "
     assert stored.result == "finished"
 
 
-@pytest.mark.parametrize(("control_mode", "expected_outcome"), [("timeout", False), ("signal", None), ("error", None)])
+@pytest.mark.parametrize(("control_mode", "expected_outcome"), [("timeout", False), ("signal", None), ("error", False)])
 async def test_worker_wait_for_work_handles_control_task_completing_before_wakeup(
     control_mode: "str", expected_outcome: "bool | None"
 ) -> "None":
-    """A control timeout advances adaptive backoff while control signals and errors leave it unchanged."""
+    """A control timeout advances adaptive backoff, a signal leaves it unchanged, and a control error keeps waiting for wakeups."""
 
     class _ControlFirstBackend(_RecordingTimeoutBackend):
         __slots__ = ()
 
         async def wait_for_wakeups(self, timeout: "float | None" = None) -> "bool":
             self.timeouts.append(timeout)
+            if control_mode == "error":
+                await asyncio.sleep(0.01)
+                return False
             await asyncio.Event().wait()
             return False
 
@@ -3240,3 +3243,150 @@ async def test_worker_wait_for_work_handles_control_task_completing_before_wakeu
             with suppress(asyncio.CancelledError):
                 await asyncio.wait_for(worker_task, timeout=1)
             assert backend.timeouts[1:4] == [0.5, 1.0, 2.0]
+
+
+async def test_worker_wait_bounded_on_past_due_work() -> "None":
+    """Past-due unclaimable work falls back to poll_interval instead of spinning at timeout=0."""
+
+    class _PastDueBackend(InMemoryQueueBackend):
+        __slots__ = ("waits",)
+
+        def __init__(self) -> "None":
+            super().__init__()
+            self.waits = 0
+
+        async def time_until_next_due(self, *, queues: "tuple[str, ...]" = ()) -> "float | None":
+            del queues
+            return 0.0
+
+        async def wait_for_wakeups(self, timeout: "float | None" = None) -> "bool":
+            self.waits += 1
+            return await super().wait_for_wakeups(timeout=timeout)
+
+    backend = _PastDueBackend()
+    async with QueueService(
+        QueueConfig(
+            worker=WorkerConfig(placement="external", poll_interval=0.05, poll_backoff_max=5.0, poll_jitter=0.0),
+            queue_backend="memory",
+            execution_backend="local",
+        ),
+        queue_backend=backend,
+    ) as service:
+        worker = Worker(service)
+        task = asyncio.create_task(worker.start())
+        await asyncio.sleep(0.22)
+        await worker.stop()
+        with suppress(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=1)
+
+    assert 1 <= backend.waits <= 10
+
+
+async def test_worker_wait_bounded_and_delivers_wakeup_with_failing_control_listener() -> "None":
+    """A failing control listener logs once per wait cycle without spinning or dropping wakeups."""
+
+    class _BadControlBackend(InMemoryQueueBackend):
+        __slots__ = ("control_calls", "wakeup_result")
+
+        def __init__(self) -> "None":
+            super().__init__()
+            self.control_calls = 0
+            self.wakeup_result: "bool | None" = None
+
+        async def wait_for_worker_control(self, *, worker_id: "str", timeout: "float | None" = None) -> "bool":
+            del worker_id, timeout
+            self.control_calls += 1
+            msg = "control acl denied"
+            raise RuntimeError(msg)
+
+        async def wait_for_wakeups(self, timeout: "float | None" = None) -> "bool":
+            if self.wakeup_result is not None:
+                await asyncio.sleep(0.01)
+                return self.wakeup_result
+            return await super().wait_for_wakeups(timeout=timeout)
+
+    backend = _BadControlBackend()
+    async with QueueService(
+        QueueConfig(
+            worker=WorkerConfig(placement="external", poll_interval=0.05, poll_backoff_max=5.0, poll_jitter=0.0),
+            queue_backend="memory",
+            execution_backend="local",
+        ),
+        queue_backend=backend,
+    ) as service:
+        worker = Worker(service)
+        backend.wakeup_result = True
+        assert await asyncio.wait_for(worker._wait_for_work(), timeout=0.5) is True
+
+        backend.wakeup_result = None
+        backend.control_calls = 0
+        task = asyncio.create_task(worker.start())
+        await asyncio.sleep(0.22)
+        await worker.stop()
+        with suppress(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=1)
+
+    assert 1 <= backend.control_calls <= 10
+
+
+async def test_worker_force_stop_preserves_and_drains_task_claimed_during_cancel() -> "None":
+    """Force stop hands off only the cancelled snapshot and leaves late arrivals to drain."""
+    clear_task_registry()
+    nulled_ids: "list[UUID]" = []
+
+    class _TrackingNullBackend(InMemoryQueueBackend):
+        async def null_heartbeats(self, task_ids: "list[UUID]", *, expected_retry_count: "int | None" = None) -> "None":
+            nulled_ids.extend(task_ids)
+            await super().null_heartbeats(task_ids, expected_retry_count=expected_retry_count)
+
+    entered_a = asyncio.Event()
+    release_a = asyncio.Event()
+    late_done = asyncio.Event()
+
+    @task("tasks.force_stop_survivor")
+    async def survivor() -> "str":
+        entered_a.set()
+        try:
+            await release_a.wait()
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.15)
+            raise
+        return "a"
+
+    @task("tasks.force_stop_late_claim")
+    async def late() -> "str":
+        await asyncio.sleep(0.05)
+        late_done.set()
+        return "b"
+
+    backend = _TrackingNullBackend()
+    async with QueueService(
+        QueueConfig(
+            worker=WorkerConfig(placement="external", final_cancel_timeout=0.03, graceful_shutdown_timeout=0.5),
+            queue_backend="memory",
+            execution_backend="local",
+        ),
+        queue_backend=backend,
+    ) as service:
+        res_a = await service.enqueue(survivor)
+        res_b = await service.enqueue(late)
+        claimed_a, _ = await service.claim_task(res_a.id)
+        assert claimed_a is not None
+        worker = Worker(service)
+        worker._track_execution(claimed_a)
+        await asyncio.wait_for(entered_a.wait(), timeout=1.0)
+
+        stop_task = asyncio.create_task(worker.stop(force=True))
+        await asyncio.sleep(0.005)
+        claimed_b, _ = await service.claim_task(res_b.id)
+        assert claimed_b is not None
+        late_task = worker._track_execution(claimed_b)
+
+        await asyncio.wait_for(stop_task, timeout=1.0)
+        assert worker._shutdown_drained is False
+        assert nulled_ids == [res_a.id]
+
+        await worker._drain_running()
+        assert late_done.is_set()
+        assert late_task.done()
+        release_a.set()

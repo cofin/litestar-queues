@@ -26,6 +26,7 @@ from litestar_queues.backends._transitions import (
     expire_record,
 )
 from litestar_queues.backends.base import (
+    NEXT_DUE_LOOKBACK_SECONDS,
     BaseQueueBackend,
     DispatchRepairCandidates,
     is_external_dispatch_reservation,
@@ -944,13 +945,14 @@ class InMemoryQueueBackend(BaseQueueBackend):
             upcoming scheduled work.
         """
         now = _utc_now()
+        lookback = now - timedelta(seconds=NEXT_DUE_LOOKBACK_SECONDS)
         async with self._lock:
             upcoming = [
                 record.scheduled_at
                 for record in self._records.values()
                 if record.status in ACTIVE_STATUSES
                 and record.scheduled_at is not None
-                and record.scheduled_at > now
+                and record.scheduled_at > lookback
                 and (record.expires_at is None or record.expires_at > now)
                 and (not queues or record.queue in queues)
             ]

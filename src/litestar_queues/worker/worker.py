@@ -254,8 +254,9 @@ class Worker:
             )
         )
         due_in = await self._service.get_queue_backend().time_until_next_due(queues=self._queues)
-        if due_in is not None and due_in < timeout:
-            timeout = due_in
+        if due_in is not None:
+            effective_due = min(timeout, self._poll_interval) if due_in <= 0 else due_in
+            timeout = min(timeout, effective_due)
         return timeout
 
     async def start(self) -> "None":
@@ -617,17 +618,21 @@ class Worker:
                 self._cancel_requested.add(task)
                 task.cancel()
         await asyncio.wait(tasks, timeout=self._final_cancel_timeout)
-        await self._hand_off_undead_tasks()
-        self._shutdown_drained = True
+        await self._hand_off_undead_tasks(tasks)
+        self._shutdown_drained = not any(task not in tasks for task in self._running_tasks)
 
-    async def _hand_off_undead_tasks(self) -> "None":
+    async def _hand_off_undead_tasks(self, cancelled_tasks: "tuple[asyncio.Task[None], ...]") -> "None":
         """Null the heartbeats of tasks that outlived their cancellation budget.
 
         The records stay ``running`` and this worker no longer touches their
         heartbeats, so a stale sweep (``stale_after``) can reclaim them on its
         next pass instead of waiting out a full heartbeat age.
         """
-        survivors = [record for task, record in self._running_tasks.items() if not task.done()]
+        survivors = [
+            record
+            for task in cancelled_tasks
+            if not task.done() and (record := self._running_tasks.get(task)) is not None
+        ]
         if not survivors:
             return
         self._logger.warning(
@@ -690,20 +695,29 @@ class Worker:
         child_tasks = (notification_task, control_task, stop_task, completion_task)
         try:
             done, _pending = await asyncio.wait(child_tasks, return_when=asyncio.FIRST_COMPLETED)
+            control_outcome: "bool | None" = None
+            control_consumed = False
+            if done == {control_task}:
+                control_outcome = await self._consume_listener_task(
+                    control_task, error_outcome="control_read_failed", backoff_on_error=False
+                )
+                control_consumed = True
+                if control_outcome is None:
+                    remaining_tasks = (notification_task, stop_task, completion_task)
+                    done, _pending = await asyncio.wait(remaining_tasks, return_when=asyncio.FIRST_COMPLETED)
             self._completion_event.clear()
         finally:
             for task in child_tasks:
                 if not task.done():
                     task.cancel()
             await asyncio.gather(*child_tasks, return_exceptions=True)
-        control_outcome: "bool | None" = None
-        if control_task in done:
+        if not control_consumed and control_task in done:
             control_outcome = await self._consume_listener_task(
                 control_task, error_outcome="control_read_failed", backoff_on_error=False
             )
-            if control_outcome:
-                self._last_cancellation_check_at = -float("inf")
-                await self._maybe_cancel_running()
+        if control_outcome:
+            self._last_cancellation_check_at = -float("inf")
+            await self._maybe_cancel_running()
         outcome: "bool | None" = None
         if notification_task in done:
             outcome = await self._consume_listener_task(

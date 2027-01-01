@@ -433,6 +433,18 @@ async def test_redis_time_until_next_due_uses_withscores_without_hgetall() -> "N
     assert client.pipeline_calls == 0
 
 
+async def test_redis_time_until_next_due_skips_stale_past_due_entries() -> "None":
+    client = _CountingRedisClient()
+    backend = RedisQueueBackend(backend_config=RedisBackendConfig(client=cast("Any", client)))
+    client.zsets[backend._scheduled_key] = {"stale": (datetime.now(UTC) - timedelta(seconds=5)).timestamp() * 1000.0}
+    assert await backend.time_until_next_due() is None
+
+    client.zsets[backend._scheduled_key]["just-due"] = (
+        datetime.now(UTC) - timedelta(milliseconds=200)
+    ).timestamp() * 1000.0
+    assert await backend.time_until_next_due() == 0.0
+
+
 async def test_redis_list_pending_pages_ready_without_unbounded_zrange() -> "None":
     client = _CountingRedisClient()
     backend = RedisQueueBackend(backend_config=RedisBackendConfig(client=cast("Any", client)))
@@ -1065,7 +1077,8 @@ class _CountingRedisClient:
         *,
         start: "int | None" = None,
         num: "int | None" = None,
-    ) -> "list[str]":
+        withscores: "bool" = False,
+    ) -> "list[Any]":
         zset = self.zsets.get(name, {})
         min_str = str(minimum)
         min_exclusive = min_str.startswith("(")
@@ -1073,15 +1086,17 @@ class _CountingRedisClient:
         max_str = str(maximum)
         exclusive = max_str.startswith("(")
         max_val = float("inf") if max_str in {"+inf", "inf"} else float(max_str[1:] if exclusive else max_str)
-        members = [
-            member
+        selected = [
+            (member, score)
             for member, score in sorted(zset.items(), key=lambda item: (item[1], item[0]))
             if (score > min_val if min_exclusive else score >= min_val)
             and (score < max_val if exclusive else score <= max_val)
         ]
         if start is not None and num is not None:
-            return members[start : start + num]
-        return members
+            selected = selected[start : start + num]
+        if withscores:
+            return selected
+        return [member for member, _ in selected]
 
     async def zrange(self, name: "str", start: "int", end: "int", *, withscores: "bool" = False) -> "list[Any]":
         self.zrange_calls.append((name, start, end, withscores))

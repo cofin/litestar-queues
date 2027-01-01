@@ -26,6 +26,7 @@ from litestar_queues.backends.advanced_alchemy.repository import (
 )
 from litestar_queues.backends.base import (
     EXTERNAL_DISPATCH_RESERVATION_PREFIX,
+    NEXT_DUE_LOOKBACK_SECONDS,
     STALE_HEARTBEAT_ERROR,
     STALE_REQUEUE_PRIORITY,
     DispatchRepairCandidates,
@@ -733,9 +734,10 @@ class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
         """
         model_type = self.model_type
         now = _utc_now()
+        lookback = now - timedelta(seconds=NEXT_DUE_LOOKBACK_SECONDS)
         criteria = [
             model_type.status.in_(_DUE_STATUSES),
-            model_type.scheduled_at > now,
+            model_type.scheduled_at > lookback,
             or_(model_type.expires_at.is_(None), model_type.expires_at > now),
         ]
         if queues:

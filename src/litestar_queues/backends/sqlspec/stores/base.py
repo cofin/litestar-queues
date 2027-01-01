@@ -600,19 +600,25 @@ class SQLSpecQueueStore:
             _raw_order(f"{self._col('id')} ASC"),
         ).limit(limit)
 
-    def next_scheduled_at(self, *, now: "DatetimeParam", queues: "Sequence[str]" = ()) -> "Select":
+    def next_scheduled_at(
+        self, *, now: "DatetimeParam", expires_now: "DatetimeParam | None" = None, queues: "Sequence[str]" = ()
+    ) -> "Select":
         """Return a SELECT statement for the earliest not-yet-due ``scheduled_at``.
 
         Used to bound the worker's adaptive polling wait so a scheduled or
         retried task is never discovered later than its own due time.
         """
+        effective_expires_now = now if expires_now is None else expires_now
         statement = (
             sql
             .select(sql.raw(f"MIN({self._col('scheduled_at')}) AS next_scheduled_at"))
             .from_(self.table_name)
             .where_in(self._col("status"), _DUE_STATUSES)
             .where(f"{self._col('scheduled_at')} > :now", now=now)
-            .where(f"{self._col('expires_at')} IS NULL OR {self._col('expires_at')} > :expires_now", expires_now=now)
+            .where(
+                f"{self._col('expires_at')} IS NULL OR {self._col('expires_at')} > :expires_now",
+                expires_now=effective_expires_now,
+            )
         )
         if queues:
             statement = statement.where_in(self._col("queue"), list(queues))

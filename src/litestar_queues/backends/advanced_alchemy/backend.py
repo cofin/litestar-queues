@@ -527,7 +527,7 @@ class SQLAlchemyBackend(BaseQueueBackend):
     ) -> "QueuedTaskRecord | None":
         """Record a task failure and either schedule a retry or mark it ``failed``."""
         async with self._operation() as service:
-            return await service.fail_task(
+            record = await service.fail_task(
                 task_id,
                 error,
                 retry=retry,
@@ -538,6 +538,9 @@ class SQLAlchemyBackend(BaseQueueBackend):
                 expected_status=expected_status,
                 clear_execution_ref=clear_execution_ref,
             )
+        if record is not None and record.status in {"pending", "scheduled"}:
+            await self.notify_new_task(record)
+        return record
 
     async def assign_worker(
         self, task_id: "UUID", *, worker_id: "str", expected_retry_count: "int"
@@ -551,9 +554,12 @@ class SQLAlchemyBackend(BaseQueueBackend):
     ) -> "QueuedTaskRecord | None":
         """Return a running task interrupted during worker shutdown to ``pending``."""
         async with self._operation() as service:
-            return await service.interrupt_task(
+            record = await service.interrupt_task(
                 task_id, expected_retry_count=expected_retry_count, worker_id=worker_id, queued_at=queued_at
             )
+        if record is not None:
+            await self.notify_new_task(record)
+        return record
 
     async def cancel_task(
         self,
@@ -755,8 +761,8 @@ class SQLAlchemyBackend(BaseQueueBackend):
         if self._notification_listener is None:
             self._notification_listener = self._create_notification_listener()
         listener = self._notification_listener
-        await listener.start()
-        if await self._has_due_tasks():
+        reconnected = await listener.start()
+        if reconnected and await self._has_due_tasks():
             self._increment_queue_metric("poll_fallback")
             return True
         if self._event_poll_interval is None:

@@ -16,6 +16,7 @@ from litestar_queues.backends._notification_wait import PendingNativeRead
 from litestar_queues.backends._transitions import build_new_record, build_record_from_request
 from litestar_queues.backends.base import (
     EXTERNAL_DISPATCH_RESERVATION_PREFIX,
+    NEXT_DUE_LOOKBACK_SECONDS,
     STALE_HEARTBEAT_ERROR,
     VALID_TASK_STATUSES,
     BaseQueueBackend,
@@ -2804,11 +2805,13 @@ class RedisQueueBackend(BaseQueueBackend):
         """
         del queues
         client = await self._get_client()
-        entries = await client.zrange(self._scheduled_key, 0, 0, withscores=True)
+        now = _utc_now()
+        min_score = (now.timestamp() - NEXT_DUE_LOOKBACK_SECONDS) * 1000.0
+        entries = await client.zrangebyscore(self._scheduled_key, min_score, "+inf", start=0, num=1, withscores=True)
         if not entries:
             return None
         _, score = entries[0]
-        return max((float(score) / 1000.0) - _utc_now().timestamp(), 0.0)
+        return max((float(score) / 1000.0) - now.timestamp(), 0.0)
 
     async def wait_for_completion(self, task_id: "UUID", *, timeout: "float | None" = None) -> "bool":
         """Wait for a terminal completion message naming ``task_id``.

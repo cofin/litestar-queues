@@ -81,7 +81,14 @@ class ClientLike(Protocol):
     async def zrange(self, name: str, start: int, end: int, *, withscores: bool = False) -> list[Any]: ...
 
     async def zrangebyscore(
-        self, name: str, minimum: float | str, maximum: float | str, *, start: int | None = None, num: int | None = None
+        self,
+        name: str,
+        minimum: float | str,
+        maximum: float | str,
+        *,
+        start: int | None = None,
+        num: int | None = None,
+        withscores: bool = False,
     ) -> list[Any]: ...
 
     async def zrem(self, name: str, *values: str) -> Any: ...

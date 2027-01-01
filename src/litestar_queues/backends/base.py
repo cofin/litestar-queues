@@ -52,6 +52,7 @@ __all__ = (
 )
 
 EXTERNAL_DISPATCH_RESERVATION_PREFIX = "__litestar_queues_dispatching__:"
+NEXT_DUE_LOOKBACK_SECONDS = 1.0
 STALE_HEARTBEAT_ERROR = "Task heartbeat stale"
 VALID_TASK_STATUSES: "frozenset[str]" = frozenset(get_args(TaskStatus))
 _RANDOM = random.SystemRandom()

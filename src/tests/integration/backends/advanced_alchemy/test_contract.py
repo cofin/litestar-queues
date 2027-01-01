@@ -491,7 +491,6 @@ async def test_advanced_alchemy_wait_for_wakeups_uses_dedicated_listener(tmp_pat
     assert backend.listener.started == 1
     assert backend.listener.waits == []
 
-    backend.listener.due_on_reconcile = False
     backend.listener.mark_notified()
 
     assert await backend.wait_for_wakeups(timeout=0.01) is True
@@ -1010,10 +1009,11 @@ class _FakeNotificationListener:
         self.started = 0
         self.waits: "list[float | None]" = []
 
-    async def start(self) -> "None":
+    async def start(self) -> "bool":
         if self.started:
-            return
+            return False
         self.started += 1
+        return True
 
     async def wait(self, timeout: "float | None") -> "bool":
         self.waits.append(timeout)

@@ -34,6 +34,7 @@ from litestar_queues.backends._transitions import (
     expire_record,
 )
 from litestar_queues.backends.base import (
+    NEXT_DUE_LOOKBACK_SECONDS,
     BaseQueueBackend,
     DispatchRepairCandidates,
     is_external_dispatch_reservation,
@@ -1433,8 +1434,10 @@ class EphemeralQueueBackend(BaseQueueBackend):
                 "SELECT MIN(scheduled_at) AS next_due FROM queue_task WHERE status IN (?, ?) "
                 "AND scheduled_at IS NOT NULL AND scheduled_at > ? AND (expires_at IS NULL OR expires_at > ?)"
             )
-            now = _iso(_utc_now())
-            values: "list[Any]" = [*_ACTIVE_STATUSES, now, now]
+            now_dt = _utc_now()
+            now = _iso(now_dt)
+            lookback = _iso(now_dt - timedelta(seconds=NEXT_DUE_LOOKBACK_SECONDS))
+            values: "list[Any]" = [*_ACTIVE_STATUSES, lookback, now]
             if queues:
                 sql += f" AND queue IN ({','.join('?' * len(queues))})"
                 values.extend(queues)

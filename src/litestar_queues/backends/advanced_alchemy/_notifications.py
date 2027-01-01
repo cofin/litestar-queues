@@ -49,8 +49,12 @@ class NotificationListener(Protocol):
     ``close`` tears the connection and pending read down deterministically.
     """
 
-    async def start(self) -> "None":
-        """Ensure the dedicated connection is open and subscribed."""
+    async def start(self) -> "bool":
+        """Ensure the dedicated connection is open and subscribed.
+
+        Returns:
+            True when a connection was newly opened or reconnected.
+        """
         ...
 
     async def wait(self, timeout: "float | None") -> "bool":
@@ -121,10 +125,10 @@ class _AsyncpgNotificationListener:
         self._connection: "Any | None" = None
         self._pending_read = PendingNativeRead()
 
-    async def start(self) -> "None":
+    async def start(self) -> "bool":
         connection = self._connection
         if connection is not None and not connection.is_closed():
-            return
+            return False
         await self.close()
         connection = await self._connect()
         try:
@@ -137,6 +141,7 @@ class _AsyncpgNotificationListener:
                 await connection.close()
             raise
         self._connection = connection
+        return True
 
     async def wait(self, timeout: "float | None") -> "bool":
         await self.start()
@@ -210,10 +215,10 @@ class _PsycopgNotificationListener:
         self._connection: "Any | None" = None
         self._pending_read = PendingNativeRead()
 
-    async def start(self) -> "None":
+    async def start(self) -> "bool":
         connection = self._connection
         if connection is not None and not connection.closed:
-            return
+            return False
         await self.close()
         connection = await self._connect()
         try:
@@ -223,6 +228,7 @@ class _PsycopgNotificationListener:
                 await connection.close()
             raise
         self._connection = connection
+        return True
 
     async def wait(self, timeout: "float | None") -> "bool":
         await self.start()
