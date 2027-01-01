@@ -1952,3 +1952,73 @@ async def test_reconcile_and_downgrade_refuse_unsupported_adapters(action: "str"
             reconcile_stores_sync(driver, (), config=config, validate_adapter=True)
         else:
             await reconcile_stores_async(driver, (), config=config, validate_adapter=True)
+
+
+@pytest.mark.xdist_group("oracle_service")
+async def test_sqlspec_oracle_reconcile_accepts_equivalent_index_with_different_name(
+    request: "FixtureRequest",
+) -> "None":
+    """Oracle reconciliation accepts an existing index covering the same columns under another name."""
+    try:
+        oracle_service = request.getfixturevalue("oracle_service")
+    except Exception as exc:  # noqa: BLE001
+        pytest.skip(f"Oracle Docker service unavailable: {exc}")
+
+    pytest.importorskip("oracledb")
+    from sqlspec.adapters.oracledb import OracleAsyncConfig
+
+    from litestar_queues.backends.sqlspec.backend import _bridge_session
+
+    suffix = uuid4().hex[:8]
+    table_name = f"lq_ora_eq_{suffix}"
+    custom_index_name = f"ix_custom_eq_{suffix}"
+    config = OracleAsyncConfig(
+        connection_config={
+            "host": oracle_service.host,
+            "port": oracle_service.port,
+            "service_name": oracle_service.service_name,
+            "user": oracle_service.user,
+            "password": oracle_service.password,
+        },
+        extension_config={QUEUE_EXTENSION_NAME: {"queue_table_name": table_name}},
+    )
+    store = create_queue_store(config, table_name=table_name)
+    sqlspec_manager = SQLSpec()
+    try:
+        async with _bridge_session(sqlspec_manager, config) as driver:
+            context = MigrationContext(config=config, driver=cast("Any", driver))
+            try:
+                await store.prepare_schema_async(driver)
+                await driver.execute_script(store.create_table_statement())
+                await driver.execute_script(f"CREATE INDEX {custom_index_name} ON {table_name}(created_at, id)")
+
+                up_result = reconcile(context)
+                if isawaitable(up_result):
+                    await up_result
+
+                rows = await driver.select(
+                    "SELECT index_name, column_name "
+                    "FROM user_ind_columns "
+                    "WHERE table_name = UPPER(:table_name) "
+                    "ORDER BY index_name, column_position",
+                    {"table_name": table_name},
+                )
+                cols_by_index: "dict[str, list[str]]" = {}
+                for row in rows:
+                    idx_name = str(row["index_name"]).lower()
+                    col_name = str(row["column_name"]).lower()
+                    cols_by_index.setdefault(idx_name, []).append(col_name)
+
+                assert cols_by_index.get(custom_index_name) == ["created_at", "id"]
+                created_indexes = [name for name, cols in cols_by_index.items() if cols == ["created_at", "id"]]
+                assert created_indexes == [custom_index_name]
+                assert len(cols_by_index) >= 5
+            finally:
+                with contextlib.suppress(Exception):
+                    down_result = downgrade(context)
+                    if isawaitable(down_result):
+                        await down_result
+                with contextlib.suppress(Exception):
+                    await driver.execute_script(f"DROP TABLE {table_name}")
+    finally:
+        await sqlspec_manager.close_all_pools()

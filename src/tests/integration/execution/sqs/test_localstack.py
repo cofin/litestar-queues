@@ -13,6 +13,7 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.anyio
 
 
+@pytest.mark.xdist_group("localstack_service")
 @pytest.mark.parametrize("fifo", [False, True])
 async def test_localstack_dispatch_consume_and_delete(
     localstack_service: "LocalStackService", monkeypatch: "pytest.MonkeyPatch", fifo: "bool"
