@@ -1238,9 +1238,10 @@ async def test_standalone_lifespan_restores_event_state_keys_and_refcounts_depen
         def unbind_app_state(self) -> "None":
             events.append("unbind")
 
-        async def __call__(self, task: "Any", record: "Any", context: "Any") -> "dict[str, object]":
+        @contextlib.asynccontextmanager
+        async def __call__(self, task: "Any", record: "Any", context: "Any") -> "AsyncIterator[dict[str, object]]":
             del task, record, context
-            return {}
+            yield {}
 
     group = TaskDependencyGroup((_TrackingProvider(),))
     app_state: "dict[str, Any]" = {"tag": "first"}
@@ -1270,3 +1271,81 @@ async def test_standalone_lifespan_restores_event_state_keys_and_refcounts_depen
 
     assert app.state[config.event_publisher_state_key] is prior_publisher
     assert app.state[config.event_channels_state_key] is prior_channels
+
+
+async def test_nested_lifespan_with_non_binding_provider_keeps_outer_provider_bound() -> "None":
+    events: "list[str]" = []
+
+    class _ToggleBindProvider:
+        def __init__(self) -> "None":
+            self._calls = 0
+
+        def bind_app_state(self, state: "Any") -> "bool":
+            del state
+            self._calls += 1
+            if self._calls == 1:
+                events.append("bind:outer")
+                return True
+            events.append("skip:inner")
+            return False
+
+        def unbind_app_state(self) -> "None":
+            events.append("unbind")
+
+        @contextlib.asynccontextmanager
+        async def __call__(self, task: "Any", record: "Any", context: "Any") -> "AsyncIterator[dict[str, object]]":
+            del task, record, context
+            yield {}
+
+    config = QueueConfig(
+        queue_backend="memory",
+        worker=WorkerConfig(placement="external"),
+        task_dependency_provider=_ToggleBindProvider(),
+    )
+    plugin = QueuePlugin(config)
+    app = Litestar(plugins=[plugin])
+    standalone = QueueService(config)
+
+    async with AsyncTestClient(app=app):
+        assert events == ["bind:outer"]
+        async with plugin.standalone_app_lifespan(app, service=standalone):
+            assert events == ["bind:outer", "skip:inner"]
+        assert events == ["bind:outer", "skip:inner"]
+
+    assert events == ["bind:outer", "skip:inner", "unbind"]
+
+
+async def test_get_service_before_on_app_init_does_not_create_premature_auto_channels_publisher(
+    monkeypatch: "pytest.MonkeyPatch",
+) -> "None":
+    config = QueueConfig(
+        queue_backend="memory",
+        worker=WorkerConfig(placement="external"),
+        events=QueueEventsConfig(delivery=EventDeliveryConfig(buffer=None)),
+    )
+    plugin = QueuePlugin(config)
+    calls: "list[tuple[Any, bool]]" = []
+    original = QueueConfig.get_event_publisher
+
+    def _spy_get_event_publisher(
+        self: "QueueConfig", *, channels_backend: "Any" = None, manage_channels_lifecycle: "bool" = False
+    ) -> "Any":
+        calls.append((channels_backend, manage_channels_lifecycle))
+        return original(self, channels_backend=channels_backend, manage_channels_lifecycle=manage_channels_lifecycle)
+
+    monkeypatch.setattr(QueueConfig, "get_event_publisher", _spy_get_event_publisher)
+
+    service_before_init = plugin.get_service()
+    assert service_before_init._event_publisher is None
+    assert calls == []
+
+    channels = ChannelsPlugin(backend=MemoryChannelsBackend(), arbitrary_channels_allowed=True)
+    app_config = AppConfig(plugins=[channels, plugin])
+    plugin.on_app_init(app_config)
+    assert len(calls) == 1
+    assert calls[0][0] is channels
+
+    service_after_init = plugin.get_service()
+    assert service_after_init._event_publisher is not None
+    assert len(calls) == 2
+    assert calls[1][0] is channels

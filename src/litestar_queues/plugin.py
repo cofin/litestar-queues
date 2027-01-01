@@ -99,6 +99,7 @@ class QueuePlugin(InitPlugin, CLIPlugin):
     """
 
     __slots__ = (
+        "_app_initialized",
         "_auto_bound_dependency_providers",
         "_auto_channels_backend",
         "_config",
@@ -121,7 +122,8 @@ class QueuePlugin(InitPlugin, CLIPlugin):
         self._event_publisher: "QueueEventPublisher | None" = None
         self._event_publisher_closed = False
         self._manage_channels_lifecycle = False
-        self._auto_bound_dependency_providers: "list[object]" = []
+        self._app_initialized = False
+        self._auto_bound_dependency_providers: "list[object | None]" = []
         self._auto_channels_backend: "ChannelsLike | None" = None
         self._worker: "Worker | None" = None
         self._worker_task: "asyncio.Task[None] | None" = None
@@ -139,8 +141,12 @@ class QueuePlugin(InitPlugin, CLIPlugin):
                 return candidate
         if self._service is not None:
             return self._service
-        event_publisher = self._config.get_event_publisher(
-            channels_backend=self._auto_channels_backend, manage_channels_lifecycle=self._manage_channels_lifecycle
+        event_publisher = (
+            self._config.get_event_publisher(
+                channels_backend=self._auto_channels_backend, manage_channels_lifecycle=self._manage_channels_lifecycle
+            )
+            if self._app_initialized
+            else self._event_publisher
         )
         return QueueService(self._config, queue_backend=self._queue_backend, event_publisher=event_publisher)
 
@@ -306,6 +312,7 @@ class QueuePlugin(InitPlugin, CLIPlugin):
             )
         app_config.state.update(state)
         app_config.lifespan.append(self._lifespan)
+        self._app_initialized = True
         return app_config
 
     @staticmethod
@@ -503,13 +510,15 @@ class QueuePlugin(InitPlugin, CLIPlugin):
     def _bind_dependency_provider(self, app: "Litestar") -> "None":
         provider = self._config.task_dependency_provider
         bind_app_state = getattr(provider, "bind_app_state", None)
-        if callable(bind_app_state) and bind_app_state(app.state):
-            self._auto_bound_dependency_providers.append(provider)
+        bound = bool(bind_app_state(app.state)) if callable(bind_app_state) else False
+        self._auto_bound_dependency_providers.append(provider if bound else None)
 
     def _unbind_dependency_provider(self) -> "None":
         if not self._auto_bound_dependency_providers:
             return
         provider = self._auto_bound_dependency_providers.pop()
+        if provider is None:
+            return
         unbind_app_state = getattr(provider, "unbind_app_state", None)
         if callable(unbind_app_state):
             unbind_app_state()

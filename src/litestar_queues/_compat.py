@@ -60,19 +60,19 @@ def resolve_app_dependency_scope(app_config: "AppConfig") -> "str":
     """Return the app-lifetime DI scope name for ``app_config``.
 
     Prefers ``"app"`` whenever it is present in ``app_config.dependency_scopes``
-    because Litestar's built-in ``State`` provider is bound to scope ``"app"``
-    and providers in an outer scope cannot depend on ``State``. Falls back to
-    ``app_config.dependency_scopes[0]`` when ``"app"`` is not declared.
+    because Litestar's built-in ``State`` provider is bound to scope ``"app"``.
+    Falls back to ``"handler"`` when ``"app"`` is not declared so registering
+    plugin providers does not fail unrelated handlers in Litestar 3.
 
     Returns:
-        ``"app"`` when configured or unset, otherwise ``app_config.dependency_scopes[0]``.
+        ``"app"`` when configured or unset, otherwise ``"handler"``.
     """
     configured_scopes = getattr(app_config, "dependency_scopes", None)
     if not configured_scopes:
         return "app"
     if "app" in configured_scopes:
         return "app"
-    return str(configured_scopes[0])
+    return "handler"
 
 
 def load_litestar_cli_helpers() -> "tuple[Any, Any]":

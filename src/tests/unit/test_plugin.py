@@ -318,8 +318,8 @@ def test_litestar_v3_di_preserves_user_overrides_suppresses_multi_plugin_types_a
     setattr(no_app_config, "dependency_scopes", ("outer", "request", "handler"))
     no_app_plugin.on_app_init(no_app_config)
     no_app_deps: "dict[Any, Any]" = no_app_config.dependencies
-    assert no_app_deps[no_app_plugin.config.service_dependency_key].scope == "outer"
-    assert no_app_deps[QueueService].scope == "outer"
+    assert no_app_deps[no_app_plugin.config.service_dependency_key].scope == "handler"
+    assert no_app_deps[QueueService].scope == "handler"
 
     alpha = QueuePlugin(
         QueueConfig(namespace="alpha", worker=WorkerConfig(placement="external"), queue_backend="memory")
@@ -364,6 +364,46 @@ async def test_real_litestar_v3_di_injects_named_and_typed_queue_dependencies() 
         response = await client.get("/check-v3-di")
         assert response.status_code == 200
         assert response.json() == {"same_service": True, "has_events": True}
+
+
+async def test_real_litestar_v3_named_override_and_no_app_scope_do_not_break_unrelated_routes() -> "None":
+    """Overriding queue_service or omitting the app scope keeps unrelated routes working in Litestar 3."""
+    from litestar import get
+
+    from litestar_queues._compat import get_litestar_di_symbols
+
+    di_symbols = get_litestar_di_symbols()
+    if di_symbols.provider is None or di_symbols.provide is None:
+        pytest.skip("Litestar 3 Provider DI is not installed")
+
+    @get("/plain")
+    async def plain() -> "dict[str, bool]":
+        return {"ok": True}
+
+    def custom_service() -> "object":
+        return object()
+
+    override_plugin = QueuePlugin(QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory"))
+    override_app = Litestar(
+        route_handlers=[plain],
+        plugins=[override_plugin],
+        dependencies={"queue_service": di_symbols.provide(custom_service)},
+    )
+    async with AsyncTestClient(app=override_app) as client:
+        response = await client.get("/plain")
+        assert response.status_code == 200
+        assert response.json() == {"ok": True}
+
+    scoped_plugin = QueuePlugin(QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory"))
+    scoped_app = Litestar(
+        route_handlers=[plain],
+        plugins=[scoped_plugin],
+        dependency_scopes=("request", "handler"),  # type: ignore[call-arg]
+    )
+    async with AsyncTestClient(app=scoped_app) as client:
+        response = await client.get("/plain")
+        assert response.status_code == 200
+        assert response.json() == {"ok": True}
 
 
 @pytest.mark.parametrize(

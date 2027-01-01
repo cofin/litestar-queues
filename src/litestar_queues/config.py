@@ -899,10 +899,14 @@ class QueueConfig:
         """Register Litestar 2 Provide or Litestar 3 Provider bindings on ``app_config``."""
         app_scope = resolve_app_dependency_scope(app_config)
         dependencies = cast("dict[Any, Any]", app_config.dependencies)
-        for key, provider in self._build_named_dependencies(scope=app_scope).items():
+        named_dependencies = self._build_named_dependencies(scope=app_scope)
+        overridden_named_keys = {key for key in named_dependencies if key in dependencies}
+        for key, provider in named_dependencies.items():
             dependencies.setdefault(key, provider)
         if register_typed:
-            for target_type, provider in self._build_v3_type_dependencies(scope=app_scope).items():
+            for target_type, provider in self._build_v3_type_dependencies(
+                scope=app_scope, overridden_named_keys=overridden_named_keys
+            ).items():
                 dependencies.setdefault(target_type, provider)
 
     def _build_named_dependencies(self, *, scope: "str") -> "dict[str, Any]":
@@ -937,7 +941,9 @@ class QueueConfig:
             ),
         }
 
-    def _build_v3_type_dependencies(self, *, scope: "str") -> "dict[Any, Any]":
+    def _build_v3_type_dependencies(
+        self, *, scope: "str", overridden_named_keys: "frozenset[str] | set[str]" = frozenset()
+    ) -> "dict[Any, Any]":
         di_symbols = get_litestar_di_symbols()
         if di_symbols.provider is None or di_symbols.dependency is None:
             return {}
@@ -945,20 +951,25 @@ class QueueConfig:
         from litestar_queues.events import QueueEventProducer
         from litestar_queues.service import QueueService
 
+        service_key = cast("str", self.service_dependency_key)
+        events_key = cast("str", self.events_dependency_key)
+        service_scope = "handler" if service_key in overridden_named_keys else scope
+        events_scope = "handler" if events_key in overridden_named_keys else scope
+
         return {
             QueueService: _build_v3_type_alias_provider(
                 di_symbols.provider,
                 di_symbols.dependency,
-                named_key=cast("str", self.service_dependency_key),
+                named_key=service_key,
                 target_type=QueueService,
-                scope=scope,
+                scope=service_scope,
             ),
             QueueEventProducer: _build_v3_type_alias_provider(
                 di_symbols.provider,
                 di_symbols.dependency,
-                named_key=cast("str", self.events_dependency_key),
+                named_key=events_key,
                 target_type=QueueEventProducer,
-                scope=scope,
+                scope=events_scope,
             ),
         }
 
