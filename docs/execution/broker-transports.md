@@ -36,5 +36,5 @@ Task arguments, keyword arguments, results, and metadata never travel across the
 Because message brokers provide at-least-once delivery, duplicate or delayed redeliveries are fenced against `retry_count` and `execution_ref` in storage:
 
 - If a duplicate message arrives for a terminal record or an older attempt, the consumer acknowledges and drops it without re-running the task.
-- If a consumer crashes mid-attempt, `QueueMaintenanceService` rotates the stale attempt after `dispatch_stale_after` seconds and republishes a fresh attempt reference. Each broker backend's `repair()` filters candidates by `execution_backend` so it only repairs its own records.
+- If a consumer crashes while a task is already `running`, stale recovery sweeps (`WorkerConfig.stale_after`, `300.0` seconds by default) reclaim the task after its heartbeat ages out. `QueueMaintenanceService` uses `dispatch_stale_after` only to rotate and republish dispatch reservations for messages that were never claimed. Each broker backend's `repair()` filters candidates by `execution_backend` so it only repairs its own records.
 - Broker redelivery timers (SQS visibility, Pub/Sub ack deadline, RabbitMQ consumer timeout) control only transport redelivery. Storage stays the source of truth for task ownership via `expected_retry_count`.

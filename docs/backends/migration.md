@@ -69,7 +69,7 @@ When transitioning from embedded SQLite or DuckDB to a network database in produ
 When `manage_schema=True` on [`SQLSpecBackendConfig`](../reference/backends.md#litestar_queues.backends.sqlspec.SQLSpecBackendConfig), SQLSpec extension migrations run exclusively through schema reconciliation (`reconcile.py`):
 
 - **Schema reconciliation (`sqlspec>=0.72.2`)**: Converges `queue_task`, optional `queue_task_event_history` (including nullable `EventHistoryExtraColumn` additions), `queue_maintenance` (skipped on PostgreSQL when `maintenance_coordination="advisory_lock"`), `queue_task_reservation`, companion indexes, CockroachDB `terminal_ttl`, and durable `sqlspec_event_queue` tables on every `upgrade("head")` without adding `ext_litestar_queues_*` rows to `ddl_migrations`. Raises `MigrationError` under `strict=True` on non-additive column drift and drops enabled queue tables in reverse order on `downgrade("base")`.
-- **`manage_schema=False` (external DDL) & Spanner**: Set `manage_schema=False` when external migration pipelines own all DDL. On Spanner (`spanner`), schema reconciliation refuses `upgrade("head")` with `MigrationError`; apply DDL explicitly via `await backend.create_schema()` or external Spanner DDL tooling.
+- **`manage_schema=False` (external DDL) & Spanner**: Set `manage_schema=False` when external migration pipelines own all DDL. On Spanner (`spanner`) without an explicit `queue_store_class`, `configure_queue_migration_extension` skips registering a reconciler so `migrate-up` does not manage queue tables; apply DDL explicitly via `await backend.create_schema()` or external Spanner DDL tooling.
 
 ## Forever-Uniqueness Reservation Storage
 

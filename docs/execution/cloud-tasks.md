@@ -94,7 +94,7 @@ When a request carries `X-CloudTasks-TaskName` and the record holds a Cloud Task
 ## Retry Layers & Inline Stale Recovery
 
 1. **Application Task Retries (`@task(retries=..., retry_backoff=...)`)**: When a task raises a Python exception, `QueueService` increments `retry_count` in storage, schedules a new Cloud Task at `scheduled_at = now + backoff`, and returns `204 No Content` to acknowledge the current HTTP delivery.
-2. **Transport Redelivery & Inline Stale Recovery**: If a Cloud Run container crashes or hits an OOM kill while a task is `running`, Cloud Tasks receives a `5xx` or connection reset and redelivers the same `{version, task_id}` payload. On redelivery, `consume_one()` checks whether the `running` claim's `heartbeat_at` is stale using `QueueMaintenanceConfig.stale_after`, then `WorkerConfig.stale_after`, defaulting to `300.0` seconds when neither is set. It recovers the stale claim inline before executing the redelivered attempt.
+2. **Transport Redelivery & Inline Stale Recovery**: If a Cloud Run container crashes or hits an OOM kill while a task is `running`, Cloud Tasks receives a `5xx` or connection reset and redelivers the same `{version, task_id}` payload. On redelivery, `consume_one()` checks whether the `running` claim's `heartbeat_at` is stale using `QueueMaintenanceConfig.stale_after`, then `WorkerConfig.stale_after`, defaulting to `300.0` seconds when neither is set (passing `None` disables the worker sweep, while inline redelivery recovery still falls back to `300.0` seconds). It recovers the stale claim inline before executing the redelivered attempt.
 
 ## Deadlines & the 30-Day Scheduling Horizon
 

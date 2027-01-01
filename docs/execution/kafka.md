@@ -73,4 +73,4 @@ litestar --app my_app.main:app queues run
 litestar --app my_app.main:app queues run-consumer --backend kafka --max-concurrency 16
 ```
 
-Each record stores `str(record.id).encode()` as the value and includes `("litestar_queues_attempt", attempt_ref.encode())` in `headers`. Each consumer commits the partition offset manually after the task attempt reaches a durable transition in storage. The partition offset is only a transport cursor; task state and retry fencing live in storage.
+Each record stores `str(record.id).encode()` as the value and includes `("litestar_queues_attempt", attempt_ref.encode())` in `headers`. Each consumer commits the partition offset manually after the task attempt reaches a durable transition in storage. On a storage error, the consumer seeks back to the failed message offset and pauses briefly before re-reading; on an offset commit failure, it seeks to `offset + 1`. The partition offset is only a transport cursor; task state and retry fencing live in storage.

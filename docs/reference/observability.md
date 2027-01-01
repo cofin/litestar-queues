@@ -30,7 +30,7 @@ Queue telemetry restricts span attributes and metric labels to a fixed, bounded 
 - `queue.execution.backend`
 - `queue.execution.profile`
 - `queue.execution.status` (on dispatch metrics: `dispatched`, `fallback`, `error`, `skipped`, `cancelled`, `ownership_lost`, `scheduled`, or `already_exists`)
-- `queue.delivery.outcome` (on delivery metrics: `acknowledged`, `duplicate`, `retry_scheduled`, or `transient_error`)
+- `queue.delivery.outcome` (on delivery metrics: `acknowledged`, `duplicate`, `retry_scheduled`, `terminal`, or `transient_error`)
 - `queue.repair.outcome` (on repair metrics: `present`, `recreated`, or `error`)
 - `queue.stale.outcome` (on stale-recovery metrics: `requeued`, `failed`, `skipped`, or `handler_needed`)
 - `queue.expiry.outcome` (on expiry metrics: `expired`)
@@ -69,7 +69,7 @@ Counts never appear as label values. The package never uses task arguments, resu
 | Metric | Outcome Label | Description |
 | :--- | :--- | :--- |
 | `litestar_queues.execution.dispatch` | `queue.execution.status` | Dispatch outcomes when handing a due record to an external transport. |
-| `litestar_queues.execution.delivery` | `queue.delivery.outcome` | Delivery outcomes (`acknowledged`, `duplicate`, `retry_scheduled`, `transient_error`). |
+| `litestar_queues.execution.delivery` | `queue.delivery.outcome` | Delivery outcomes (`acknowledged`, `duplicate`, `retry_scheduled`, `terminal`, `transient_error`). |
 | `litestar_queues.execution.repair` | `queue.repair.outcome` | Maintenance delivery repair checks (`present`, `recreated`, `error`). |
 | `litestar_queues.execution.reconcile` | `queue.stale.outcome` | External execution state reconciliation outcomes. |
 

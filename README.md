@@ -25,7 +25,7 @@
 
 ---
 
-`litestar-queues` decouples **authoritative task storage** (`BaseQueueBackend`) from **execution delivery** (`BaseExecutionBackend`), supporting Litestar 2.25+ and Litestar 3. Store tasks, retries, uniqueness reservations, and realtime event history in SQLSpec, Advanced Alchemy, Redis, or Valkey, and dispatch runs through local workers, Google Cloud Tasks, Cloud Run Jobs, Pub/Sub, SQS, RabbitMQ, or Kafka using an ID-only payload (`{"version": 1, "task_id": "<uuid>"}`).
+`litestar-queues` decouples **authoritative task storage** (`BaseQueueBackend`) from **execution delivery** (`BaseExecutionBackend`), supporting Litestar 2.25+ and Litestar 3. Store tasks, retries, uniqueness reservations, and realtime event history in SQLSpec, Advanced Alchemy, Redis, or Valkey, and dispatch runs through local workers, Google Cloud Tasks (using the JSON envelope `{"version": 1, "task_id": "<uuid>"}`), Cloud Run Jobs, Pub/Sub, SQS, RabbitMQ, or Kafka (carrying the task ID and an attempt header or attribute).
 
 ## Install
 

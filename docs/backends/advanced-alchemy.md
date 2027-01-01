@@ -69,6 +69,11 @@ backend_config = SQLAlchemyBackendConfig(
 
 ## Schema Indexes for Custom Alembic Migrations
 
+This package ships no Alembic migrations. Generate and apply migrations with Alembic after importing either `litestar_queues.backends.advanced_alchemy.models` or your custom mixin-based models so autogenerate detects all four tables:
+
+- In a Litestar app: `litestar database make-migrations -m "Add queue tables"`, then `litestar database upgrade`.
+- Standalone: `alchemy --config <path.to.config> make-migrations`, then `alchemy --config <path.to.config> upgrade`.
+
 When generating Alembic migrations for custom models composed with the Advanced Alchemy mixins, ensure your migration includes:
 
 1. The `dispatch_checked_at` nullable timezone-aware timestamp column and the composite `ix_<table_name>_dispatch_repair` index on `(execution_backend, status, dispatch_checked_at, created_at, id)` on your `QueueTaskModelMixin` table for external dispatch repair scans.

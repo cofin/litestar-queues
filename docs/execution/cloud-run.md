@@ -109,4 +109,4 @@ When connecting both the web service and Cloud Run Jobs to Cloud SQL or Memoryst
 | `5` | `TaskExitCode.UNKNOWN_TASK` | Record references a `task_name` that is not registered in the current process |
 | `6` | `TaskExitCode.CLAIM_LOST` | Record expired, was claimed elsewhere, or lost its heartbeat fence during execution |
 | `7` | `TaskExitCode.CANCELLED` | Task execution ended with durable status `cancelled` |
-| `8` | `TaskExitCode.MISSING_CONFIG_FACTORY` | Standalone consumer invoked without `QUEUES_CONFIG_FACTORY`, or the factory failed to load |
+| `8` | `TaskExitCode.MISSING_CONFIG_FACTORY` | Standalone consumer invoked without `QUEUES_CONFIG_FACTORY`, factory failed to import/run or returned an unsupported type, or `QueueConfigurationError` (storage connection errors propagate instead) |

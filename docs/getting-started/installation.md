@@ -122,7 +122,7 @@ Covers SQLite (including `adbc`), PostgreSQL, CockroachDB, MySQL, MariaDB, Oracl
 
 | Extra | Package Dependency | Purpose |
 | :--- | :--- | :--- |
-| `cli` | `click` | Click command group for `litestar queues ...` commands (`litestar_queues.cli`). |
+| `cli` | `click` | Click command group for `litestar queues ...` commands (`litestar_queues.cli`). On Litestar 3, also install `litestar[cli]`. |
 | `cloud-tasks` | `google-cloud-tasks>=2.23.0` | Serverless HTTP push dispatch via `CloudTasksExecutionConfig` and `/_litestar-queues/cloud-tasks`. |
 | `cloudrun` | `google-cloud-run>=0.10.0` | Serverless batch container execution via `CloudRunExecutionConfig` and `litestar queues run-task`. |
 | `pubsub` | `google-cloud-pubsub>=2.39.0` | Google Cloud Pub/Sub ID-only execution dispatch via `PubSubExecutionConfig`. |

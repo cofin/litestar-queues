@@ -46,7 +46,7 @@ Long-lived SSE and WebSocket connections traverse reverse proxies and serverless
 - **Planned Rollover (`max_stream_duration: float | None = None`)**: Set a ceiling such as `max_stream_duration=3000.0` (50 minutes under a 60-minute proxy timeout). The endpoint closes the connection cleanly before the proxy cuts it off, so `EventSource` and WebSocket clients reconnect without an abrupt `504` reset.
 - **SSE Reconnect Hint (`retry_ms: int | None = None`)**: When set (for example `retry_ms=3000`), SSE responses emit an initial `retry: 3000` frame instructing the browser `EventSource` to wait 3 seconds before reconnecting, and echo each event's `id` in the SSE `id:` field so reconnecting clients send `Last-Event-ID`.
 - **Keepalive Pings (`heartbeat_interval: float = 25.0`)**: Sends a `{"type": "ping"}` JSON frame on WebSockets or an SSE comment frame (`: ping`) every 25 seconds so load balancers do not drop quiet subscriptions.
-- **Shielded Disconnect Teardown**: On client disconnect or cancellation, stream handlers shield `ChannelsPlugin` unsubscription (`asyncio.shield` with a 5-second timeout) so subscriber queues never leak under abrupt client disconnects.
+- **Shielded Disconnect Teardown**: On client disconnect or cancellation, stream handlers shield `ChannelsPlugin` unsubscription (with a 5-second timeout), drain slow subscriber queues while unsubscribing so full backlogs do not block teardown, and watch WebSocket receives for client disconnects even when `heartbeat_interval=0`. Cleanup timeouts and failures during cancellation are logged as warnings.
 
 ### SSE `Last-Event-ID` Reconnect Replay
 

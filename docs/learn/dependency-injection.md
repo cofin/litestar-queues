@@ -14,6 +14,13 @@ Background tasks execute outside the scope of an incoming HTTP request. `litesta
 --8<-- "docs/examples/learn/dependency_injection.py"
 ```
 
+## Litestar 3 Dependency Scopes and Overrides
+
+When running on Litestar 3, `QueuePlugin.on_app_init` registers named and typed `Provider` bindings at `"app"` scope when `"app"` is present in `app_config.dependency_scopes`:
+
+- If your application overrides a named key (such as `queue_service` or `queue_events`) with a different scope, the matching typed alias registers at `"handler"` scope to avoid `CaptiveDependencyError`.
+- If `app_config.dependency_scopes` omits `"app"`, queue providers register at `"handler"` scope so unrelated routes continue to work. Injecting `QueueService` in that setup still raises `DIRegistrationError` because Litestar's built-in `State` provider is fixed at `"app"` scope.
+
 ## Connecting an External DI Container
 
 `litestar-queues` stays container-agnostic with no extra DI dependencies. To use any third-party or custom scoped DI container, implement a small `TaskDependencyProvider` shim:
