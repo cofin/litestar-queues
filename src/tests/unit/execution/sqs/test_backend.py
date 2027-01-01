@@ -7,9 +7,11 @@ import pytest
 
 from litestar_queues import QueueConfig, QueueService, WorkerConfig, task
 from litestar_queues.backends import InMemoryQueueBackend
+from litestar_queues.consumer import TaskExitCode, consume_one
 from litestar_queues.events import EventHistoryConfig, QueueEventsConfig
 from litestar_queues.exceptions import QueueDispatchError
 from litestar_queues.execution.sqs import SqsExecutionBackend, SqsExecutionConfig
+from litestar_queues.worker import Worker
 
 pytestmark = pytest.mark.anyio
 
@@ -389,9 +391,6 @@ async def test_close_waits_for_in_flight_client_creation_and_exits_context(monke
 async def test_sqs_crash_redelivery_recovered_by_default_stale_sweep(
     retries: "int", expected_status: "str", expected_sends: "int"
 ) -> "None":
-    from litestar_queues.consumer import TaskExitCode, consume_one
-    from litestar_queues.worker import Worker
-
     @task(f"tasks.sqs_crash_recover_{retries}", retries=retries, execution_backend="sqs")
     async def crash() -> "None":
         return None

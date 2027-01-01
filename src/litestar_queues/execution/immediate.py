@@ -35,13 +35,13 @@ class ImmediateExecutionBackend(BaseExecutionBackend):
             miss_threshold=worker_config.heartbeat_miss_threshold,
             worker_id=effective_worker_id,
             jitter_fraction=worker_config.heartbeat_jitter_fraction,
-            threaded=worker_config.threaded_heartbeat,
+            threaded=False,
         )
-        await heartbeat_manager.start()
-        heartbeat_manager.register(record.id, expected_retry_count=record.retry_count)
         try:
+            await heartbeat_manager.start()
+            heartbeat_manager.register(record.id, expected_retry_count=record.retry_count)
             with bind_beat_sink(heartbeat_manager):
-                return await service.execute_record(record, worker_id=effective_worker_id)
+                return await service.execute_record(record, worker_id=worker_id)
         finally:
             heartbeat_manager.unregister(record.id)
             await heartbeat_manager.aclose()
