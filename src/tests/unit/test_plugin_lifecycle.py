@@ -1299,7 +1299,7 @@ async def test_nested_lifespan_with_non_binding_provider_keeps_outer_provider_bo
 
     config = QueueConfig(
         queue_backend="memory",
-        worker=WorkerConfig(placement="external"),
+        worker=WorkerConfig(placement="external", run_app_lifespan=False),
         task_dependency_provider=_ToggleBindProvider(),
     )
     plugin = QueuePlugin(config)
@@ -1308,7 +1308,7 @@ async def test_nested_lifespan_with_non_binding_provider_keeps_outer_provider_bo
 
     async with AsyncTestClient(app=app):
         assert events == ["bind:outer"]
-        async with plugin.standalone_app_lifespan(app, service=standalone):
+        async with plugin.standalone_app_lifespan(app, service=standalone), plugin._lifespan(app):
             assert events == ["bind:outer", "skip:inner"]
         assert events == ["bind:outer", "skip:inner"]
 
