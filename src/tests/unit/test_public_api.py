@@ -683,24 +683,68 @@ from litestar_queues.exceptions import MissingDependencyError
 real_import = builtins.__import__
 
 def block_click(name, *args, **kwargs):
-    if name == "click" or name.startswith("click."):
-        raise ModuleNotFoundError("No module named 'click'", name="click")
+    if name in ("click", "rich_click") or name.startswith(("click.", "rich_click.")):
+        missing = name.split(".", 1)[0]
+        raise ModuleNotFoundError(f"No module named {missing!r}", name=missing)
     return real_import(name, *args, **kwargs)
 
 builtins.__import__ = block_click
 for key in list(sys.modules):
-    if key == "click" or key.startswith("click.") or key in ("litestar_queues._cli", "litestar_queues.cli"):
+    if (
+        key in ("click", "rich_click", "litestar_queues._cli", "litestar_queues.cli")
+        or key.startswith(("click.", "rich_click."))
+    ):
         sys.modules.pop(key, None)
 
 try:
     import litestar_queues._cli
 except MissingDependencyError as exc:
     assert "litestar-queues[cli]" in str(exc), str(exc)
+    assert "'click'" in str(exc), str(exc)
 else:
     raise SystemExit("Expected MissingDependencyError")
 """
     result = subprocess.run([sys.executable, "-c", script], check=False, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr or result.stdout
+
+
+def test_cli_prefers_rich_click_and_falls_back_to_plain_click() -> "None":
+    script_rich = """
+import importlib.util
+import litestar_queues._cli as cli_mod
+
+if importlib.util.find_spec("rich_click") is not None:
+    assert cli_mod.click.__name__ == "rich_click", cli_mod.click.__name__
+"""
+    res_rich = subprocess.run([sys.executable, "-c", script_rich], check=False, capture_output=True, text=True)
+    assert res_rich.returncode == 0, res_rich.stderr or res_rich.stdout
+
+    script_fallback = """
+import builtins
+import sys
+
+real_import = builtins.__import__
+
+def block_rich_click(name, *args, **kwargs):
+    if name in ("rich_click", "rich") or name.startswith(("rich_click.", "rich.")):
+        missing = name.split(".", 1)[0]
+        raise ModuleNotFoundError(f"No module named {missing!r}", name=missing)
+    return real_import(name, *args, **kwargs)
+
+builtins.__import__ = block_rich_click
+for key in list(sys.modules):
+    if (
+        key in ("rich_click", "rich", "litestar_queues._cli", "litestar_queues.cli")
+        or key.startswith(("rich_click.", "rich."))
+    ):
+        sys.modules.pop(key, None)
+
+import litestar_queues._cli as cli_mod
+
+assert cli_mod.click.__name__ == "click", cli_mod.click.__name__
+"""
+    res_fallback = subprocess.run([sys.executable, "-c", script_fallback], check=False, capture_output=True, text=True)
+    assert res_fallback.returncode == 0, res_fallback.stderr or res_fallback.stdout
 
 
 @pytest.mark.parametrize(("package", "extra"), [("redis", "redis"), ("click", "cli")])

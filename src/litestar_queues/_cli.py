@@ -31,13 +31,21 @@ from litestar_queues.plugin import QueuePlugin
 from litestar_queues.task import get_task_registry, load_task_modules
 
 try:
-    import click
-except ModuleNotFoundError as exc:
-    if exc.name == "click" or (exc.name is not None and exc.name.startswith("click.")):
-        _CLICK_PACKAGE = "click"
-        _CLI_EXTRA = "cli"
-        raise MissingDependencyError(_CLICK_PACKAGE, _CLI_EXTRA) from exc
-    raise
+    import rich_click as click
+except ModuleNotFoundError as rich_click_exc:
+    if not (
+        rich_click_exc.name in {"rich_click", "rich", "click"}
+        or (rich_click_exc.name is not None and rich_click_exc.name.startswith(("rich_click.", "rich.", "click.")))
+    ):
+        raise
+    try:
+        import click  # type: ignore[no-redef]
+    except ModuleNotFoundError as click_exc:
+        if click_exc.name == "click" or (click_exc.name is not None and click_exc.name.startswith("click.")):
+            _CLICK_PACKAGE = "click"
+            _CLI_EXTRA = "cli"
+            raise MissingDependencyError(_CLICK_PACKAGE, _CLI_EXTRA) from click_exc
+        raise
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Sequence

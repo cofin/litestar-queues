@@ -13,7 +13,7 @@ Notable changes to Litestar Queues are recorded here. Entries focus on user-visi
 
 **Added:**
 
-- Add the `cli` optional extra (`click`) for `litestar queues ...` commands; importing `litestar_queues.cli` without `click` installed raises `MissingDependencyError` with install guidance for `litestar-queues[cli]` ([#261](https://github.com/cofin/litestar-queues/pull/261)). On Litestar 3, also install `litestar[cli]` for CLI commands.
+- Add the `cli` optional extra (`click`) for `litestar queues ...` commands; `litestar_queues.cli` prefers `rich-click` when installed, falls back to plain `click` when absent, and raises `MissingDependencyError` with install guidance for `litestar-queues[cli]` when neither is installed ([#261](https://github.com/cofin/litestar-queues/pull/261)). On Litestar 3, also install `litestar[cli]` for CLI commands.
 - Register `TypeDependency` alongside `NamedDependency` in `QueueConfig.signature_namespace` when running on Litestar 3, and select the `"app"` dependency scope when present in `app_config.dependency_scopes` (falling back to `"handler"` when `"app"` is absent so unrelated routes keep working).
 - Emit `litestar_queues.dispatch` producer spans and `litestar_queues.execution.dispatch` outcome counters (`dispatched`, `skipped`, `error`) from `KafkaExecutionBackend.dispatch` and `RabbitMQExecutionBackend.dispatch` via the shared `BaseConsumerExecutionBackend.dispatch` implementation.
 - Export `resolve_execution_config` and `ATTEMPT_METADATA_KEY` from `litestar_queues.execution.base`.

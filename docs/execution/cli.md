@@ -1,6 +1,6 @@
 # CLI Operations Guide
 
-When `QueuePlugin` is registered on a `Litestar` application, it extends the `litestar` CLI with the `litestar queues` command group (implemented in `litestar_queues.cli`). Install the `cli` extra to include `click`:
+When `QueuePlugin` is registered on a `Litestar` application, it extends the `litestar` CLI with the `litestar queues` command group (implemented in `litestar_queues.cli`). The CLI uses `rich-click` when installed and falls back to plain `click` when it is absent. Install the `cli` extra to include `click`:
 
 === "uv"
 
