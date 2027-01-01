@@ -753,8 +753,12 @@ class SQLAlchemyBackend(BaseQueueBackend):
     async def wait_for_wakeups(self, timeout: "float | None" = None) -> "bool":
         """Wait for a PostgreSQL worker wakeup marker when configured.
 
+        Due rows are checked only when the listener opens or reconnects. Rows
+        committed without sending a wakeup are picked up by the worker's next
+        claim pass.
+
         Returns:
-            True when a wakeup marker or due-row reconciliation is observed.
+            True when a wakeup marker or due-row check on connect is observed.
         """
         if not self._notifications_supported():
             return await super().wait_for_wakeups(timeout=timeout)

@@ -42,13 +42,13 @@ Notable changes to Litestar Queues are recorded here. Entries focus on user-visi
 
 - Refresh heartbeats during `ImmediateExecutionBackend` runs using the async heartbeat loop while keeping `TaskExecutionContext.worker_id` unset for service-driven runs.
 - Prevent worker busy loops on overdue scheduled work (looking back `NEXT_DUE_LOOKBACK_SECONDS` in due checks and clamping overdue waits to `poll_interval`), on failing control listeners, and on Advanced Alchemy notification listener due checks (checking due tasks only when a listener connection opens or reconnects).
-- Hand off only the cancelled task snapshot during `Worker._cancel_running` force-stop and leave tasks claimed during cancellation to drain.
+- Keep tasks claimed during a forced worker stop from being marked abandoned so they can finish draining.
 - Emit wakeup notifications from `SQLAlchemyBackend.fail_task` (when retrying to `pending` or `scheduled`) and `SQLAlchemyBackend.interrupt_task`.
-- Seek back to the failed message offset and pause briefly before re-reading on Kafka storage errors, seek to `offset + 1` on commit errors, skip seeks for revoked partitions, and detach owned Kafka producers under `_producer_lock` during `close()`.
+- Seek back to the failed message offset and pause briefly before re-reading on Kafka storage errors, seek to `offset + 1` on commit errors, skip seeks for revoked partitions, and avoid leaking an owned Kafka producer if `close()` runs while startup is in progress.
 - Drain slow `ChannelsPlugin` subscribers while unsubscribing on event stream teardown so full backlogs do not hang teardown, log shielded cleanup timeouts and errors during cancellation, and exit WebSocket relays promptly on client disconnect even when `heartbeat_interval=0`.
-- Keep `QueuePlugin._auto_bound_dependency_providers` balanced across nested lifespans when a provider skips binding, and avoid creating a premature publisher when `QueuePlugin.get_service()` is called before `on_app_init` finishes.
+- Keep nested app lifespans from releasing a task dependency provider still used by the outer lifespan, and ensure `QueuePlugin.get_service()` called before app initialization completes does not skip automatically discovered Channels.
 - Restore signal handlers in `litestar queues run-consumer` after the service context finishes closing instead of before.
-- Skip `before_row` metric inflation on unfenced `SQLSpecQueueBackend._complete_task_without_returning` calls over already-terminal records when `supports_reliable_rowcount` is `False`.
+- On databases without reliable row counts, return `None` when completing an already finished task instead of reporting it as completed again.
 - Iterate `app.plugins` directly during OpenTelemetry auto-detection so `ObservabilityConfig(enable_otel=None)` detects Litestar's `OpenTelemetryPlugin` and enables SQLCommenter when appropriate.
 - Shield SSE disconnect cleanup without busy-looping the event loop under `anyio` cancel scopes, skip stray `: ping` heartbeats when `heartbeat_interval=0` with `max_stream_duration`, and verify the Channels backend before opening the HTTP 200 SSE response.
 - Reset `Worker._shutdown_drained` when tracking a newly claimed task so graceful `stop()` drains tasks claimed while an initial drain was already completing.

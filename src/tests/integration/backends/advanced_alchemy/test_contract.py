@@ -642,7 +642,7 @@ async def test_advanced_alchemy_postgres_uncommitted_row_does_not_wake_committed
     try:
         async with session_maker() as session, session.begin():
             service = backend._service_class(session=session)
-            await service.enqueue(
+            record = await service.enqueue(
                 "tasks.pg.uncommitted",
                 args=(),
                 kwargs={},
@@ -657,7 +657,59 @@ async def test_advanced_alchemy_postgres_uncommitted_row_does_not_wake_committed
             )
             await session.flush()
             assert await backend.wait_for_wakeups(timeout=0.4) is False
+        await backend.notify_new_task(record)
         assert await backend.wait_for_wakeups(timeout=1.0) is True
+        claimed = await backend.claim_task(record.id)
+        assert claimed is not None
+        assert claimed.id == record.id
+    finally:
+        with suppress(Exception):
+            await _drop_dynamic_queue_model(backend, model_class)
+        await backend.close()
+
+
+@pytest.mark.parametrize("pg_notify_driver", _PG_NOTIFY_DRIVERS)
+async def test_advanced_alchemy_postgres_unnotified_commit_does_not_reset_wait_backoff(
+    postgres_service: "PostgresService", pg_notify_driver: "tuple[str, str]"
+) -> "None":
+    """Rows committed without a wakeup wait for the next claim pass instead of waking the listener."""
+    driver, extra = pg_notify_driver
+    pytest.importorskip(extra)
+    table_name = f"aa_notify_raw_{uuid4().hex}"
+    model_class = _dynamic_queue_model(table_name)
+    sqlalchemy_config = _pg_notify_config(driver, postgres_service)
+    await create_tables(sqlalchemy_config, model_class)
+    backend = SQLAlchemyBackend(
+        backend_config=SQLAlchemyBackendConfig(
+            sqlalchemy_config=sqlalchemy_config,
+            model_class=model_class,
+            worker_wakeups=True,
+            wakeup_channel=f"lq_raw_{uuid4().hex}",
+        )
+    )
+    await backend.open()
+    session_maker = sqlalchemy_config.create_session_maker()
+    try:
+        assert await backend.wait_for_wakeups(timeout=0.2) is False
+        async with session_maker() as session, session.begin():
+            service = backend._service_class(session=session)
+            record = await service.enqueue(
+                "tasks.pg.unnotified",
+                args=(),
+                kwargs={},
+                queue="default",
+                priority=0,
+                max_retries=0,
+                scheduled_at=None,
+                key=None,
+                execution_backend="local",
+                execution_profile=None,
+                metadata={},
+            )
+        assert await backend.wait_for_wakeups(timeout=0.3) is False
+        claimed = await backend.claim_next()
+        assert claimed is not None
+        assert claimed.id == record.id
     finally:
         with suppress(Exception):
             await _drop_dynamic_queue_model(backend, model_class)
