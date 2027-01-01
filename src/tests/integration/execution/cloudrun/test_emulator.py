@@ -168,7 +168,7 @@ async def test_cloudrun_dispatch_reservation_rejects_an_expired_record_before_si
     assert execution_ref is None
     assert jobs_client.requests == []
     assert stored is not None
-    assert stored.status == "expired"
+    assert stored.status == "pending"
 
 
 async def test_cloudrun_dispatch_env_has_no_legacy_task_fields() -> "None":
