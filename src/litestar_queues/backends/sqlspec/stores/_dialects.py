@@ -182,10 +182,7 @@ class MssqlQueueStore(SQLSpecQueueStore):
         )
 
     def _quote_identifier(self, identifier: "str") -> "str":
-        parts = split_qualified_identifier(identifier)
-        if not parts:
-            return _quote_tsql_identifier(identifier)
-        return ".".join(_quote_tsql_identifier(part) for part in parts)
+        return _quote_tsql_identifier(identifier)
 
 
 class PostgresQueueStore(SQLSpecQueueStore):
@@ -776,4 +773,7 @@ class MySQLQueueStore(SQLSpecQueueStore):
 
 
 def _quote_tsql_identifier(identifier: "str") -> "str":
-    return f"[{identifier.replace(']', ']]')}]"
+    parts = split_qualified_identifier(identifier)
+    if not parts:
+        return f"[{identifier.replace(']', ']]')}]"
+    return ".".join(f"[{part.replace(']', ']]')}]" for part in parts)

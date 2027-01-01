@@ -2,8 +2,7 @@
 
 from typing import TYPE_CHECKING, Any, ClassVar
 
-from sqlspec.utils.text import split_qualified_identifier
-
+from litestar_queues.backends.sqlspec.stores._dialects import _quote_tsql_identifier
 from litestar_queues.backends.sqlspec.stores.base import SQLSpecQueueStore
 from litestar_queues.exceptions import QueueConfigurationError
 
@@ -174,7 +173,3 @@ def _unsupported_target_error(target_dialect: "str") -> "QueueConfigurationError
         f"Resolved SQLSpec target dialect: {target_dialect!r}."
     )
     return QueueConfigurationError(msg)
-
-
-def _quote_tsql_identifier(identifier: "str") -> "str":
-    return ".".join(f"[{part.replace(']', ']]')}]" for part in split_qualified_identifier(identifier))

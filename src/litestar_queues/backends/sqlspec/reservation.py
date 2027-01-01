@@ -10,7 +10,6 @@ across every SQLSpec adapter, including single-writer sync drivers.
 from typing import TYPE_CHECKING, Any
 
 from sqlspec import sql
-from sqlspec.utils.text import split_qualified_identifier
 
 from litestar_queues.backends.sqlspec.schema import task_reservation_table_name_for, validate_table_name
 from litestar_queues.backends.sqlspec.stores._dialects import _NVARCHAR_MAX_THRESHOLD, _quote_tsql_identifier
@@ -220,10 +219,7 @@ class MssqlQueueReservationStore(SQLSpecTaskReservationStore):
         return "INT"
 
     def _quote_identifier(self, identifier: "str") -> "str":
-        parts = split_qualified_identifier(identifier)
-        if not parts:
-            return _quote_tsql_identifier(identifier)
-        return ".".join(_quote_tsql_identifier(part) for part in parts)
+        return _quote_tsql_identifier(identifier)
 
 
 def resolve_task_reservation_table_name(

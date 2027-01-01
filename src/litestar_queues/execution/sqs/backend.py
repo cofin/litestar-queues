@@ -103,10 +103,12 @@ class SqsExecutionBackend(BaseConsumerExecutionBackend):
 
     async def close(self) -> "None":
         """Close the owned `aiobotocore` SQS client context."""
-        if self._client_context is not None:
+        async with self._client_lock:
             client_context = self._client_context
-            self._client_context = None
-            self._client = None
+            if client_context is not None:
+                self._client_context = None
+                self._client = None
+        if client_context is not None:
             await client_context.__aexit__(None, None, None)
 
     async def run_consumer(self, service: "QueueService", *, max_concurrency: "int", drain_timeout: "float") -> "None":
@@ -162,6 +164,11 @@ class SqsExecutionBackend(BaseConsumerExecutionBackend):
             return None
         if current is None:
             self._record_delivery_metric(service, "missing")
+            if receipt:
+                await self._delete(receipt)
+            return None
+        if current.is_terminal:
+            self._record_delivery_metric(service, "terminal")
             if receipt:
                 await self._delete(receipt)
             return None

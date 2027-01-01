@@ -1705,3 +1705,34 @@ async def test_ephemeral_backend_normalizes_naive_datetimes_and_guards_terminal_
     assert still_pending is not None
     assert still_pending.status == "pending"
     assert [item.id for item in await backend.expire_overdue()] == [overdue.id]
+
+
+@pytest.mark.parametrize("terminal_status", ["completed", "failed", "cancelled", "expired"])
+@pytest.mark.parametrize("retry", [True, False])
+async def test_ephemeral_backend_fail_task_does_not_overwrite_terminal_records(
+    backend: "EphemeralQueueBackend", terminal_status: "str", retry: "bool"
+) -> "None":
+    expires_at = datetime.now(UTC) - timedelta(seconds=1) if terminal_status == "expired" else None
+    record = await backend.enqueue("tasks.ephemeral_terminal_fail", max_retries=2, expires_at=expires_at)
+
+    if terminal_status == "completed":
+        await backend.claim_task(record.id)
+        assert await backend.complete_task(record.id, result="ok") is not None
+    elif terminal_status == "failed":
+        await backend.claim_task(record.id)
+        assert await backend.fail_task(record.id, "original error", retry=False) is not None
+    elif terminal_status == "cancelled":
+        assert await backend.cancel_task(record.id) is True
+    else:
+        assert [item.id for item in await backend.expire_overdue()] == [record.id]
+
+    before = await backend.get_task(record.id)
+    assert before is not None
+
+    assert await backend.fail_task(record.id, "late overwrite", retry=retry) is None
+    after = await backend.get_task(record.id)
+    assert after is not None
+    assert after.status == terminal_status
+    assert after.completed_at == before.completed_at
+    assert after.retry_count == before.retry_count
+    assert after.error == before.error

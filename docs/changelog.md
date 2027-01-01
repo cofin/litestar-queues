@@ -46,6 +46,11 @@ Notable changes to Litestar Queues are recorded here. Entries focus on user-visi
 - Merge `{"interruptions": n}` inside the Redis/Valkey Lua script during `interrupt_task`, and keep `reserve_external_dispatch` from silently expiring overdue records without emitting `task.expired`.
 - Track newly created records directly via `QueueTaskService.enqueue_with_created` and `enqueue_many_with_created` in `SQLAlchemyBackend`, and recover all running rows in `QueueTaskService.requeue_stale_running` when `stale_after <= 0`.
 - Reject boolean `max_payload_bytes` on `EventDeliveryConfig`, and narrow optional-dependency import guards to `ModuleNotFoundError` so incompatible installed packages are not misreported as missing.
+- Propagate idle timeout (`False`) from `Worker._wait_for_work` when `control_task` finishes the shared wait before `notification_task`, and return `None` from `Worker._consume_listener_task` on listener errors so failures do not advance idle backoff.
+- Reject terminal records (`completed`, `failed`, `cancelled`, `expired`) in `apply_fail_task` so `InMemoryQueueBackend.fail_task` and `EphemeralQueueBackend.fail_task` cannot overwrite or resurrect finished tasks, and evaluate `scheduled_at` against the explicit `now` timestamp in `apply_claim_task`, `apply_reserve_external_dispatch`, `InMemoryQueueBackend.list_pending`, and `SQLSpecQueueBackend.claim_task_with_expired`.
+- Exclude expired scheduled tasks from `InMemoryQueueBackend.time_until_next_due`.
+- Short-circuit duplicate `SqsExecutionBackend` deliveries for already-terminal tasks (recording the `"terminal"` delivery metric and deleting the receipt without starting heartbeats or emitting `task.claim_lost`), and detach the owned `aiobotocore` client context under `_client_lock` in `SqsExecutionBackend.close` before exiting it.
+- Check `task.cancelled()` before calling `task.exception()` in `_PsycopgNotificationListener.wait` and `SQLSpecQueueBackend._wait_for_event_stream` so concurrent listener cancellation returns `False` instead of raising `CancelledError`.
 
 ## 0.21.0 - 2026-12-28
 

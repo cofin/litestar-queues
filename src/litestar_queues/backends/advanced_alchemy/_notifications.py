@@ -227,7 +227,7 @@ class _PsycopgNotificationListener:
     async def wait(self, timeout: "float | None") -> "bool":
         await self.start()
         task = await self._pending_read.race(self._read_one, timeout)
-        if task is None:
+        if task is None or task.cancelled():
             return False
         if task.exception() is not None:
             await self.close()

@@ -1239,3 +1239,72 @@ async def test_memory_backend_normalizes_naive_datetimes_and_guards_terminal_com
     await event_log.publish_event(QueueEvent(type="task.completed", scope="task", task_id=str(record.id)))
     assert await event_log.cleanup_events(before=naive_future, limit=-1) == 0
     assert await event_log.cleanup_events(before=naive_future, limit=10) == 1
+
+
+@pytest.mark.parametrize("terminal_status", ["completed", "failed", "cancelled", "expired"])
+@pytest.mark.parametrize("retry", [True, False])
+async def test_memory_backend_fail_task_does_not_overwrite_terminal_records(
+    terminal_status: "str", retry: "bool"
+) -> "None":
+    backend = InMemoryQueueBackend()
+    expires_at = datetime.now(UTC) - timedelta(seconds=1) if terminal_status == "expired" else None
+    record = await backend.enqueue("tasks.terminal_fail", max_retries=2, expires_at=expires_at)
+
+    if terminal_status == "completed":
+        await backend.claim_task(record.id)
+        assert await backend.complete_task(record.id, result="ok") is not None
+    elif terminal_status == "failed":
+        await backend.claim_task(record.id)
+        assert await backend.fail_task(record.id, "original error", retry=False) is not None
+    elif terminal_status == "cancelled":
+        assert await backend.cancel_task(record.id) is True
+    else:
+        assert [item.id for item in await backend.expire_overdue()] == [record.id]
+
+    before = await backend.get_task(record.id)
+    assert before is not None
+    original_completed_at = before.completed_at
+    original_retry_count = before.retry_count
+    original_error = before.error
+
+    assert await backend.fail_task(record.id, "late overwrite", retry=retry) is None
+    after = await backend.get_task(record.id)
+    assert after is not None
+    assert after.status == terminal_status
+    assert after.completed_at == original_completed_at
+    assert after.retry_count == original_retry_count
+    assert after.error == original_error
+
+
+async def test_memory_backend_uses_backend_clock_for_due_checks_and_ignores_expired_next_due(
+    monkeypatch: "pytest.MonkeyPatch",
+) -> "None":
+    clock = MutableClock(datetime(2035, 1, 1, tzinfo=UTC))
+    monkeypatch.setattr("litestar_queues.backends.memory.backend._utc_now", clock)
+    backend = InMemoryQueueBackend()
+
+    future_due = clock() + timedelta(seconds=30)
+    expired_scheduled = await backend.enqueue(
+        "tasks.expired_scheduled",
+        scheduled_at=clock() + timedelta(seconds=10),
+        expires_at=clock() - timedelta(seconds=1),
+    )
+    assert expired_scheduled.status == "scheduled"
+    assert await backend.time_until_next_due() is None
+
+    batch = await backend.enqueue_many([
+        TaskRequest("tasks.batch_future", scheduled_at=future_due, execution_backend="cloudrun"),
+        TaskRequest("tasks.batch_claim", scheduled_at=future_due),
+    ])
+    assert [item.status for item in batch] == ["scheduled", "scheduled"]
+    assert await backend.list_pending(limit=10) == []
+    assert await backend.claim_task(batch[1].id) is None
+    assert await backend.reserve_external_dispatch(batch[0].id, "cloudrun", "res-1") is None
+
+    clock.advance(timedelta(seconds=30))
+    pending = await backend.list_pending(limit=10)
+    assert {item.id for item in pending} == {batch[0].id, batch[1].id}
+    assert await backend.reserve_external_dispatch(batch[0].id, "cloudrun", "res-1") is not None
+    claimed = await backend.claim_task(batch[1].id)
+    assert claimed is not None
+    assert claimed.status == "running"

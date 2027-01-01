@@ -190,7 +190,6 @@ class InMemoryQueueBackend(BaseQueueBackend):
             return []
 
         records: "list[QueuedTaskRecord]" = []
-        now = _utc_now()
         async with self._lock:
             with self._heartbeat_thread_lock:
                 for request in requests:
@@ -203,8 +202,6 @@ class InMemoryQueueBackend(BaseQueueBackend):
                                 continue
 
                     record = build_record_from_request(request, now=_utc_now())
-                    if request.scheduled_at is not None and request.scheduled_at > now:
-                        record.status = "scheduled"
                     self._records[record.id] = record
                     if request.key is not None:
                         self._keys[request.key] = record.id
@@ -284,13 +281,14 @@ class InMemoryQueueBackend(BaseQueueBackend):
         """Return due pending or scheduled tasks ordered for execution."""
         if limit <= 0:
             return []
+        now = _utc_now()
         with self._heartbeat_thread_lock:
             due_records = [
                 record
                 for record in self._records.values()
                 if record.status in ACTIVE_STATUSES
-                and record.is_due
-                and not record.is_expired
+                and (record.scheduled_at is None or _ensure_utc_datetime(record.scheduled_at) <= now)
+                and (record.expires_at is None or _ensure_utc_datetime(record.expires_at) > now)
                 and not is_external_dispatch_reservation(record.execution_ref)
                 and (queue is None or record.queue == queue)
                 and (execution_backend is None or record.execution_backend == execution_backend)
@@ -953,6 +951,7 @@ class InMemoryQueueBackend(BaseQueueBackend):
                 if record.status in ACTIVE_STATUSES
                 and record.scheduled_at is not None
                 and record.scheduled_at > now
+                and (record.expires_at is None or record.expires_at > now)
                 and (not queues or record.queue in queues)
             ]
         if not upcoming:

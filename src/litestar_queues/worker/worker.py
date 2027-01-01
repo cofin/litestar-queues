@@ -696,11 +696,14 @@ class Worker:
                 if not task.done():
                     task.cancel()
             await asyncio.gather(*child_tasks, return_exceptions=True)
-        if control_task in done and await self._consume_listener_task(
-            control_task, error_outcome="control_read_failed", backoff_on_error=False
-        ):
-            self._last_cancellation_check_at = -float("inf")
-            await self._maybe_cancel_running()
+        control_outcome: "bool | None" = None
+        if control_task in done:
+            control_outcome = await self._consume_listener_task(
+                control_task, error_outcome="control_read_failed", backoff_on_error=False
+            )
+            if control_outcome:
+                self._last_cancellation_check_at = -float("inf")
+                await self._maybe_cancel_running()
         outcome: "bool | None" = None
         if notification_task in done:
             outcome = await self._consume_listener_task(
@@ -708,6 +711,8 @@ class Worker:
             )
             if outcome:
                 self._wakeup_started_at = time.perf_counter()
+        elif control_outcome is False and stop_task not in done and completion_task not in done:
+            outcome = False
         elapsed = time.perf_counter() - started_at
         self._service.observability_runtime.record_duration(
             "litestar_queues.worker.wait.duration", elapsed, attributes=wait_attributes
@@ -739,8 +744,7 @@ class Worker:
             if backoff_on_error:
                 self._reset_poll_backoff()
                 await self._backoff_after_loop_error()
-                return None
-            return False
+            return None
 
     async def _backoff_after_loop_error(self) -> "None":
         timeout = min(max(self._poll_interval, 0.01), 1.0)

@@ -854,9 +854,10 @@ class SQLSpecQueueBackend(BaseQueueBackend):
                     return None, None
 
                 record = self._record_from_row(row)
+                now = _utc_now()
                 if (
                     record.status not in _DUE_STATUSES
-                    or not record.is_due
+                    or (record.scheduled_at is not None and record.scheduled_at > now)
                     or is_external_dispatch_reservation(record.execution_ref)
                     or (expected_retry_count is not None and record.retry_count != expected_retry_count)
                     or (expected_execution_ref is not None and record.execution_ref != expected_execution_ref)
@@ -864,7 +865,6 @@ class SQLSpecQueueBackend(BaseQueueBackend):
                     await tx.rollback()
                     return None, None
 
-                now = _utc_now()
                 if (
                     expected_execution_ref is None
                     and record.execution_ref is None
@@ -2528,7 +2528,7 @@ class SQLSpecQueueBackend(BaseQueueBackend):
             else:
                 self._event_stream = stream
         task = await pending_read.race(lambda: _next_event(stream), timeout)
-        if task is None:
+        if task is None or task.cancelled():
             return False
         exc = task.exception()
         if exc is not None:

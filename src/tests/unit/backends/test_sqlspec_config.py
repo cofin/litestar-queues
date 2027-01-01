@@ -1,3 +1,4 @@
+import asyncio
 import dataclasses
 import inspect
 from types import SimpleNamespace
@@ -1072,3 +1073,36 @@ def test_config_cycle_handles_property_config() -> None:
 
     wrapped = PropertyWrapper(AiosqliteConfig(connection_config={"database": ":memory:"}))
     assert _adapter_name(wrapped) == "aiosqlite"
+
+
+@pytest.mark.anyio
+async def test_sqlspec_wait_for_wakeups_returns_false_when_pending_read_is_cancelled() -> None:
+    read_started = asyncio.Event()
+
+    class _BlockingEventChannel(_EventChannel):
+        def iter_events(self, channel: str, *, poll_interval: float | None = None) -> Any:
+            del channel, poll_interval
+
+            async def _stream() -> Any:
+                read_started.set()
+                await asyncio.Event().wait()
+                yield SimpleNamespace(event_id="evt-1")
+
+            return _stream()
+
+    sqlspec_config = AiosqliteConfig(connection_config={"database": ":memory:"})
+    backend = SQLSpecQueueBackend(
+        backend_config=SQLSpecBackendConfig(
+            sqlspec_config=sqlspec_config,
+            worker_wakeups=SQLSpecWorkerWakeupConfig(channel=cast("AsyncEventChannel", _BlockingEventChannel())),
+        )
+    )
+
+    await backend.open()
+    try:
+        wait_task = asyncio.create_task(backend.wait_for_wakeups(timeout=5.0))
+        await asyncio.wait_for(read_started.wait(), timeout=1.0)
+        await backend._pending_read.aclose()
+        assert await asyncio.wait_for(wait_task, timeout=1.0) is False
+    finally:
+        await backend.close()

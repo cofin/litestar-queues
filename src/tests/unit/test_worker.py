@@ -3160,3 +3160,53 @@ async def test_worker_drains_task_claimed_after_stop_side_drain_completed() -> "
     assert stored is not None
     assert stored.status == "completed"
     assert stored.result == "finished"
+
+
+@pytest.mark.parametrize(("control_mode", "expected_outcome"), [("timeout", False), ("signal", None), ("error", None)])
+async def test_worker_wait_for_work_handles_control_task_completing_before_wakeup(
+    control_mode: "str", expected_outcome: "bool | None"
+) -> "None":
+    """A control timeout advances adaptive backoff while control signals and errors leave it unchanged."""
+
+    class _ControlFirstBackend(_RecordingTimeoutBackend):
+        __slots__ = ()
+
+        async def wait_for_wakeups(self, timeout: "float | None" = None) -> "bool":
+            self.timeouts.append(timeout)
+            await asyncio.Event().wait()
+            return False
+
+        async def wait_for_worker_control(self, *, worker_id: "str", timeout: "float | None" = None) -> "bool":
+            del worker_id, timeout
+            if control_mode == "signal":
+                return True
+            if control_mode == "error":
+                msg = "control listener boom"
+                raise RuntimeError(msg)
+            return False
+
+    backend = _ControlFirstBackend()
+    async with QueueService(
+        QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory", execution_backend="local"),
+        queue_backend=backend,
+    ) as service:
+        worker = Worker(
+            service,
+            WorkerConfig(
+                poll_interval=0.5,
+                poll_backoff_max=4.0,
+                poll_backoff_multiplier=2.0,
+                poll_jitter=0.0,
+                reconcile_interval=3600.0,
+            ),
+        )
+        outcome = await worker._wait_for_work()
+        assert outcome is expected_outcome
+
+        if control_mode == "timeout":
+            worker_task = asyncio.create_task(worker.start())
+            await _wait_for_timeouts(backend, count=4)
+            await worker.stop()
+            with suppress(asyncio.CancelledError):
+                await asyncio.wait_for(worker_task, timeout=1)
+            assert backend.timeouts[1:4] == [0.5, 1.0, 2.0]

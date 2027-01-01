@@ -1,4 +1,5 @@
 import asyncio
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from uuid import UUID
 
@@ -6,6 +7,7 @@ import pytest
 
 from litestar_queues import QueueConfig, QueueService, WorkerConfig, task
 from litestar_queues.backends import InMemoryQueueBackend
+from litestar_queues.events import EventHistoryConfig, QueueEventsConfig
 from litestar_queues.exceptions import QueueDispatchError
 from litestar_queues.execution.sqs import SqsExecutionBackend, SqsExecutionConfig
 
@@ -15,11 +17,15 @@ pytestmark = pytest.mark.anyio
 class FakeSqsClient:
     def __init__(self) -> "None":
         self.sent: "list[dict[str, Any]]" = []
+        self.deleted: "list[dict[str, Any]]" = []
         self.visibility_changes: "list[dict[str, Any]]" = []
 
     async def send_message(self, **request: "Any") -> "dict[str, str]":
         self.sent.append(request)
         return {"MessageId": "message-1"}
+
+    async def delete_message(self, **request: "Any") -> "None":
+        self.deleted.append(request)
 
     async def change_message_visibility(self, **request: "Any") -> "None":
         self.visibility_changes.append(request)
@@ -273,3 +279,107 @@ async def test_sqs_zero_visibility_timeout_omits_receive_override_and_skips_exte
     assert len(receive_calls) == 1
     assert "VisibilityTimeout" not in receive_calls[0]
     assert visibility_changes == []
+
+
+@pytest.mark.parametrize("terminal_status", ["completed", "failed", "cancelled", "expired"])
+async def test_sqs_consume_message_deletes_terminal_deliveries_without_running_consumer(
+    monkeypatch: "pytest.MonkeyPatch", terminal_status: "str"
+) -> "None":
+    client = FakeSqsClient()
+    outcomes: "list[str]" = []
+    execution_config = SqsExecutionConfig(queue_url="http://sqs.test/queue")
+    config = QueueConfig(
+        queue_backend="memory",
+        execution_backend=execution_config,
+        worker=WorkerConfig(placement="external"),
+        events=QueueEventsConfig(history=EventHistoryConfig()),
+    )
+    queue_backend = InMemoryQueueBackend()
+    backend = SqsExecutionBackend(config, execution_config=execution_config, client=client)
+    monkeypatch.setattr(
+        SqsExecutionBackend, "_record_delivery_metric", lambda _self, _service, outcome: outcomes.append(outcome)
+    )
+
+    async def unexpected_consume_one(*_args: "object", **_kwargs: "object") -> "object":
+        msg = "consume_one must not run for terminal SQS deliveries"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr("litestar_queues.execution.sqs.backend.consume_one", unexpected_consume_one)
+
+    async with QueueService(config, queue_backend=queue_backend, execution_backend=backend) as service:
+        expires_at = datetime.now(UTC) - timedelta(seconds=1) if terminal_status == "expired" else None
+        record = await queue_backend.enqueue("tasks.sqs_terminal", execution_backend="sqs", expires_at=expires_at)
+        if terminal_status == "completed":
+            await queue_backend.claim_task(record.id)
+            await queue_backend.complete_task(record.id, result="done")
+        elif terminal_status == "failed":
+            await queue_backend.claim_task(record.id)
+            await queue_backend.fail_task(record.id, "boom", retry=False)
+        elif terminal_status == "cancelled":
+            await queue_backend.cancel_task(record.id)
+        else:
+            await queue_backend.expire_overdue()
+
+        attempt = f"sqs:0:1:{UUID(int=42)}"
+        message = {
+            "Body": str(record.id),
+            "ReceiptHandle": "receipt-terminal",
+            "MessageAttributes": {"litestar_queues_attempt": {"StringValue": attempt}},
+        }
+        await backend._consume_message(service, message, asyncio.Semaphore(1))
+        event_log = service.get_event_log()
+        assert event_log is not None
+        page = await event_log.query_events()
+
+    assert client.deleted == [{"QueueUrl": execution_config.queue_url, "ReceiptHandle": "receipt-terminal"}]
+    assert outcomes == ["terminal"]
+    assert all(event.event_type != "task.claim_lost" for event in page.items)
+
+
+async def test_close_waits_for_in_flight_client_creation_and_exits_context(monkeypatch: "pytest.MonkeyPatch") -> "None":
+    enter_started = asyncio.Event()
+    release_enter = asyncio.Event()
+    created_contexts: "list[Any]" = []
+
+    class SlowEnterContext:
+        def __init__(self) -> "None":
+            self.exited = False
+            self.client = FakeSqsClient()
+
+        async def __aenter__(self) -> "FakeSqsClient":
+            enter_started.set()
+            await release_enter.wait()
+            return self.client
+
+        async def __aexit__(self, *_args: "object") -> "None":
+            self.exited = True
+
+    class FakeSession:
+        def create_client(self, *_args: "object", **_kwargs: "object") -> "SlowEnterContext":
+            context = SlowEnterContext()
+            created_contexts.append(context)
+            return context
+
+    monkeypatch.setattr(
+        "litestar_queues.execution.base.import_module",
+        lambda name: (
+            type("M", (), {"get_session": FakeSession})
+            if name == "aiobotocore.session"
+            else type("C", (), {"Config": lambda **_kwargs: object()})
+        ),
+    )
+    backend = SqsExecutionBackend(execution_config=SqsExecutionConfig(queue_url="http://sqs.test/queue"))
+
+    getting = asyncio.create_task(backend._get_client())
+    await asyncio.wait_for(enter_started.wait(), timeout=1.0)
+    closing = asyncio.create_task(backend.close())
+    await asyncio.sleep(0)
+    assert not closing.done()
+
+    release_enter.set()
+    await asyncio.wait_for(asyncio.gather(getting, closing), timeout=1.0)
+
+    assert len(created_contexts) == 1
+    assert created_contexts[0].exited is True
+    assert backend._client is None
+    assert backend._client_context is None

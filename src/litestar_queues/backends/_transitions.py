@@ -11,7 +11,7 @@ from litestar_queues.backends.base import (
     stale_requeue_error,
     stale_requeue_priority,
 )
-from litestar_queues.models import QueuedTaskRecord
+from litestar_queues.models import QueuedTaskRecord, _ensure_utc_datetime
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -150,7 +150,7 @@ def apply_claim_task(
     """
     if (
         record.status not in ACTIVE_STATUSES
-        or not record.is_due
+        or (record.scheduled_at is not None and _ensure_utc_datetime(record.scheduled_at) > now)
         or is_external_dispatch_reservation(record.execution_ref)
         or (expected_retry_count is not None and record.retry_count != expected_retry_count)
         or (expected_execution_ref is not None and record.execution_ref != expected_execution_ref)
@@ -202,6 +202,8 @@ def apply_fail_task(
     clear_execution_ref: "bool" = False,
 ) -> "bool":
     """Transition ``record`` to a retryable or terminal failure when fences hold."""
+    if record.is_terminal:
+        return False
     if not _check_fenced_record(
         record,
         expected_retry_count=expected_retry_count,
@@ -326,7 +328,7 @@ def apply_reserve_external_dispatch(
     """
     if (
         record.status not in ACTIVE_STATUSES
-        or not record.is_due
+        or (record.scheduled_at is not None and _ensure_utc_datetime(record.scheduled_at) > now)
         or record.execution_ref is not None
         or (record.expires_at is not None and record.expires_at <= now)
         or (expected_retry_count is not None and record.retry_count != expected_retry_count)

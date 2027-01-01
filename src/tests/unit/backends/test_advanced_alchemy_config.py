@@ -645,3 +645,37 @@ def test_cached_model_subclass_reuses_and_bounds_cache() -> "None":
     assert info.currsize == _MAX_MODEL_SUBCLASS_CACHE
     assert _cached_model_subclass(_Base, first_model, {"model_type": first_model}) is not first_sub
     _build_model_subclass.cache_clear()
+
+
+@pytest.mark.anyio
+async def test_psycopg_listener_wait_returns_false_when_pending_read_is_cancelled() -> "None":
+    read_started = asyncio.Event()
+
+    class _BlockingPsycopgConnection:
+        __slots__ = ("closed",)
+
+        def __init__(self) -> "None":
+            self.closed = False
+
+        async def execute(self, statement: "Any") -> "None":
+            del statement
+
+        async def notifies(
+            self, *, timeout: "float | None" = None, stop_after: "int | None" = None
+        ) -> "AsyncIterator[Any]":
+            del timeout, stop_after
+            read_started.set()
+            await asyncio.Event().wait()
+            yield object()
+
+        async def close(self) -> "None":
+            self.closed = True
+
+    listener = _PsycopgNotificationListener(conninfo="postgresql://ignored/db", channel="lq")
+    listener._connection = _BlockingPsycopgConnection()
+
+    wait_task = asyncio.create_task(listener.wait(timeout=5.0))
+    await asyncio.wait_for(read_started.wait(), timeout=1.0)
+    await listener.close()
+
+    assert await asyncio.wait_for(wait_task, timeout=1.0) is False
