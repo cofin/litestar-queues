@@ -4,7 +4,7 @@
     <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/cofin/litestar-queues/main/docs/assets/banner-inline-light.svg">
     <img alt="Litestar Queues" src="https://raw.githubusercontent.com/cofin/litestar-queues/main/docs/assets/banner-inline-light.svg" width="520">
   </picture>
-  <p><strong>Task queues, workers, schedules, realtime event streams, and storage/execution backends for Litestar.</strong></p>
+  <p><strong>Async task queues, workers, and schedules for <a href="https://litestar.dev/">Litestar</a>.</strong></p>
   <p>
     <a href="https://pypi.org/project/litestar-queues/"><img src="https://img.shields.io/pypi/v/litestar-queues?color=1d4ed8" alt="PyPI"></a>
     <a href="https://pypi.org/project/litestar-queues/"><img src="https://img.shields.io/pypi/pyversions/litestar-queues?color=1d4ed8" alt="Python"></a>
@@ -18,13 +18,14 @@
     <a href="https://cofin.github.io/litestar-queues/backends/">Storage Backends</a> ·
     <a href="https://cofin.github.io/litestar-queues/execution/">Execution &amp; Operations</a> ·
     <a href="https://cofin.github.io/litestar-queues/events/">Events &amp; Streams</a> ·
-    <a href="https://cofin.github.io/litestar-queues/reference/">API Reference</a>
+    <a href="https://cofin.github.io/litestar-queues/reference/">API Reference</a> ·
+    <a href="https://discord.gg/litestar">Discord</a>
   </p>
 </div>
 
 ---
 
-`litestar-queues` decouples **authoritative task storage** (`BaseQueueBackend`) from **execution delivery** (`BaseExecutionBackend`). Persist tasks, retries, uniqueness reservations, and event history in SQLSpec (PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, CockroachDB, Spanner, Oracle, SQL Server), Advanced Alchemy, Redis, or Valkey while dispatching execution across local workers, Google Cloud Tasks, Google Cloud Run Jobs, Pub/Sub, SQS, RabbitMQ, or Kafka using an ID-only wire payload (`{"version": 1, "task_id": "<uuid>"}`).
+`litestar-queues` decouples **authoritative task storage** (`BaseQueueBackend`) from **execution delivery** (`BaseExecutionBackend`), supporting Litestar 2.25+ and Litestar 3. Store tasks, retries, uniqueness reservations, and realtime event history in SQLSpec, Advanced Alchemy, Redis, or Valkey, and dispatch runs through local workers, Google Cloud Tasks, Cloud Run Jobs, Pub/Sub, SQS, RabbitMQ, or Kafka using an ID-only payload (`{"version": 1, "task_id": "<uuid>"}`).
 
 ## Install
 
@@ -32,7 +33,18 @@
 uv add litestar-queues
 ```
 
-Add optional extras for CLI commands, storage, execution, or observability (`cli`, `sqlspec`, `advanced-alchemy`, `redis`, `valkey`, `cloud-tasks`, `cloudrun`, `pubsub`, `sqs`, `rabbitmq`, `kafka`, `otel`, `prometheus`).
+Or with `pip`:
+
+```bash
+pip install litestar-queues
+```
+
+Optional extras:
+
+- **CLI**: `cli`
+- **Storage**: `sqlspec`, `advanced-alchemy`, `redis`, `valkey`
+- **Execution**: `cloud-tasks`, `cloudrun`, `pubsub`, `sqs`, `rabbitmq`, `kafka`
+- **Observability**: `otel`, `prometheus`
 
 ## Quickstart
 
@@ -98,7 +110,7 @@ curl http://127.0.0.1:8000/tasks/<task_id>
 
 | Area | Highlights |
 | :--- | :--- |
-| **Storage Backends** | Zero-config `EphemeralQueueBackend` (WAL SQLite), `InMemoryQueueBackend`, `SQLSpecQueueBackend` (9+ relational databases & third-party adapters), `SQLAlchemyBackend` (Advanced Alchemy), `RedisQueueBackend`, and `ValkeyQueueBackend`. |
+| **Storage Backends** | Zero-config `EphemeralQueueBackend` (WAL SQLite), `InMemoryQueueBackend`, `SQLSpecQueueBackend` (PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, CockroachDB, Spanner, Oracle, and SQL Server), `SQLAlchemyBackend` (Advanced Alchemy), `RedisQueueBackend`, and `ValkeyQueueBackend`. |
 | **Execution & Workers** | `WorkerConfig(placement="server" \| "asgi" \| "external")`, multi-backend routing (`QueueConfig.execution_backends`), Google Cloud Tasks push callbacks (`CloudTasksOIDCGuard`), Cloud Run Jobs, Pub/Sub, SQS, RabbitMQ, and Kafka. |
 | **Tasks & Schedules** | Priority queues, retries with exponential/jittered backoff, argument-identity uniqueness & forever reservations, cooperative & remote cancellation, cron/interval `ScheduleConfig`, and attempt-scoped `TaskDependencyProvider`. |
 | **Events & Observability** | Live SSE & WebSocket event streams (`EventStreamConfig`), durable event history (`EventHistoryConfig`, `QueueEventQuery`, `EventHistoryExtraColumn`), and low-cardinality OpenTelemetry, Prometheus, and SQLCommenter telemetry (`ObservabilityConfig`). |
@@ -110,9 +122,11 @@ curl http://127.0.0.1:8000/tasks/<task_id>
 - [Storage Backends (SQLSpec, Advanced Alchemy, Redis, Valkey)](https://cofin.github.io/litestar-queues/backends/)
 - [Execution Backends, Bounded Maintenance & CLI](https://cofin.github.io/litestar-queues/execution/)
 - [Task Events, Realtime Streams, History & Observability](https://cofin.github.io/litestar-queues/events/)
-- [Architecture & Runnable Examples](https://cofin.github.io/litestar-queues/architecture/)
-- [API & CLI Reference](https://cofin.github.io/litestar-queues/reference/)
+- [Architecture](https://cofin.github.io/litestar-queues/architecture/)
+- [Runnable Examples](https://cofin.github.io/litestar-queues/architecture/examples/)
+- [API and CLI Reference](https://cofin.github.io/litestar-queues/reference/)
+- [Changelog](https://cofin.github.io/litestar-queues/changelog/)
 
-## Contributing & License
+## Contributing and License
 
-Run `make install`, `make test-unit`, `make lint`, and `make docs` before submitting changes; see the [Contributing & Testing guide](https://cofin.github.io/litestar-queues/reference/contributing/) for details. `litestar-queues` supports Python 3.11 through 3.15 and is distributed under the [MIT License](https://github.com/cofin/litestar-queues/blob/main/LICENSE).
+See the [Contributing and Testing guide](https://cofin.github.io/litestar-queues/reference/contributing/) for setup, testing, and documentation guidelines, and the [Security Policy](https://github.com/cofin/litestar-queues/blob/main/.github/SECURITY.md) for private issue reports. `litestar-queues` supports Python 3.11 through 3.15 and is distributed under the [MIT License](https://github.com/cofin/litestar-queues/blob/main/LICENSE).

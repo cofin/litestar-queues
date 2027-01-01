@@ -34,7 +34,7 @@ hide:
 
     ---
 
-    Store authoritative task records in SQLSpec (11 database dialects), Advanced Alchemy (SQLAlchemy 2.0), Redis 8.1+, Valkey 6+, cross-process Ephemeral SQLite, or in-memory storage.
+    Store authoritative task records in SQLSpec (PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, CockroachDB, Spanner, Oracle, and SQL Server), Advanced Alchemy (SQLAlchemy 2.0), Redis, Valkey, cross-process Ephemeral SQLite, or in-memory storage.
 
     [:lucide-arrow-right: Explore Storage Backends](backends/index.md)
 

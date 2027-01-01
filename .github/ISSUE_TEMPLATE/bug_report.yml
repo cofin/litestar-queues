@@ -1,0 +1,35 @@
+name: Bug report
+description: Report unexpected behavior or a regression
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened
+      description: Describe the expected behavior and what happened instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal reproduction
+      description: Share a short snippet, command, or error output that reproduces the issue.
+      render: python
+
+  - type: input
+    id: backend
+    attributes:
+      label: Storage and execution backend
+      placeholder: e.g. SQLSpec (asyncpg) with local workers
+
+  - type: textarea
+    id: versions
+    attributes:
+      label: Environment
+      placeholder: |
+        - litestar-queues:
+        - litestar:
+        - python:
+    validations:
+      required: true

@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Litestar Queues Documentation
+    url: https://cofin.github.io/litestar-queues/
+    about: Guides, backend setup, and API reference.
+  - name: Litestar Discord
+    url: https://discord.gg/litestar
+    about: Ask questions and chat with the Litestar community.
