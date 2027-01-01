@@ -217,6 +217,10 @@ class SQLSpecQueueStore:
             return ()
         return self._companion_index_specs()
 
+    def companion_index_columns(self) -> "Mapping[str, tuple[str, ...]]":
+        """Return optional canonical column-order tuples keyed by companion index name."""
+        return {}
+
     def prepare_schema_sync(self, driver: "Any") -> "None":
         """Prepare dialect capabilities using a synchronous driver prior to DDL inspection."""
 

@@ -158,6 +158,15 @@ class SQLSpecQueueEventLogStore(_CompanionStoreMixin):
             for suffix, cols in definitions
         )
 
+    def companion_index_columns(self) -> "Mapping[str, tuple[str, ...]]":
+        """Return canonical index column-order tuples for Oracle event-history reconciliation."""
+        if not self._manage_schema or self._event_dialect_name() != "oracle":
+            return {}
+        return {
+            self._index_name(suffix): tuple(self._col(col) for col in cols)
+            for suffix, cols in self._event_index_definitions()
+        }
+
     def create_statements(self) -> "list[str]":
         """Return statements that create the event-log table and indexes."""
         if not self._manage_schema:

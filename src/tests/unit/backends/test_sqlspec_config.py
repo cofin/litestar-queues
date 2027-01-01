@@ -12,11 +12,13 @@ pytest.importorskip("sqlspec")
 from litestar import Litestar
 from sqlspec import ReplicaSpec, SQLSpec
 from sqlspec.adapters.aiosqlite import AiosqliteConfig
+from sqlspec.exceptions import MigrationError
 
 from litestar_queues import QueueConfig, QueuePlugin
 from litestar_queues.backends.sqlspec import SQLSpecBackendConfig, SQLSpecQueueBackend, SQLSpecWorkerWakeupConfig
 from litestar_queues.backends.sqlspec import extension as sqlspec_extension
 from litestar_queues.backends.sqlspec import typing as sqlspec_typing
+from litestar_queues.backends.sqlspec.event_log import SQLSpecQueueEventLogStore
 from litestar_queues.backends.sqlspec.event_sink import SQLSpecQueueEventSink
 from litestar_queues.backends.sqlspec.extension import (
     DEFAULT_MAINTENANCE_COORDINATION_MODE,
@@ -27,8 +29,10 @@ from litestar_queues.backends.sqlspec.extension import (
     queue_migration_directory,
     validate_maintenance_coordination,
 )
+from litestar_queues.backends.sqlspec.migrations.reconcile import _missing_companion_indexes, _raise_unresolved_indexes
 from litestar_queues.backends.sqlspec.schema import event_history_table_name_for, validate_positive_finite_float
 from litestar_queues.backends.sqlspec.stores.base import SQLSpecQueueStore, _adapter_name
+from litestar_queues.backends.sqlspec.stores.oracledb import OracledbSyncQueueStore
 from litestar_queues.events import EventHistoryConfig, EventHistoryExtraColumn, QueueEventsConfig
 from litestar_queues.exceptions import QueueConfigurationError
 from litestar_queues.models import QueuedTaskRecord
@@ -391,13 +395,12 @@ def test_an_adopter_events_registration_survives_a_transport_that_needs_no_event
 
 
 @pytest.mark.anyio
-async def test_manage_schema_switching_to_false_leaves_the_applied_revision_alone(tmp_path: "Path") -> None:
+async def test_manage_schema_switching_to_false_leaves_existing_tables_alone(tmp_path: "Path") -> None:
     """Switching an already-migrated database to adopter-owned schema is a no-op.
 
-    SQLSpec's ``auto_sync`` reconciliation does not delete the applied
-    ``ext_litestar_queues_0001`` row when the revision stops being discoverable,
-    and it drops no packaged table: the second ``migrate_up`` simply finds
-    nothing to do.
+    Queue schema reconciliation records no revision row, and disabling
+    ``manage_schema`` keeps the existing tables intact so the second
+    ``migrate_up`` finds nothing to do.
     """
     from litestar_queues.backends.sqlspec.extension import configure_queue_migration_extension
 
@@ -1104,5 +1107,124 @@ async def test_sqlspec_wait_for_wakeups_returns_false_when_pending_read_is_cance
         await asyncio.wait_for(read_started.wait(), timeout=1.0)
         await backend._pending_read.aclose()
         assert await asyncio.wait_for(wait_task, timeout=1.0) is False
+    finally:
+        await backend.close()
+
+
+def test_spanner_skips_queue_migration_registration_but_preserves_settings() -> None:
+    stub = _stub_adapter_config("spanner")
+    stub.extension_config = {
+        QUEUE_EXTENSION_NAME: {"migrations_path": "/old/path", "migration_mode": "reconcile", "queue_table_name": "old"}
+    }
+    added: "list[Any]" = []
+    removed: "list[str]" = []
+
+    def _add(name: "str", path: "Any", settings: "Any", *, migration_mode: "Any" = None) -> "None":
+        added.append((name, path, settings, migration_mode))
+
+    def _remove(name: "str") -> "bool":
+        removed.append(name)
+        return True
+
+    stub.add_extension_migrations = _add
+    stub.remove_extension_migrations = _remove
+
+    configure_queue_migration_extension(cast("Any", stub), queue_table_name="spanner_jobs")
+
+    assert added == []
+    assert removed == [QUEUE_EXTENSION_NAME]
+    saved = stub.extension_config[QUEUE_EXTENSION_NAME]
+    assert saved["queue_table_name"] == "spanner_jobs"
+    assert "migrations_path" not in saved
+    assert "migration_mode" not in saved
+
+    class _CustomSpannerStore(SQLSpecQueueStore):
+        pass
+
+    configure_queue_migration_extension(
+        cast("Any", stub), queue_table_name="spanner_jobs", queue_store_class=_CustomSpannerStore
+    )
+    assert len(added) == 1
+    assert added[0][0] == QUEUE_EXTENSION_NAME
+    assert added[0][3] == "reconcile"
+
+
+def test_oracle_reconcile_accepts_equivalent_index_by_column_order() -> None:
+    oracle_cfg = _stub_adapter_config("oracledb")
+    oracle_cfg.statement_config = SimpleNamespace(dialect="oracle")
+    queue_store = OracledbSyncQueueStore(cast("Any", oracle_cfg), table_name="custom_q")
+    target = cast("Any", SimpleNamespace(table_name="custom_q", schema="APP"))
+    companions = queue_store.companion_indexes()
+    index_columns = queue_store.companion_index_columns()
+    first_name = companions[0][0]
+    first_cols = index_columns[first_name]
+    existing_rows = [
+        {
+            "SCHEMA_NAME": "APP",
+            "TABLE_NAME": "CUSTOM_Q",
+            "INDEX_NAME": "LEGACY_CUSTOM_IDX",
+            "COLUMNS": ",".join(col.upper() for col in first_cols),
+        }
+    ]
+    missing = _missing_companion_indexes(companions, existing_rows, target, index_columns)
+    assert first_name not in {name for name, _ddl in missing}
+    assert len(missing) == len(companions) - 1
+
+    wrong_order_rows = [{**existing_rows[0], "COLUMNS": ",".join(col.upper() for col in reversed(first_cols))}]
+    assert len(_missing_companion_indexes(companions, wrong_order_rows, target, index_columns)) == len(companions)
+
+    wrong_table_rows = [{**existing_rows[0], "TABLE_NAME": "OTHER_TABLE"}]
+    assert len(_missing_companion_indexes(companions, wrong_table_rows, target, index_columns)) == len(companions)
+
+    with pytest.raises(MigrationError, match=companions[1][0]):
+        _raise_unresolved_indexes(missing, existing_rows, target, index_columns)
+
+    event_store = SQLSpecQueueEventLogStore(cast("Any", oracle_cfg), table_name="custom_ev")
+    event_companions = event_store.companion_indexes()
+    event_columns = event_store.companion_index_columns()
+    event_target = cast("Any", SimpleNamespace(table_name="custom_ev", schema="APP"))
+    event_rows = [
+        {
+            "SCHEMA_NAME": "APP",
+            "TABLE_NAME": "CUSTOM_EV",
+            "INDEX_NAME": "LEGACY_EV_IDX",
+            "COLUMNS": ",".join(col.upper() for col in event_columns[event_companions[0][0]]),
+        }
+    ]
+    event_missing = _missing_companion_indexes(event_companions, event_rows, event_target, event_columns)
+    assert event_companions[0][0] not in {name for name, _ddl in event_missing}
+
+    sqlite_cfg = _stub_adapter_config("aiosqlite")
+    sqlite_cfg.statement_config = SimpleNamespace(dialect="sqlite")
+    sqlite_event_store = SQLSpecQueueEventLogStore(cast("Any", sqlite_cfg), table_name="custom_ev")
+    assert sqlite_event_store.companion_index_columns() == {}
+
+
+@pytest.mark.anyio
+async def test_complete_task_without_returning_unfenced_skips_terminal_without_claim_lost(
+    monkeypatch: "pytest.MonkeyPatch",
+) -> None:
+    sqlspec_config = AiosqliteConfig(connection_config={"database": ":memory:"})
+    backend = SQLSpecQueueBackend(backend_config=SQLSpecBackendConfig(sqlspec_config=sqlspec_config))
+    metrics: "list[str]" = []
+    monkeypatch.setattr(SQLSpecQueueBackend, "_increment_queue_metric", lambda _self, name: metrics.append(name))
+    monkeypatch.setattr(type(sqlspec_config), "supports_reliable_rowcount", False)
+    await backend.open()
+    try:
+        await backend.create_schema()
+        store = backend._get_store()
+        monkeypatch.setattr(type(store), "supports_dml_returning", False)
+        record = await backend.enqueue("tasks.unfenced_complete")
+        completed = await backend.complete_task(record.id, result={"ok": True})
+        assert completed is not None
+        assert completed.status == "completed"
+        metrics.clear()
+
+        second = await backend.complete_task(record.id, result={"overwrite": True})
+        assert second is None
+        assert "claim_lost" not in metrics
+        stored = await backend.get_task(record.id)
+        assert stored is not None
+        assert stored.result == {"ok": True}
     finally:
         await backend.close()

@@ -204,6 +204,8 @@ def apply_fail_task(
     """Transition ``record`` to a retryable or terminal failure when fences hold."""
     if record.is_terminal:
         return False
+    if expected_status == "running" and record.status != "running":
+        return False
     if not _check_fenced_record(
         record,
         expected_retry_count=expected_retry_count,

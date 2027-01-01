@@ -5,13 +5,14 @@ from typing import Any, get_args, get_origin
 
 import litestar
 import pytest
-from litestar import Litestar
+from litestar import Litestar, get
 from litestar.config.app import AppConfig
 from litestar.datastructures import State
 from litestar.plugins import CLIPlugin, InitPlugin
 from litestar.testing import AsyncTestClient
 
 from litestar_queues import QueueConfig, QueuePlugin, QueueService, WorkerConfig
+from litestar_queues._compat import get_litestar_di_symbols
 from litestar_queues.events import NoopQueueEventSink, QueueEventProducer, QueueEventPublisher
 
 pytestmark = pytest.mark.anyio
@@ -344,10 +345,6 @@ def test_litestar_v3_di_preserves_user_overrides_suppresses_multi_plugin_types_a
 
 async def test_real_litestar_v3_di_injects_named_and_typed_queue_dependencies() -> "None":
     """Exercise real Litestar 3 Provider resolution when Litestar 3 DI is installed."""
-    from litestar import get
-
-    from litestar_queues._compat import get_litestar_di_symbols
-
     di_symbols = get_litestar_di_symbols()
     if di_symbols.provider is None or di_symbols.named_dependency is None or di_symbols.type_dependency is None:
         pytest.skip("Litestar 3 Provider DI is not installed")
@@ -375,10 +372,6 @@ async def test_real_litestar_v3_di_injects_named_and_typed_queue_dependencies() 
 
 async def test_real_litestar_v3_named_override_and_no_app_scope_do_not_break_unrelated_routes() -> "None":
     """Overriding queue_service or omitting the app scope keeps unrelated routes working in Litestar 3."""
-    from litestar import get
-
-    from litestar_queues._compat import get_litestar_di_symbols
-
     di_symbols = get_litestar_di_symbols()
     if di_symbols.provider is None or di_symbols.provide is None:
         pytest.skip("Litestar 3 Provider DI is not installed")

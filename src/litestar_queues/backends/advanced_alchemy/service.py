@@ -343,7 +343,7 @@ class QueueEventLogService(SQLAlchemyAsyncRepositoryService[Any]):
         if limit is not None and limit <= 0:
             return 0
         model_type = self.model_type
-        criteria = [model_type.occurred_at < before]
+        criteria = [model_type.occurred_at < _ensure_utc_datetime(before)]
 
         if match:
             criteria.extend(self._criteria(match))
@@ -1764,7 +1764,7 @@ class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
             model_type.completed_at.is_not(None),
         ]
         if since is not None:
-            criteria.append(model_type.completed_at >= since)
+            criteria.append(model_type.completed_at >= _ensure_utc_datetime(since))
         statement = select(model_type).where(and_(*criteria)).order_by(desc(model_type.completed_at)).limit(limit)
         models = await self.get_many(statement=statement)
         return [self.record_from_model(model) for model in models]
@@ -1777,7 +1777,7 @@ class QueueTaskService(SQLAlchemyAsyncRepositoryService[Any]):
         terminal_criteria = (
             model_type.status.in_(_TERMINAL_STATUSES),
             model_type.completed_at.is_not(None),
-            model_type.completed_at < before,
+            model_type.completed_at < _ensure_utc_datetime(before),
         )
         if limit is None:
             result = await self.repository.session.execute(delete(model_type).where(*terminal_criteria))

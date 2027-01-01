@@ -20,7 +20,7 @@ from litestar_queues.backends.sqlspec.schema import (
     validate_positive_finite_float,
     validate_table_name,
 )
-from litestar_queues.backends.sqlspec.stores.base import SQLSpecQueueStore, _validate_queue_store_class
+from litestar_queues.backends.sqlspec.stores.base import SQLSpecQueueStore, _adapter_name, _validate_queue_store_class
 from litestar_queues.events import validate_event_history_extra_columns
 
 if TYPE_CHECKING:
@@ -115,6 +115,9 @@ def configure_queue_migration_extension(
     extension settings, no migration directory, and no reconciler for SQLSpec
     to discover or apply. A registration written by an earlier call on the same
     config is removed, so the postcondition holds regardless of call order.
+    For Spanner without an explicit ``queue_store_class``, settings are
+    preserved without registering a reconciler and tables are created by
+    ``create_schema()``.
     """
     validated_coordination = validate_maintenance_coordination(maintenance_coordination)
     if validated_coordination == "advisory_lock":
@@ -136,6 +139,18 @@ def configure_queue_migration_extension(
         native_uuid_id=native_uuid_id,
         queue_store_class=queue_store_class,
     )
+    if (
+        _adapter_name(sqlspec_config) == "spanner"
+        and queue_store_class is None
+        and getattr(sqlspec_config, "queue_store_class", None) is None
+    ):
+        queue_settings.pop("migrations_path", None)
+        queue_settings.pop("migration_mode", None)
+        sqlspec_config.remove_extension_migrations(QUEUE_EXTENSION_NAME)
+        extension_config = dict(sqlspec_config.extension_config or {})
+        extension_config[QUEUE_EXTENSION_NAME] = queue_settings
+        sqlspec_config.extension_config = extension_config
+        return
     sqlspec_config.add_extension_migrations(
         QUEUE_EXTENSION_NAME, queue_migration_directory(), queue_settings, migration_mode="reconcile"
     )

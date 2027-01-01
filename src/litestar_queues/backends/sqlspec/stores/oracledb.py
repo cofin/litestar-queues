@@ -105,47 +105,38 @@ class _OracledbQueueStore(SQLSpecQueueStore):
         storage_type = self._configured_json_storage()
         return _create_table_block(self, storage_type, bool(getattr(self, "_in_memory", False)))
 
+    def _index_definitions(self) -> "tuple[tuple[str, tuple[str, ...]], ...]":
+        return (
+            (
+                "pending",
+                tuple(
+                    self._col(c)
+                    for c in ("status", "queue", "execution_backend", "scheduled_at", "priority", "created_at")
+                ),
+            ),
+            ("heartbeat", (self._col("status"), self._col("heartbeat_at"))),
+            (
+                "dispatch_repair",
+                tuple(self._col(c) for c in ("execution_backend", "status", "dispatch_checked_at", "created_at", "id")),
+            ),
+            ("created", (self._col("created_at"), self._col("id"))),
+            ("list", tuple(self._col(c) for c in ("status", "queue", "created_at", "id"))),
+        )
+
     def companion_indexes(self) -> "tuple[tuple[str, str], ...]":
         """Return 30-char-capped Oracle index ``(index_name, plsql_block)`` tuples."""
         if not self._manage_schema:
             return ()
-        return (
-            (
-                self._index_name("pending"),
-                _create_index_block(
-                    self,
-                    "pending",
-                    (
-                        f"{self._col('status')}, {self._col('queue')}, {self._col('execution_backend')}, "
-                        f"{self._col('scheduled_at')}, {self._col('priority')}, {self._col('created_at')}"
-                    ),
-                ),
-            ),
-            (
-                self._index_name("heartbeat"),
-                _create_index_block(self, "heartbeat", f"{self._col('status')}, {self._col('heartbeat_at')}"),
-            ),
-            (
-                self._index_name("dispatch_repair"),
-                _create_index_block(
-                    self,
-                    "dispatch_repair",
-                    ", ".join(
-                        self._col(c) for c in ("execution_backend", "status", "dispatch_checked_at", "created_at", "id")
-                    ),
-                ),
-            ),
-            (
-                self._index_name("created"),
-                _create_index_block(self, "created", f"{self._col('created_at')}, {self._col('id')}"),
-            ),
-            (
-                self._index_name("list"),
-                _create_index_block(
-                    self, "list", ", ".join(self._col(c) for c in ("status", "queue", "created_at", "id"))
-                ),
-            ),
+        return tuple(
+            (self._index_name(suffix), _create_index_block(self, suffix, ", ".join(columns)))
+            for suffix, columns in self._index_definitions()
         )
+
+    def companion_index_columns(self) -> "Mapping[str, tuple[str, ...]]":
+        """Return canonical Oracle index column-order tuples keyed by index name."""
+        if not self._manage_schema:
+            return {}
+        return {self._index_name(suffix): columns for suffix, columns in self._index_definitions()}
 
     def create_statements(self) -> "list[str]":
         """Return statements that create Oracle queue artifacts."""

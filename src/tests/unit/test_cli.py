@@ -764,6 +764,7 @@ def _seed_cli_list_app() -> "tuple[Litestar, dict[str, UUID]]":
             await backend.complete_task(res_b.id, result="ok")
             await anyio.sleep(0.002)
             res_c = await service.enqueue(cli_c, key="k3")
+            await backend.claim_task(res_c.id)
             await backend.fail_task(res_c.id, "boom", retry=False)
             await anyio.sleep(0.002)
             res_d = await service.enqueue(cli_d, key="k4")

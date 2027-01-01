@@ -1223,16 +1223,18 @@ class SQLSpecQueueBackend(BaseQueueBackend):
         fenced = expected_retry_count is not None or expected_execution_ref is not None
         with self._observe_queue_operation("complete", task_id=str(task_id)):
             async with self._session() as driver, _transaction(driver):
-                if not supports_reliable_rowcount and fenced:
+                if not supports_reliable_rowcount:
                     before_row = await self._select_task(driver, task_id)
                     before = self._record_from_row(before_row) if before_row is not None else None
                     if (
                         before is None
-                        or before.status != "running"
+                        or (fenced and before.status != "running")
+                        or (not fenced and before.is_terminal)
                         or (expected_retry_count is not None and before.retry_count != expected_retry_count)
                         or (expected_execution_ref is not None and before.execution_ref != expected_execution_ref)
                     ):
-                        self._increment_queue_metric("claim_lost")
+                        if fenced:
+                            self._increment_queue_metric("claim_lost")
                         return None
                 updated = await driver.execute(
                     store.complete_task(
