@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 __all__ = ("KafkaExecutionBackend",)
 
 ATTEMPT_HEADER = ATTEMPT_METADATA_KEY
+_REDELIVERY_BACKOFF_SECONDS = 1.0
 
 
 class KafkaExecutionBackend(BaseConsumerExecutionBackend):
@@ -204,10 +205,12 @@ class KafkaExecutionBackend(BaseConsumerExecutionBackend):
     ) -> "None":
         """Process one partition in order and commit only its contiguous durable prefix."""
         for message in messages:
-            assignment = getattr(consumer, "assignment", None)
-            if assignment is not None and partition not in assignment():
+            if not _is_assigned(consumer, partition):
                 return
             if not await self._consume_message(service, message):
+                if _is_assigned(consumer, partition):
+                    consumer.seek(partition, message.offset)
+                    await asyncio.sleep(_REDELIVERY_BACKOFF_SECONDS)
                 return
             try:
                 await consumer.commit({partition: message.offset + 1})
@@ -215,6 +218,8 @@ class KafkaExecutionBackend(BaseConsumerExecutionBackend):
                 raise
             except Exception:
                 self._logger.warning("Kafka offset commit failed", exc_info=True)
+                if _is_assigned(consumer, partition):
+                    consumer.seek(partition, message.offset + 1)
                 return
 
     async def _consume_message(self, service: "QueueService", message: "Any") -> "bool":
@@ -248,15 +253,22 @@ class KafkaExecutionBackend(BaseConsumerExecutionBackend):
             self._owns_consumer = False
             if consumer is not None:
                 closers.append(consumer.stop)
-        if self._owns_producer:
-            producer = self._producer
-            self._producer = None
-            self._owns_producer = False
-            if producer is not None:
-                closers.append(producer.stop)
+        producer: "KafkaProducer | None" = None
+        async with self._producer_lock:
+            if self._owns_producer:
+                producer = self._producer
+                self._producer = None
+                self._owns_producer = False
+        if producer is not None:
+            closers.append(producer.stop)
         self._inflight.clear()
         self._listener = None
         await _close_resources(closers)
+
+
+def _is_assigned(consumer: "KafkaConsumer", partition: "Any") -> "bool":
+    assignment = getattr(consumer, "assignment", None)
+    return assignment is None or partition in assignment()
 
 
 def _create_rebalance_listener(on_revoked: "Callable[[set[Any]], Awaitable[None]]") -> "Any":

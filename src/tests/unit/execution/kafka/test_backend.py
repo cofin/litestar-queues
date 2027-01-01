@@ -45,6 +45,7 @@ class FakeConsumer:
     def __init__(self, messages: "list[Any]") -> "None":
         self.messages = messages
         self.commits: "list[dict[Any, int]]" = []
+        self.seeks: "list[tuple[Any, int]]" = []
         self.started = False
         self.stopped = False
         self.committed = asyncio.Event()
@@ -59,6 +60,9 @@ class FakeConsumer:
 
     def assignment(self) -> "set[Any]":
         return self.assigned
+
+    def seek(self, partition: "Any", offset: "int") -> "None":
+        self.seeks.append((partition, offset))
 
     async def start(self) -> "None":
         self.started = True
@@ -338,24 +342,34 @@ async def test_repair_rotates_stale_attempt_and_republishes() -> "None":
 async def test_partition_commits_only_contiguous_prefix_and_stops_after_commit_failure(
     monkeypatch: "pytest.MonkeyPatch",
 ) -> "None":
+    monkeypatch.setattr("litestar_queues.execution.kafka.backend._REDELIVERY_BACKOFF_SECONDS", 0)
     partition = TopicPartition("tasks", 0)
     messages = [SimpleNamespace(offset=value) for value in range(3)]
     consumer = FakeConsumer([])
     consumer.assigned.add(partition)
     outcomes = iter([True, False, True])
+    seen: "list[int]" = []
 
-    async def consume(_self: "object", *_args: "object") -> "bool":
+    async def consume(_self: "object", _service: "object", message: "Any") -> "bool":
+        seen.append(message.offset)
         return next(outcomes)
 
     backend = KafkaExecutionBackend(execution_config=KafkaExecutionConfig(bootstrap_servers="localhost:9092"))
     monkeypatch.setattr(KafkaExecutionBackend, "_consume_message", consume)
     await backend._consume_partition(cast("Any", object()), consumer, partition, messages)
+    assert seen == [0, 1]
     assert consumer.commits == [{partition: 1}]
+    assert consumer.seeks == [(partition, 1)]
 
     consumer.commits.clear()
+    consumer.seeks.clear()
+    seen.clear()
+    outcomes = iter([True, True])
     consumer.commit_error = RuntimeError()
-    await backend._consume_partition(cast("Any", object()), consumer, partition, messages[:1])
+    await backend._consume_partition(cast("Any", object()), consumer, partition, messages[:2])
+    assert seen == [0]
     assert consumer.commits == []
+    assert consumer.seeks == [(partition, 1)]
 
 
 async def test_multiple_partitions_commit_each_ordered_offset(monkeypatch: "pytest.MonkeyPatch") -> "None":
@@ -751,3 +765,59 @@ async def test_run_consumer_resets_state_when_finally_stop_fails(monkeypatch: "p
     assert backend._consumer is None
     assert backend._owns_consumer is False
     assert backend._listener is None
+
+
+@pytest.mark.parametrize("failure_mode", ["consume", "commit"])
+async def test_partition_skips_seek_when_revoked_mid_message(
+    monkeypatch: "pytest.MonkeyPatch", failure_mode: "str"
+) -> "None":
+    monkeypatch.setattr("litestar_queues.execution.kafka.backend._REDELIVERY_BACKOFF_SECONDS", 60.0)
+    partition = TopicPartition("tasks", 0)
+    consumer = FakeConsumer([])
+    consumer.assigned.add(partition)
+    if failure_mode == "commit":
+        consumer.commit_error = RuntimeError("commit")
+
+    async def consume(_self: "object", *_args: "object") -> "bool":
+        consumer.assigned.clear()
+        return failure_mode != "consume"
+
+    monkeypatch.setattr(KafkaExecutionBackend, "_consume_message", consume)
+    backend = KafkaExecutionBackend(execution_config=KafkaExecutionConfig(bootstrap_servers="localhost:9092"))
+    await asyncio.wait_for(
+        backend._consume_partition(cast("Any", object()), consumer, partition, [SimpleNamespace(offset=5)]), timeout=1.0
+    )
+    assert consumer.seeks == []
+
+
+async def test_close_racing_producer_start_stops_producer_and_clears_state(monkeypatch: "pytest.MonkeyPatch") -> "None":
+    starting = asyncio.Event()
+    release_start = asyncio.Event()
+    stopped = False
+
+    class _SlowStartProducer(FakeProducer):
+        async def start(self) -> "None":
+            starting.set()
+            await release_start.wait()
+
+        async def stop(self) -> "None":
+            nonlocal stopped
+            stopped = True
+
+    producer = _SlowStartProducer()
+    monkeypatch.setattr(
+        "litestar_queues.execution.kafka.backend._aiokafka",
+        lambda: SimpleNamespace(AIOKafkaProducer=lambda **_options: producer),
+    )
+    backend = KafkaExecutionBackend(execution_config=KafkaExecutionConfig(bootstrap_servers="localhost:9092"))
+
+    start_task = asyncio.create_task(backend._get_producer())
+    await starting.wait()
+    close_task = asyncio.create_task(backend.close())
+    await asyncio.sleep(0)
+    release_start.set()
+    await asyncio.gather(start_task, close_task)
+
+    assert stopped is True
+    assert backend._producer is None
+    assert backend._owns_producer is False

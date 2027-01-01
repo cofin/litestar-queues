@@ -313,6 +313,13 @@ def test_litestar_v3_di_preserves_user_overrides_suppresses_multi_plugin_types_a
     assert override_config.signature_namespace["QueueService"] is custom_namespace_override
     assert override_config.signature_namespace["QueueEventProducer"] is QueueEventProducer
 
+    named_only_plugin = QueuePlugin(QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory"))
+    named_only_config = AppConfig(plugins=[named_only_plugin], dependencies={"queue_service": custom_named_override})
+    named_only_plugin.on_app_init(named_only_config)
+    named_only_deps: "dict[Any, Any]" = named_only_config.dependencies
+    assert named_only_deps[QueueService].scope == "handler"
+    assert named_only_deps[QueueEventProducer].scope == "app"
+
     no_app_plugin = QueuePlugin(QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory"))
     no_app_config = AppConfig(plugins=[no_app_plugin])
     setattr(no_app_config, "dependency_scopes", ("outer", "request", "handler"))
