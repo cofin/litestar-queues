@@ -135,11 +135,22 @@ async def _run_shielded_cleanup(
     else:
         cancelled_exc, timed_out = await _await_task_shielded(task, deadline=deadline)
 
-    if task.done() and not task.cancelled():
-        if timed_out:
+    if timed_out:
+        logger.warning("Timed out waiting %.2fs for shielded stream cleanup", timeout)
+        if task.done() and not task.cancelled():
             task.exception()
-        else:
-            task.result()
+        if cancelled_exc is not None:
+            raise cancelled_exc
+        return
+    if task.done() and not task.cancelled():
+        if cancelled_exc is not None:
+            exc = task.exception()
+            if exc is not None:
+                logger.warning(
+                    "Shielded stream cleanup failed during cancellation", exc_info=(type(exc), exc, exc.__traceback__)
+                )
+            raise cancelled_exc
+        task.result()
     if cancelled_exc is not None:
         raise cancelled_exc
 
@@ -168,6 +179,20 @@ def _resolve_channels_backend(socket: "Any", *, config: "QueueConfig | None" = N
     return None
 
 
+async def _drain_subscriber(subscriber: "Any") -> "None":
+    with contextlib.suppress(asyncio.CancelledError, Exception):
+        async for _ in subscriber.iter_events():
+            pass
+
+
+async def _close_subscription(subscription: "Any", subscriber: "Any") -> "None":
+    drain_task = asyncio.create_task(_drain_subscriber(subscriber))
+    try:
+        await subscription.__aexit__(None, None, None)
+    finally:
+        await _cancel_tasks((drain_task,))
+
+
 @contextlib.asynccontextmanager
 async def _event_stream(
     backend: "ChannelsLike", channels: "Sequence[str]", *, history: "int"
@@ -179,7 +204,7 @@ async def _event_stream(
         try:
             yield subscriber.iter_events()
         finally:
-            await _run_shielded_cleanup(subscription.__aexit__(None, None, None))
+            await _run_shielded_cleanup(_close_subscription(subscription, subscriber))
         return
 
     if not hasattr(backend, "subscribe") or not hasattr(backend, "stream_events"):
@@ -295,8 +320,13 @@ async def _stream_queue_events_ws(
             heartbeat_task = asyncio.create_task(
                 _pump_heartbeat(socket, send_lock, heartbeat_interval, stop, stream_metrics=stream_metrics, scope=scope)
             )
+            disconnect_task = asyncio.create_task(_wait_for_disconnect(socket))
             rolled_over = await _wait_for_stream_tasks(
-                event_task, heartbeat_task, stop, max_stream_duration=max_stream_duration
+                event_task,
+                heartbeat_task,
+                stop,
+                disconnect_task=disconnect_task,
+                max_stream_duration=max_stream_duration,
             )
         if rolled_over:
             with contextlib.suppress(OSError, RuntimeError):
@@ -306,14 +336,31 @@ async def _stream_queue_events_ws(
             stream_metrics.on_disconnect(scope, time.perf_counter() - started_at)
 
 
+async def _wait_for_disconnect(socket: Any) -> "None":
+    while True:
+        try:
+            message = await socket.receive()
+        except (OSError, RuntimeError):
+            return
+        except Exception as exc:
+            if exc.__class__.__name__ == "WebSocketDisconnect":
+                return
+            raise
+        if isinstance(message, dict) and message.get("type") == "websocket.disconnect":
+            return
+
+
 async def _wait_for_stream_tasks(
     event_task: "asyncio.Task[None]",
     heartbeat_task: "asyncio.Task[None]",
     stop: "asyncio.Event",
     *,
+    disconnect_task: "asyncio.Task[None] | None" = None,
     max_stream_duration: "float | None" = None,
 ) -> "bool":
-    tasks = {event_task, heartbeat_task}
+    tasks: "set[asyncio.Task[None]]" = {event_task, heartbeat_task}
+    if disconnect_task is not None:
+        tasks.add(disconnect_task)
     rolled_over = False
     try:
         done, _pending = await asyncio.wait(tasks, timeout=max_stream_duration, return_when=asyncio.FIRST_COMPLETED)

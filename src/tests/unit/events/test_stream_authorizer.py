@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
 
@@ -51,6 +52,10 @@ class _RecordingSocket:
 
     async def send_json(self, data: dict[str, object]) -> None:
         self.sent_json.append(data)
+
+    async def receive(self) -> dict[str, object]:
+        await asyncio.Event().wait()
+        return {"type": "websocket.disconnect"}
 
 
 async def test_channel_authorizer_receives_scope_and_key_before_accept() -> None:

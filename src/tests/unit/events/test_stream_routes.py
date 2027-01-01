@@ -479,3 +479,7 @@ class _RecordingSocket:
         self.sent_json.append(data)
         msg = "stop after first event"
         raise RuntimeError(msg)
+
+    async def receive(self) -> "dict[str, object]":
+        await asyncio.Event().wait()
+        return {"type": "websocket.disconnect"}
