@@ -36,9 +36,11 @@ class ValkeyQueueBackend(RedisQueueBackend):
     def _create_client(self, url: "str") -> "ClientLike":
         try:
             from valkey import asyncio as valkey_asyncio
-        except ImportError as exc:
-            package = "valkey"
-            raise MissingDependencyError(package, package) from exc
+        except ModuleNotFoundError as exc:
+            if exc.name == "valkey" or (exc.name is not None and exc.name.startswith("valkey.")):
+                package = "valkey"
+                raise MissingDependencyError(package, package) from exc
+            raise
 
         from_url = cast("Any", valkey_asyncio.from_url)
         return cast("ClientLike", from_url(url, decode_responses=True))

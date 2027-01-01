@@ -32,10 +32,12 @@ from litestar_queues.task import get_task_registry, load_task_modules
 
 try:
     import click
-except ImportError as exc:
-    _CLICK_PACKAGE = "click"
-    _CLI_EXTRA = "cli"
-    raise MissingDependencyError(_CLICK_PACKAGE, _CLI_EXTRA) from exc
+except ModuleNotFoundError as exc:
+    if exc.name == "click" or (exc.name is not None and exc.name.startswith("click.")):
+        _CLICK_PACKAGE = "click"
+        _CLI_EXTRA = "cli"
+        raise MissingDependencyError(_CLICK_PACKAGE, _CLI_EXTRA) from exc
+    raise
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Sequence
@@ -216,6 +218,7 @@ async def _run_consumer(
 
     watchdog = ShutdownWatchdog(plugin.config.worker.hard_exit_timeout)
     stop = _CLIStopCoordinator(watchdog=watchdog)
+    restore_signals: "Callable[[], None] | None" = None
     try:
         async with plugin.open_worker_service(app) as service, service:
             consumer = service.get_execution_backend(backend)
@@ -230,7 +233,6 @@ async def _run_consumer(
             try:
                 await task
             finally:
-                restore_signals()
                 if not task.done():
                     task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
@@ -238,6 +240,8 @@ async def _run_consumer(
     except asyncio.CancelledError:
         return 2 if stop.stop_count > 1 else 0
     finally:
+        if restore_signals is not None:
+            restore_signals()
         watchdog.disarm()
     return 0
 

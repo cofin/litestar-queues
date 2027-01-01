@@ -695,12 +695,21 @@ for key in list(sys.modules):
 try:
     import litestar_queues._cli
 except MissingDependencyError as exc:
-    assert "cli" in str(exc), str(exc)
+    assert "litestar-queues[cli]" in str(exc), str(exc)
 else:
     raise SystemExit("Expected MissingDependencyError")
 """
     result = subprocess.run([sys.executable, "-c", script], check=False, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr or result.stdout
+
+
+@pytest.mark.parametrize(("package", "extra"), [("redis", "redis"), ("click", "cli")])
+def test_missing_dependency_error_names_package_and_extra(package: "str", extra: "str") -> "None":
+    from litestar_queues.exceptions import MissingDependencyError
+
+    message = str(MissingDependencyError(package, extra))
+    assert f"litestar-queues[{extra}]" in message
+    assert f"install {package!r} separately" in message
 
 
 @pytest.mark.parametrize(

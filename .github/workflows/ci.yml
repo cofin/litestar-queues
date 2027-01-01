@@ -137,7 +137,7 @@ jobs:
           try:
               import litestar_queues._cli
           except MissingDependencyError as exc:
-              assert "cli" in str(exc), str(exc)
+              assert "litestar-queues[cli]" in str(exc), str(exc)
           else:
               raise AssertionError("Expected MissingDependencyError when click is absent")
           PY

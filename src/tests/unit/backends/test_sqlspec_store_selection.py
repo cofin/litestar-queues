@@ -2174,3 +2174,15 @@ def test_oracle_create_index_block_ignores_ora_01408() -> "None":
 
     oracle_store = create_queue_store(_fake_config("oracledb", is_async=True, dialect="oracle"))
     assert "-1408" in _create_index_block(oracle_store, "pending", "status, scheduled_at")
+
+
+def test_events_queue_store_reraises_unrelated_missing_dependency(monkeypatch: "pytest.MonkeyPatch") -> "None":
+    def _fail_import(name: "str") -> "Any":
+        del name
+        msg = "No module named 'missing_transitive_dep'"
+        raise ModuleNotFoundError(msg, name="missing_transitive_dep")
+
+    monkeypatch.setattr("litestar_queues.backends.sqlspec.backend._sqlspec_resolve_extension_store_class", None)
+    monkeypatch.setattr("litestar_queues.backends.sqlspec.backend.import_module", _fail_import)
+    with pytest.raises(ModuleNotFoundError, match="missing_transitive_dep"):
+        _events_queue_store(_fake_config("asyncpg", is_async=True, dialect="postgres"))

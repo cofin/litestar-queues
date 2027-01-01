@@ -4171,9 +4171,15 @@ def _events_queue_store(sqlspec_config: "SQLSpecStoreConfig") -> "Any":
 
     try:
         store_module = import_module(f"sqlspec.adapters.{adapter_name}.events.store")
-    except ImportError as exc:
-        msg = f"SQLSpec config {target_cls.__name__!r} has no supported native events queue store."
-        raise QueueConfigurationError(msg) from exc
+    except ModuleNotFoundError as exc:
+        if exc.name in {
+            f"sqlspec.adapters.{adapter_name}.events.store",
+            f"sqlspec.adapters.{adapter_name}.events",
+            f"sqlspec.adapters.{adapter_name}",
+        }:
+            msg = f"SQLSpec config {target_cls.__name__!r} has no supported native events queue store."
+            raise QueueConfigurationError(msg) from exc
+        raise
 
     store_class = _match_store_class(
         store_module, candidate_names, is_async=bool(getattr(sqlspec_config, "is_async", True))

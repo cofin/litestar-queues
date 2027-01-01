@@ -2935,9 +2935,11 @@ class RedisQueueBackend(BaseQueueBackend):
     def _create_client(self, url: "str") -> "ClientLike":
         try:
             from redis import asyncio as redis_asyncio
-        except ImportError as exc:
-            package = "redis"
-            raise MissingDependencyError(package, package) from exc
+        except ModuleNotFoundError as exc:
+            if exc.name == "redis" or (exc.name is not None and exc.name.startswith("redis.")):
+                package = "redis"
+                raise MissingDependencyError(package, package) from exc
+            raise
 
         return cast("ClientLike", redis_asyncio.from_url(url, decode_responses=True))
 

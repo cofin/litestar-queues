@@ -325,11 +325,17 @@ async def _run_task(
         return TaskExitCode.MISSING_CONFIG_FACTORY
 
     async with contextlib.AsyncExitStack() as stack:
+        provided_context: "Any" = None
         try:
-            resolved_factory = _import_factory(config_factory) if config_factory is not None else service_factory
-            queue = await stack.enter_async_context(
-                _provide_service(config=config, service=service, service_factory=resolved_factory, env=environ)
-            )
+            if service is None:
+                if config_factory is not None:
+                    resolved_factory: "ServiceFactory | None" = _import_factory(config_factory)
+                elif service_factory is not None:
+                    resolved_factory = service_factory
+                else:
+                    import_path = environ.get(CONFIG_FACTORY_ENV)
+                    resolved_factory = _import_factory(import_path) if import_path else None
+                provided_context = _call_config_factory(resolved_factory) if resolved_factory is not None else None
         except QueueConfigurationError:
             _runtime_logger(config=config, service=service).exception(
                 "External consumer process cannot attach to the configured queue backend"
@@ -342,6 +348,16 @@ async def _run_task(
                 )
                 return TaskExitCode.MISSING_CONFIG_FACTORY
             raise
+
+        try:
+            queue = await stack.enter_async_context(
+                _open_provided_service(config=config, service=service, provided=provided_context)
+            )
+        except QueueConfigurationError:
+            _runtime_logger(config=config, service=service).exception(
+                "External consumer process cannot attach to the configured queue backend"
+            )
+            return TaskExitCode.MISSING_CONFIG_FACTORY
 
         _load_configured_task_modules(
             queue.config, environ, override=task_modules, force_reload=force_reload_task_modules
@@ -596,25 +612,22 @@ async def _heartbeat_loop(
             return False
 
 
+def _call_config_factory(factory: "ServiceFactory") -> "Any":
+    provided = factory()
+    if not isinstance(provided, QueueConfig) and not hasattr(provided, "__aenter__"):
+        msg = "Consumer config factory must return a QueueConfig, QueueService, or async context manager."
+        raise TypeError(msg)
+    return provided
+
+
 @contextlib.asynccontextmanager
-async def _provide_service(
-    *,
-    config: "QueueConfig | None",
-    service: "QueueService | None",
-    service_factory: "ServiceFactory | None",
-    env: "Mapping[str, str]",
+async def _open_provided_service(
+    *, config: "QueueConfig | None", service: "QueueService | None", provided: "Any"
 ) -> "AsyncIterator[QueueService]":
     if service is not None:
         yield service
         return
-
-    if service_factory is not None:
-        factory: "ServiceFactory | None" = service_factory
-    else:
-        import_path = env.get(CONFIG_FACTORY_ENV)
-        factory = _import_factory(import_path) if import_path else None
-    if factory is not None:
-        provided = factory()
+    if provided is not None:
         if isinstance(provided, QueueConfig):
             async with QueueService(provided) as queue:
                 yield queue
@@ -622,11 +635,9 @@ async def _provide_service(
         async with provided as queue:
             yield queue
         return
-
     if config is None:
         msg = "External consumer process requires CONFIG_FACTORY when no QueueConfig or QueueService is provided."
         raise QueueConfigurationError(msg)
-
     async with QueueService(config) as queue:
         yield queue
 

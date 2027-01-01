@@ -1174,6 +1174,25 @@ async def test_verify_oidc_logs_missing_google_auth_dependency(
     assert "google-auth" in caplog.text
 
 
+async def test_verify_oidc_custom_verifier_module_not_found_returns_401_without_google_auth_hint(
+    delivery: "Callable[..., Any]", caplog: "pytest.LogCaptureFixture"
+) -> "None":
+    def broken_verifier(token: "str", audience: "str | None") -> "dict[str, Any]":
+        del token, audience
+        msg = "No module named 'custom_dep'"
+        raise ModuleNotFoundError(msg, name="custom_dep")
+
+    guard = cloudtasks_oidc.CloudTasksOIDCGuard(token_verifier=broken_verifier)
+    live = await delivery(trust_platform_auth=False, verify_oidc=False, guards=(guard,))
+    record = await live.service.enqueue(succeeds)
+
+    with caplog.at_level("ERROR", logger="litestar_queues.execution.cloudtasks.oidc"):
+        response = await live.deliver(record.id, headers={"Authorization": "Bearer signed-jwt"})
+
+    assert response.status_code == HTTP_UNAUTHORIZED
+    assert "google-auth" not in caplog.text
+
+
 def test_oidc_certificate_cache_reuses_request_and_honors_max_age(monkeypatch: "pytest.MonkeyPatch") -> "None":
     google_requests = pytest.importorskip("google.auth.transport.requests")
     google_id_token = pytest.importorskip("google.oauth2.id_token")

@@ -191,13 +191,11 @@ class CloudTasksOIDCGuard:
                 claims = verifier(token, self.audience)
             else:
                 claims = await asyncio.to_thread(_verify_google_id_token, token, self.audience)
-        except ImportError as exc:
-            logger.exception(
-                "Cloud Tasks OIDC verification requires the 'google-auth' dependency (install the 'cloud-tasks' extra)."
-            )
-            msg = "Invalid Cloud Tasks OIDC token."
-            raise NotAuthorizedException(msg) from exc
         except Exception as exc:
+            if verifier is None and isinstance(exc, ImportError):
+                logger.exception(
+                    "Cloud Tasks OIDC verification requires the 'google-auth' dependency (install the 'cloud-tasks' extra)."
+                )
             msg = "Invalid Cloud Tasks OIDC token."
             raise NotAuthorizedException(msg) from exc
 

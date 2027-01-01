@@ -16,6 +16,7 @@ from types import ModuleType
 from typing import TYPE_CHECKING, Any, Self, cast
 
 import anyio
+import click
 import pytest
 from click.testing import CliRunner
 from litestar import Litestar
@@ -32,7 +33,7 @@ from litestar_queues.execution.base import BaseConsumerExecutionBackend
 from litestar_queues.worker import runtime
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterator
+    from collections.abc import AsyncIterator, Callable, Iterator
     from uuid import UUID
 
     from click.testing import Result
@@ -1493,3 +1494,54 @@ def test_install_stop_signal_handlers_registers_and_restores(
         assert installed_fallback[int(signal.SIGINT)] is previous_handlers[signal.SIGINT]
     else:
         assert removed == [signal.SIGTERM, signal.SIGINT]
+
+
+async def test_run_consumer_restores_signals_after_service_context_closes(monkeypatch: "pytest.MonkeyPatch") -> "None":
+    events: "list[str]" = []
+
+    class _FakeConsumerBackend(BaseConsumerExecutionBackend):
+        async def _send(self, service: "Any", record: "Any", attempt_ref: "str") -> "None":
+            del service, record, attempt_ref
+
+        async def run_consumer(self, service: "Any", *, max_concurrency: "int", drain_timeout: "float") -> "None":
+            del service, max_concurrency, drain_timeout
+            events.append("run_consumer")
+
+    class _FakeService:
+        def __init__(self, backend: "Any") -> "None":
+            self._backend = backend
+
+        async def __aenter__(self) -> "Self":
+            events.append("service.enter")
+            return self
+
+        async def __aexit__(self, *_exc: "object") -> "None":
+            events.append("service.exit")
+
+        def get_execution_backend(self, name: "str") -> "Any":
+            del name
+            return self._backend
+
+    @contextlib.asynccontextmanager
+    async def _fake_open_worker_service(_self: "QueuePlugin", _app: "Any" = None) -> "AsyncIterator[_FakeService]":
+        yield _FakeService(_FakeConsumerBackend())
+
+    def _fake_install(*_args: "Any") -> "Callable[[], None]":
+        events.append("signals.install")
+        return lambda: events.append("signals.restore")
+
+    monkeypatch.setattr(_cli, "_install_stop_signal_handlers", _fake_install)
+    plugin = QueuePlugin(QueueConfig(queue_backend="memory", worker=WorkerConfig(placement="external")))
+    monkeypatch.setattr(QueuePlugin, "open_worker_service", _fake_open_worker_service)
+    assert await _cli._run_consumer(plugin, "fake", 1, 1.0) == 0
+    assert events == ["service.enter", "signals.install", "run_consumer", "service.exit", "signals.restore"]
+
+    @contextlib.asynccontextmanager
+    async def _unsupported_open_worker_service(
+        _self: "QueuePlugin", _app: "Any" = None
+    ) -> "AsyncIterator[_FakeService]":
+        yield _FakeService(object())
+
+    monkeypatch.setattr(QueuePlugin, "open_worker_service", _unsupported_open_worker_service)
+    with pytest.raises(click.ClickException, match="does not support run-consumer"):
+        await _cli._run_consumer(plugin, "missing", 1, 1.0)

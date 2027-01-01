@@ -1950,3 +1950,64 @@ async def test_consume_one_guards_null_heartbeats_failure_in_teardown(
     assert isinstance(warnings[0].exc_info, tuple)
     assert warnings[0].exc_info[0] is RuntimeError
     assert getattr(warnings[0], "queue_task_id", None) == str(result.id)
+
+
+@pytest.mark.parametrize("via_env", [False, True])
+@pytest.mark.parametrize("scenario", ["import_error", "call_error", "bad_return", "config_error", "storage_error"])
+async def test_run_task_exit_code_8_only_covers_factory_and_configuration_errors(
+    monkeypatch: "pytest.MonkeyPatch", via_env: "bool", scenario: "str"
+) -> "None":
+    from litestar_queues._environment import CONFIG_FACTORY_ENV, TASK_ID_ENV
+    from litestar_queues.consumer import _run_task
+    from litestar_queues.exceptions import QueueConfigurationError
+
+    class _FailingOpenContext:
+        def __init__(self, error: "Exception") -> "None":
+            self._error = error
+
+        async def __aenter__(self) -> "Any":
+            raise self._error
+
+        async def __aexit__(self, *_exc: "object") -> "None":
+            return None
+
+    def _boom_factory() -> "Any":
+        msg = "factory exploded"
+        raise RuntimeError(msg)
+
+    def _bad_return_factory() -> "None":
+        return None
+
+    def _config_error_open_factory() -> "Any":
+        msg = "bad backend config"
+        raise QueueConfigurationError(msg)
+
+    def _storage_error_open_factory() -> "Any":
+        msg = "database unreachable"
+        return _FailingOpenContext(OSError(msg))
+
+    factories: "dict[str, tuple[str, Any | None]]" = {
+        "import_error": ("tests.unit.test_consumer:does_not_exist", None),
+        "call_error": ("tests.unit.test_consumer:_test_factory", _boom_factory),
+        "bad_return": ("tests.unit.test_consumer:_test_factory", _bad_return_factory),
+        "config_error": (
+            "tests.unit.test_consumer:_test_factory",
+            lambda: _FailingOpenContext(QueueConfigurationError("bad")),
+        ),
+        "storage_error": ("tests.unit.test_consumer:_test_factory", _storage_error_open_factory),
+    }
+    factory_path, factory_fn = factories[scenario]
+    if factory_fn is not None:
+        monkeypatch.setattr("tests.unit.test_consumer._test_factory", factory_fn, raising=False)
+    env = {TASK_ID_ENV: str(uuid4())}
+    kwargs: "dict[str, Any]" = {"env": env}
+    if via_env:
+        env[CONFIG_FACTORY_ENV] = factory_path
+    else:
+        kwargs["config_factory"] = factory_path
+
+    if scenario == "storage_error":
+        with pytest.raises(OSError, match="database unreachable"):
+            await _run_task(**kwargs)
+    else:
+        assert await _run_task(**kwargs) == TaskExitCode.MISSING_CONFIG_FACTORY

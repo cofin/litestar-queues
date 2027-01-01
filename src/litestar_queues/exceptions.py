@@ -139,7 +139,7 @@ class MissingDependencyError(QueueError, ImportError):
         if install_package is not None:
             message = (
                 f"Package {package!r} is not installed but required. Install it with "
-                f"'pip install litestar-queues[{install_package}]' or install {install_package!r} separately."
+                f"'pip install litestar-queues[{install_package}]' or install {package!r} separately."
             )
         else:
             message = f"Package {package!r} is not installed but required. Install it with 'pip install {package}'."
