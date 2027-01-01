@@ -1,13 +1,6 @@
 default_language_version:
   python: "3"
 repos:
-  - repo: local
-    hooks:
-      - id: no-future-annotations
-        name: Disallow future annotations import
-        entry: python tools/hooks/no_future_annotations.py
-        language: python
-        types_or: [python]
   - repo: https://github.com/compilerla/conventional-pre-commit
     rev: v4.5.0
     hooks:

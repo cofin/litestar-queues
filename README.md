@@ -4,7 +4,7 @@
     <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/cofin/litestar-queues/main/docs/assets/banner-inline-light.svg">
     <img alt="Litestar Queues" src="https://raw.githubusercontent.com/cofin/litestar-queues/main/docs/assets/banner-inline-light.svg" width="520">
   </picture>
-  <p><strong>Async task queues, workers, and schedules for <a href="https://litestar.dev/">Litestar</a>.</strong></p>
+  <p><strong>Async background tasks, workers, cron schedules, and realtime events for <a href="https://litestar.dev/">Litestar</a>.</strong></p>
   <p>
     <a href="https://pypi.org/project/litestar-queues/"><img src="https://img.shields.io/pypi/v/litestar-queues?color=1d4ed8" alt="PyPI"></a>
     <a href="https://pypi.org/project/litestar-queues/"><img src="https://img.shields.io/pypi/pyversions/litestar-queues?color=1d4ed8" alt="Python"></a>
@@ -14,10 +14,9 @@
   </p>
   <p>
     <a href="https://cofin.github.io/litestar-queues/getting-started/quickstart/">Quickstart</a> ·
-    <a href="https://cofin.github.io/litestar-queues/architecture/">Architecture</a> ·
-    <a href="https://cofin.github.io/litestar-queues/backends/">Storage Backends</a> ·
-    <a href="https://cofin.github.io/litestar-queues/execution/">Execution &amp; Operations</a> ·
-    <a href="https://cofin.github.io/litestar-queues/events/">Events &amp; Streams</a> ·
+    <a href="https://cofin.github.io/litestar-queues/backends/">Storage</a> ·
+    <a href="https://cofin.github.io/litestar-queues/execution/">Workers &amp; Execution</a> ·
+    <a href="https://cofin.github.io/litestar-queues/events/">Realtime Events</a> ·
     <a href="https://cofin.github.io/litestar-queues/reference/">API Reference</a> ·
     <a href="https://discord.gg/litestar">Discord</a>
   </p>
@@ -25,7 +24,9 @@
 
 ---
 
-`litestar-queues` decouples **authoritative task storage** (`BaseQueueBackend`) from **execution delivery** (`BaseExecutionBackend`), supporting Litestar 2.25+ and Litestar 3. Store tasks, retries, uniqueness reservations, and realtime event history in SQLSpec, Advanced Alchemy, Redis, or Valkey, and dispatch runs through local workers, Google Cloud Tasks (using the JSON envelope `{"version": 1, "task_id": "<uuid>"}`), Cloud Run Jobs, Pub/Sub, SQS, RabbitMQ, or Kafka (carrying the task ID and an attempt header or attribute).
+Run background tasks and recurring schedules in Litestar without setting up a separate broker first. `litestar-queues` starts with local SQLite storage and a supervised worker out of the box, then moves cleanly to PostgreSQL, MySQL, SQLite, Redis, Valkey, or cloud and broker transports without changing your task code.
+
+Supports Python 3.11 through 3.15 and Litestar 2.25+ (including Litestar 3).
 
 ## Install
 
@@ -33,100 +34,116 @@
 uv add litestar-queues
 ```
 
-Or with `pip`:
+Add optional extras for the storage, execution transport, CLI, or telemetry you use:
 
-```bash
-pip install litestar-queues
-```
-
-Optional extras:
-
-- **CLI**: `cli`
-- **Storage**: `sqlspec`, `advanced-alchemy`, `redis`, `valkey`
-- **Execution**: `cloud-tasks`, `cloudrun`, `pubsub`, `sqs`, `rabbitmq`, `kafka`
-- **Observability**: `otel`, `prometheus`
+| Area | Extras | Example |
+| :--- | :--- | :--- |
+| **Storage** | `sqlspec`, `advanced-alchemy`, `redis`, `valkey` | `uv add "litestar-queues[sqlspec]"` |
+| **Execution** | `cloud-tasks`, `cloudrun`, `pubsub`, `sqs`, `rabbitmq`, `kafka` | `uv add "litestar-queues[cloud-tasks]"` |
+| **CLI** | `cli` | `uv add "litestar-queues[cli]"` |
+| **Observability** | `otel`, `prometheus` | `uv add "litestar-queues[otel,prometheus]"` |
 
 ## Quickstart
+
+Save this as `app.py`:
 
 ```python
 from uuid import UUID
 
 from litestar import Litestar, get, post
 from litestar.di import NamedDependency
-from litestar.exceptions import NotFoundException
-from litestar.params import FromPath, FromQuery
+from litestar.params import FromPath
 
 from litestar_queues import QueueConfig, QueuePlugin, QueueService, task
 
 
 @task(queue="reports")
-async def render_report(report_id: str, requested_by: str) -> dict[str, str]:
-    """Render an analytics report in the background."""
-    return {"report_id": report_id, "requested_by": requested_by, "status": "ready"}
+async def build_report(report_id: str) -> dict[str, str]:
+    return {"report_id": report_id, "status": "ready"}
 
 
 @post("/reports/{report_id:str}")
 async def start_report(
     report_id: FromPath[str],
     queue_service: NamedDependency[QueueService],
-    requested_by: FromQuery[str] = "team@example.com",
 ) -> dict[str, str]:
-    """Enqueue a background report job and return its tracking ID."""
-    handle = await queue_service.enqueue(render_report, report_id, requested_by=requested_by)
+    handle = await queue_service.enqueue(build_report, report_id)
     return {"task_id": str(handle.id), "status": handle.status or "pending"}
 
 
 @get("/tasks/{task_id:uuid}")
-async def get_report_status(task_id: FromPath[UUID], queue_service: NamedDependency[QueueService]) -> dict[str, object]:
-    """Inspect the status and return value of a queued task."""
+async def get_task(
+    task_id: FromPath[UUID],
+    queue_service: NamedDependency[QueueService],
+) -> dict[str, object]:
     record = await queue_service.get_task(task_id)
-    if record is None:
-        raise NotFoundException(detail=f"Task {task_id} not found")
-    return {
-        "task_id": str(record.id),
-        "status": record.status,
-        "is_terminal": record.is_terminal,
-        "result": record.result,
-    }
+    return {"status": record.status, "result": record.result} if record else {"status": "not_found"}
 
 
-app = Litestar(route_handlers=[start_report, get_report_status], plugins=[QueuePlugin(config=QueueConfig())])
+app = Litestar(
+    route_handlers=[start_report, get_task],
+    plugins=[QueuePlugin(QueueConfig())],
+)
 ```
 
-Start the server and its supervised worker process:
+Start the server. `QueueConfig()` defaults to a local SQLite queue and supervises a background worker automatically:
 
 ```bash
-LITESTAR_APP=app:app uv run litestar run --reload
+litestar --app app:app run --reload
 ```
 
-Enqueue a report job and inspect its status:
+Enqueue a task and check its result:
 
 ```bash
 curl -X POST http://127.0.0.1:8000/reports/q3-revenue
 curl http://127.0.0.1:8000/tasks/<task_id>
 ```
 
-## Capabilities
+## Persistent and Distributed Queues
 
-| Area | Highlights |
-| :--- | :--- |
-| **Storage Backends** | Zero-config `EphemeralQueueBackend` (WAL SQLite), `InMemoryQueueBackend`, `SQLSpecQueueBackend` (PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, CockroachDB, Spanner, Oracle, and SQL Server), `SQLAlchemyBackend` (Advanced Alchemy), `RedisQueueBackend`, and `ValkeyQueueBackend`. |
-| **Execution & Workers** | `WorkerConfig(placement="server" \| "asgi" \| "external")`, multi-backend routing (`QueueConfig.execution_backends`), Google Cloud Tasks push callbacks (`CloudTasksOIDCGuard`), Cloud Run Jobs, Pub/Sub, SQS, RabbitMQ, and Kafka. |
-| **Tasks & Schedules** | Priority queues, retries with exponential/jittered backoff, argument-identity uniqueness & forever reservations, cooperative & remote cancellation, cron/interval `ScheduleConfig`, and attempt-scoped `TaskDependencyProvider`. |
-| **Events & Observability** | Live SSE & WebSocket event streams (`EventStreamConfig`), durable event history (`EventHistoryConfig`, `QueueEventQuery`, `EventHistoryExtraColumn`), and low-cardinality OpenTelemetry, Prometheus, and SQLCommenter telemetry (`ObservabilityConfig`). |
+When you need durable storage shared across multiple app instances and worker processes, swap the queue backend in `QueueConfig` without changing your tasks or routes.
+
+Use a persistent SQL database with SQLSpec (PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, CockroachDB, Oracle, SQL Server, or Spanner) or Advanced Alchemy:
+
+```python
+from sqlspec.adapters.asyncpg import AsyncpgConfig
+
+from litestar_queues import QueueConfig
+from litestar_queues.backends.sqlspec import SQLSpecBackendConfig
+
+config = QueueConfig(
+    queue_backend=SQLSpecBackendConfig(
+        sqlspec_config=AsyncpgConfig(connection_config={"dsn": "postgresql://localhost:5432/app"}),
+    ),
+)
+```
+
+Or use Redis or Valkey for low-latency distributed queues:
+
+```python
+from litestar_queues import QueueConfig
+from litestar_queues.backends.redis import RedisBackendConfig
+
+config = QueueConfig(queue_backend=RedisBackendConfig(url="redis://localhost:6379/0"))
+```
+
+## Highlights
+
+- **Zero setup locally**: Runs out of the box with local SQLite storage and a supervised worker process alongside `litestar run`.
+- **Persistent and distributed backends**: Store task state, retries, reservations, and event history in PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, CockroachDB, Oracle, SQL Server, Spanner, Redis, or Valkey.
+- **Flexible workers and cloud dispatch**: Run workers alongside your web server, in-process for tests, as standalone `litestar queues run` processes, or dispatch through Google Cloud Tasks, Cloud Run Jobs, Pub/Sub, AWS SQS, RabbitMQ, and Kafka.
+- **Retries, schedules, and deduplication**: Priority queues, exponential backoff retries, cron and interval schedules, argument-level uniqueness, cancellation, and typed task dependencies.
+- **Realtime progress and telemetry**: Built-in SSE and WebSocket task event streams, durable event history, OpenTelemetry tracing, and Prometheus metrics.
 
 ## Documentation
 
-- [Getting Started & Installation](https://cofin.github.io/litestar-queues/getting-started/)
-- [Core Concepts & Guides](https://cofin.github.io/litestar-queues/learn/)
-- [Storage Backends (SQLSpec, Advanced Alchemy, Redis, Valkey)](https://cofin.github.io/litestar-queues/backends/)
-- [Execution Backends, Bounded Maintenance & CLI](https://cofin.github.io/litestar-queues/execution/)
-- [Task Events, Realtime Streams, History & Observability](https://cofin.github.io/litestar-queues/events/)
-- [Architecture](https://cofin.github.io/litestar-queues/architecture/)
-- [Runnable Examples](https://cofin.github.io/litestar-queues/architecture/examples/)
-- [API and CLI Reference](https://cofin.github.io/litestar-queues/reference/)
-- [Changelog](https://cofin.github.io/litestar-queues/changelog/)
+- [Getting Started & Quickstart](https://cofin.github.io/litestar-queues/getting-started/)
+- [Core Concepts & Task Options](https://cofin.github.io/litestar-queues/learn/)
+- [Storage Backends](https://cofin.github.io/litestar-queues/backends/)
+- [Workers, Execution & CLI](https://cofin.github.io/litestar-queues/execution/)
+- [Realtime Events & Observability](https://cofin.github.io/litestar-queues/events/)
+- [API Reference & Examples](https://cofin.github.io/litestar-queues/reference/)
 
 ## Contributing and License
 
-See the [Contributing and Testing guide](https://cofin.github.io/litestar-queues/reference/contributing/) for setup, testing, and documentation guidelines, and the [Security Policy](https://github.com/cofin/litestar-queues/blob/main/.github/SECURITY.md) for private issue reports. `litestar-queues` supports Python 3.11 through 3.15 and is distributed under the [MIT License](https://github.com/cofin/litestar-queues/blob/main/LICENSE).
+See the [Contributing guide](https://cofin.github.io/litestar-queues/reference/contributing/) for local setup and testing, and the [Security Policy](https://github.com/cofin/litestar-queues/blob/main/.github/SECURITY.md) for private reports. Released under the [MIT License](https://github.com/cofin/litestar-queues/blob/main/LICENSE).
