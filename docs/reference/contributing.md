@@ -64,7 +64,7 @@ Documentation source files live in `docs/`, runnable code snippets live in `docs
 ### Authoring Rules
 
 1. **Runnable Code Snippets**: All multi-line guide examples live as standalone Python modules under `docs/examples/<domain>/<example_name>.py` with an async `main()` verification function and are embedded into Markdown guides via PyMdown Snippets directives.
-2. **Strict Python Standards**: Modules under `docs/examples/` and `tools/docs/` follow the same rules as `src/litestar_queues/`—no `from __future__ import annotations`, zero inline `#` comments, top-level imports, and full `ruff`, `mypy`, and `pyright` compliance.
+2. **Strict Python Standards**: Modules under `docs/examples/` and `tools/docs/` follow the same rules as `src/litestar_queues/`—no `from __future__ import annotations`, zero inline `#` comments, top-level imports, and full `ruff`, `mypy`, and `zuban` compliance.
 3. **Public Docstrings**: Every public class, method, function, and `@dataclass` config field in `src/litestar_queues/` must have a Google-style docstring (or immediate attribute docstring) verified by `tools/docs/scan_public_docstrings.py`.
 4. **CLI Reference Sync**: `docs/reference/cli.md` is generated directly from the live Click command tree via `tools/docs/generate_cli_docs.py`.
 

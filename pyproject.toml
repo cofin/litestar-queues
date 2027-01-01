@@ -197,7 +197,7 @@ docs = [
 ]
 e2e = ["playwright>=1.50.0", "pytest-playwright>=0.7.0"]
 examples = ["aiosqlite>=0.20.0", "jinja2>=3.1.0", "litestar-vite>=0.38.0"]
-lint = ["mypy", "pyright", "ruff", "slotscheck"]
+lint = ["mypy", "ruff", "slotscheck", "zuban>=0.11.0"]
 test-adapters = [
   "adbc-driver-sqlite",
   "advanced-alchemy>=1.13.0rc1",
@@ -222,6 +222,7 @@ test-core = [
   "anyio",
   "coverage[toml]",
   "dishka>=1.10.1,<2",
+  "httpx>=0.29,<1",
   "litestar[standard,attrs,pydantic]",
   "pydantic>=2.0.0",
   "pytest",
@@ -306,6 +307,7 @@ pytest-databases = false
 sqlglot = false
 sqlglotc = false
 sqlspec = false
+zuban = false
 
 [tool.ruff]
 exclude = [".agents", ".venv", "node_modules", "tmp", ".tmp", ".bugs", "docs/_build", "site"]
@@ -459,9 +461,6 @@ module = ["google.cloud.*"]
 [tool.codespell]
 skip = "uv.lock"
 
-[tool.pyright]
-include = ["src/litestar_queues"]
-pythonVersion = "3.11"
-reportAssignmentType = "warning"
-reportOptionalMemberAccess = "warning"
-typeCheckingMode = "standard"
+[tool.zuban]
+files = ["src/litestar_queues"]
+mode = "mypy"

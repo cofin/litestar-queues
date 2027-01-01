@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 
 PACKAGE_ROOT = Path("src/litestar_queues")
 _DIRECTIVE_COMMENT_RE = re.compile(
-    r"^#\s*(?:noqa(?:\b|:)|ruff:\s*noqa\b|type:\s*ignore\b|pyright:\s*ignore\b|pragma:\s*no\s*cover\b)", re.IGNORECASE
+    r"^#\s*(?:noqa(?:\b|:)|ruff:\s*noqa\b|type:\s*ignore\b|pragma:\s*no\s*cover\b)", re.IGNORECASE
 )
 
 _APPROVED_NESTED_IMPORTS = {

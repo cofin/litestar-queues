@@ -237,8 +237,10 @@ async def _gracefully_stop_worker(
             await _cancel_tasks(graceful_task)
             return await _force_worker(worker, worker_task)
         if graceful_task not in done:
-            done, _ = await asyncio.wait((graceful_task, force_wait_task), return_when=asyncio.FIRST_COMPLETED)
-            if force_wait_task in done:
+            remaining_done, _ = await asyncio.wait(
+                (graceful_task, force_wait_task), return_when=asyncio.FIRST_COMPLETED
+            )
+            if force_wait_task in remaining_done:
                 await _cancel_tasks(graceful_task)
                 return await _force_worker(worker, worker_task)
         try:

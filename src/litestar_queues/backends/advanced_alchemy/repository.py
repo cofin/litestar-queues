@@ -49,7 +49,7 @@ class QueueTaskReservationRepository(SQLAlchemyAsyncRepository[Any]):
 def _build_model_subclass(
     base_cls: "type[Any]", model_class: "type[Any]", attr_items: "tuple[tuple[str, Any], ...]"
 ) -> "type[Any]":
-    return type(f"{base_cls.__name__}For{model_class.__name__}", (base_cls,), dict(attr_items))
+    return cast("type[Any]", type(f"{base_cls.__name__}For{model_class.__name__}", (base_cls,), dict(attr_items)))
 
 
 def _cached_model_subclass(base_cls: "_ClassT", model_class: "type[Any]", attrs: "dict[str, Any]") -> "_ClassT":

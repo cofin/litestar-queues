@@ -52,7 +52,7 @@ jobs:
       - name: Run mypy
         run: uv run mypy
 
-  pyright:
+  zuban:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -68,8 +68,8 @@ jobs:
       - name: Install dependencies
         run: make install
 
-      - name: Run pyright
-        run: uv run pyright
+      - name: Run zuban
+        run: uv run zuban check
 
   slotscheck:
     runs-on: ubuntu-latest
@@ -132,7 +132,7 @@ jobs:
 
           app = Litestar(plugins=[QueuePlugin()])
           assert app is not None
-          for forbidden in ("click", "rich", "uvicorn"):
+          for forbidden in ("click", "rich", "rich_click", "uvicorn"):
               assert forbidden not in sys.modules, f"{forbidden} imported on bare install"
           try:
               import litestar_queues._cli
@@ -161,7 +161,7 @@ jobs:
       - name: Install dependencies against litestar@main
         run: |
           uv sync --all-extras --group tests --group examples
-          uv pip install --python .venv/bin/python "litestar @ git+https://github.com/litestar-org/litestar.git@main"
+          uv pip install --python .venv/bin/python --prerelease=if-necessary "litestar @ git+https://github.com/litestar-org/litestar.git@main"
 
       - name: Run unit tests against litestar@main
         run: >-

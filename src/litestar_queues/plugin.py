@@ -7,7 +7,7 @@ import os
 import warnings
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from litestar.channels import ChannelsPlugin
 from litestar.plugins import CLIPlugin, InitPlugin
@@ -255,7 +255,7 @@ class QueuePlugin(InitPlugin, CLIPlugin):
         self._config._register_plugin_dependencies(app_config, register_typed=register_typed)  # noqa: SLF001
         for key, value in self._config.signature_namespace.items():
             app_config.signature_namespace.setdefault(key, value)
-        state = {
+        state: "dict[str, Any]" = {
             self._config.service_state_key: self._config,
             self._config.event_publisher_state_key: self._event_publisher,
         }

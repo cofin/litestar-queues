@@ -589,8 +589,8 @@ class CockroachQueueStore(PostgresQueueStore):
             return False
         name = identifier.name
         if identifier.quoted:
-            return name == expected
-        return name.lower() == expected if expected.islower() else name == expected
+            return bool(name == expected)
+        return bool(name.lower() == expected if expected.islower() else name == expected)
 
     @staticmethod
     def _is_not_null_check(node: "exp.Expr | None", expected_col: "str") -> "bool":

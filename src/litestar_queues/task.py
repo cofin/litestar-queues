@@ -56,8 +56,6 @@ P = ParamSpec("P")
 T = TypeVar("T")
 T_co = TypeVar("T_co", covariant=True)
 R = TypeVar("R")
-_FirstT = TypeVar("_FirstT")
-_SecondT = TypeVar("_SecondT")
 T_Result_co = TypeVar("T_Result_co", covariant=True, default=Any)
 TaskCallable = Callable[P, T | Awaitable[T]]
 AnyTaskCallable = Callable[..., Any]
@@ -957,7 +955,7 @@ class Task(Generic[P, T_co]):
             resolved_key = self._key
             resolved_unique_by = self._unique_by
 
-        resolved_scheduled_at, resolved_run_after = _resolve_exclusive_override(
+        resolved_scheduled_at, resolved_run_after = _resolve_exclusive_time_override(
             scheduled_at,
             run_after,
             self._scheduled_at,
@@ -965,11 +963,11 @@ class Task(Generic[P, T_co]):
             first_name="scheduled_at",
             second_name="run_after",
         )
-        resolved_expires_in, resolved_expires_at = _resolve_exclusive_override(
-            expires_in,
+        resolved_expires_at, resolved_expires_in = _resolve_exclusive_time_override(
             expires_at,
-            self._expires_in,
+            expires_in,
             self._expires_at,
+            self._expires_in,
             first_name="expires_in",
             second_name="expires_at",
         )
@@ -1543,23 +1541,23 @@ def _cron_day_matches(parsed: "_ParsedCron", *, day: "int", weekday: "int") -> "
     return day_matches and weekday_matches
 
 
-def _resolve_exclusive_override(
-    new_first: "_FirstT | None",
-    new_second: "_SecondT | None",
-    old_first: "_FirstT | None",
-    old_second: "_SecondT | None",
+def _resolve_exclusive_time_override(
+    new_at: "datetime | None",
+    new_delay: "float | timedelta | None",
+    old_at: "datetime | None",
+    old_delay: "float | timedelta | None",
     *,
     first_name: "str",
     second_name: "str",
-) -> "tuple[_FirstT | None, _SecondT | None]":
-    if new_first is not None and new_second is not None:
+) -> "tuple[datetime | None, float | timedelta | None]":
+    if new_at is not None and new_delay is not None:
         msg = f"Cannot specify both {first_name} and {second_name}."
         raise ValueError(msg)
-    if new_first is not None:
-        return new_first, None
-    if new_second is not None:
-        return None, new_second
-    return old_first, old_second
+    if new_at is not None:
+        return new_at, None
+    if new_delay is not None:
+        return None, new_delay
+    return old_at, old_delay
 
 
 def _is_valid_local_time(value: "datetime", tz: "tzinfo") -> "bool":
@@ -1611,7 +1609,7 @@ async def _run_sync_callable(
         return await asyncio.to_thread(func, *args, **kwargs)
     context = contextvars.copy_context()
     call = partial(context.run, func, *args, **kwargs)
-    return await asyncio.get_running_loop().run_in_executor(sync_executor, call)
+    return cast("T", await asyncio.get_running_loop().run_in_executor(sync_executor, call))
 
 
 def _parse_cron_value(value: "str", names: "dict[str, int]") -> "int":

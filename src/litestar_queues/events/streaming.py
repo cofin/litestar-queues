@@ -18,11 +18,11 @@ import time
 from collections import OrderedDict
 from collections.abc import Container, Coroutine, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Protocol, cast
 
 from litestar import Request, Router, WebSocket, get, websocket
 from litestar.exceptions import PermissionDeniedException, WebSocketException
-from litestar.params import FromPath
+from litestar.params import PathParameter
 from litestar.response import ServerSentEvent
 
 from litestar_queues._compat import get_channels_history_source
@@ -924,8 +924,11 @@ def _append_stream_handler(
     params = [inspect.Parameter(conn_param, inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=conn_type)]
     annotations: "dict[str, Any]" = {conn_param: conn_type, "return": return_type}
     if param_name is not None:
-        params.append(inspect.Parameter(param_name, inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=FromPath[str]))
-        annotations[param_name] = FromPath[str]
+        path_param_annotation: "Any" = Annotated[str, PathParameter()]
+        params.append(
+            inspect.Parameter(param_name, inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=path_param_annotation)
+        )
+        annotations[param_name] = path_param_annotation
     handler.__name__ = handler_name
     handler.__qualname__ = handler_name
     handler.__signature__ = inspect.Signature(params, return_annotation=return_type)  # type: ignore[attr-defined]

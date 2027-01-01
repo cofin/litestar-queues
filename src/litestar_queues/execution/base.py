@@ -642,9 +642,9 @@ class BaseConsumerExecutionBackend(BaseExecutionBackend):
             attributes={"queue.execution.backend": self.backend_name, "queue.delivery.outcome": outcome},
         )
 
-    def _consumer_task_done(self, running: "set[asyncio.Task[None]]", completed: "asyncio.Task[None]") -> "None":
+    def _consumer_task_done(self, running: "set[asyncio.Task[None]]", completed: "asyncio.Future[None]") -> "None":
         """Remove a finished delivery task and log any unhandled exception."""
-        running.discard(completed)
+        running.discard(cast("asyncio.Task[None]", completed))
         if completed.cancelled():
             return
         error = completed.exception()

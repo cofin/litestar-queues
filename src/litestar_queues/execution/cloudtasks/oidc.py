@@ -245,20 +245,20 @@ def _verify_google_id_token(token: "str", audience: "str | None") -> "Mapping[st
     Returns:
         The decoded and verified token claims mapping.
     """
-    import google.auth.transport.requests
-    import google.oauth2.id_token
+    import google.auth.transport.requests as google_auth_requests
+    import google.oauth2.id_token as google_id_token
 
-    request = _CachedCertificateRequest(_CERTIFICATE_CACHE, google.auth.transport.requests.Request)
+    request = _CachedCertificateRequest(_CERTIFICATE_CACHE, google_auth_requests.Request)
     try:
-        verified = google.oauth2.id_token.verify_oauth2_token(  # type: ignore[no-untyped-call]
+        verified = google_id_token.verify_oauth2_token(  # type: ignore[no-untyped-call]
             token, request, audience=audience
         )
     except Exception:
         if not request.used_cache:
             raise
         _CERTIFICATE_CACHE.invalidate(request.generation)
-        fresh_request = _CachedCertificateRequest(_CERTIFICATE_CACHE, google.auth.transport.requests.Request)
-        verified = google.oauth2.id_token.verify_oauth2_token(  # type: ignore[no-untyped-call]
+        fresh_request = _CachedCertificateRequest(_CERTIFICATE_CACHE, google_auth_requests.Request)
+        verified = google_id_token.verify_oauth2_token(  # type: ignore[no-untyped-call]
             token, fresh_request, audience=audience
         )
     return cast("Mapping[str, Any]", verified)

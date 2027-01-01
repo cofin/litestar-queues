@@ -3,7 +3,7 @@
 import hashlib
 import struct
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from sqlspec import sql
 
@@ -253,8 +253,13 @@ def _maintenance_store_type_for(adapter_store_type: "type[SQLSpecQueueStore]") -
     cached = _MAINTENANCE_STORE_TYPES.get(adapter_store_type)
     if cached is not None:
         return cached
-    store_type = type(
-        f"{adapter_store_type.__name__}Maintenance", (SQLSpecMaintenanceStore, adapter_store_type), {"__slots__": ()}
+    store_type = cast(
+        "type[SQLSpecMaintenanceStore]",
+        type(
+            f"{adapter_store_type.__name__}Maintenance",
+            (SQLSpecMaintenanceStore, adapter_store_type),
+            {"__slots__": ()},
+        ),
     )
     if len(_MAINTENANCE_STORE_TYPES) >= _MAX_MAINTENANCE_STORE_CACHE:
         _MAINTENANCE_STORE_TYPES.clear()

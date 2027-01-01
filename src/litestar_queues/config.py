@@ -31,7 +31,13 @@ if TYPE_CHECKING:
     from litestar.datastructures import State
 
     from litestar_queues.backends import BaseQueueBackend
-    from litestar_queues.events import QueueEventProducer, QueueEventPublisher, QueueEventsConfig, TaskExecutionContext
+    from litestar_queues.events import (
+        QueueEventProducer,
+        QueueEventPublisher,
+        QueueEventsConfig,
+        QueueEventSink,
+        TaskExecutionContext,
+    )
     from litestar_queues.events.typing import ChannelsLike
     from litestar_queues.execution import BaseExecutionBackend
     from litestar_queues.maintenance import QueueMaintenanceConfig
@@ -1098,7 +1104,6 @@ class QueueConfig:
             CompositeQueueEventSink,
             NoopQueueEventSink,
             QueueEventPublisher,
-            QueueEventSink,
         )
 
         events_config = self.events

@@ -86,15 +86,16 @@ class _BackendRegistry(Generic[_BackendT]):
             TypeError: If a typed config selects a class that does not accept it.
         """
         backend_class = self.get_class(backend_name)
+        backend_cls: "type[Any]" = backend_class
         kwargs: "dict[str, Any]" = {"config": config}
         if typed_config is not None:
             kwargs[self._config_kwarg] = typed_config
 
-        init_signature = signature(backend_class.__init__)
+        init_signature = signature(backend_cls.__init__)
         accepts_kwargs = any(param.kind == param.VAR_KEYWORD for param in init_signature.parameters.values())
         if typed_config is not None and not accepts_kwargs and self._config_kwarg not in init_signature.parameters:
             msg = (
-                f"{backend_class.__name__} must accept {self._config_kwarg} "
+                f"{backend_cls.__name__} must accept {self._config_kwarg} "
                 f"when selected by a typed {self._config_label} config."
             )
             raise TypeError(msg)
