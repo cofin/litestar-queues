@@ -373,7 +373,7 @@ async def test_real_litestar_v3_di_injects_named_and_typed_queue_dependencies() 
 async def test_real_litestar_v3_named_override_and_no_app_scope_do_not_break_unrelated_routes() -> "None":
     """Overriding queue_service or omitting the app scope keeps unrelated routes working in Litestar 3."""
     di_symbols = get_litestar_di_symbols()
-    if di_symbols.provider is None or di_symbols.provide is None:
+    if di_symbols.provider is None:
         pytest.skip("Litestar 3 Provider DI is not installed")
 
     @get("/plain")
@@ -387,7 +387,11 @@ async def test_real_litestar_v3_named_override_and_no_app_scope_do_not_break_unr
     override_app = Litestar(
         route_handlers=[plain],
         plugins=[override_plugin],
-        dependencies={"queue_service": di_symbols.provide(custom_service)},
+        dependencies={
+            "queue_service": di_symbols.provider(
+                custom_service, key="queue_service", kind="named", scope="handler", sync_to_thread=False
+            )
+        },
     )
     async with AsyncTestClient(app=override_app) as client:
         response = await client.get("/plain")
