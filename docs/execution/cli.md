@@ -1,6 +1,30 @@
 # CLI Operations Guide
 
-When `QueuePlugin` is registered on a `Litestar` application, it extends the `litestar` CLI with the `litestar queues` command group (implemented in `litestar_queues.cli`).
+When `QueuePlugin` is registered on a `Litestar` application, it extends the `litestar` CLI with the `litestar queues` command group (implemented in `litestar_queues.cli`). The CLI uses `rich-click` when installed and falls back to plain `click` when it is absent. Install the `cli` extra to include `click`:
+
+=== "uv"
+
+    ```bash
+    uv add "litestar-queues[cli]"
+    ```
+
+=== "pip"
+
+    ```bash
+    pip install "litestar-queues[cli]"
+    ```
+
+=== "pdm"
+
+    ```bash
+    pdm add "litestar-queues[cli]"
+    ```
+
+=== "poetry"
+
+    ```bash
+    poetry add "litestar-queues[cli]"
+    ```
 
 For full auto-generated option tables of every command and flag, see the [CLI Reference](../reference/cli.md).
 
@@ -42,7 +66,7 @@ Long-lived worker and broker consumer commands install POSIX signal handlers for
 
 The root `litestar_queues` package exports `TASK_ID_ENV` (`"QUEUES_TASK_ID"`) and `CONFIG_FACTORY_ENV` (`"QUEUES_CONFIG_FACTORY"`).
 
-When you run `litestar queues run-task` without `--config-factory` or `QUEUES_CONFIG_FACTORY`, it falls back to the loaded Litestar app on `ctx.obj`. If no app is present and no config factory is set, it exits with `TaskExitCode.MISSING_CONFIG_FACTORY` (`8`), or `TaskExitCode.MISSING_TASK_ID` (`2`) when no task ID is provided.
+When you run `litestar queues run-task` without `--config-factory` or `QUEUES_CONFIG_FACTORY`, it falls back to the loaded Litestar app on `ctx.obj`. If no app is present and no config factory is set, if importing or calling the config factory fails or returns an unsupported type, or if `QueueConfigurationError` is raised, it exits with `TaskExitCode.MISSING_CONFIG_FACTORY` (`8`), or `TaskExitCode.MISSING_TASK_ID` (`2`) when no task ID is provided. Storage connection errors while opening the service propagate instead of exiting with code `8`.
 
 In minimal worker or Cloud Run Job containers that do not import the web app, run `python -m litestar_queues.consumer`. It uses stdlib `argparse` with no Click dependency and accepts `--task-id`, `--config-factory`, and comma-separated `--task-modules`:
 

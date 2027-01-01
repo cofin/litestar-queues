@@ -1,0 +1,17 @@
+name: Feature request
+description: Suggest a feature, backend improvement, or change
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or goal
+      description: Describe the workflow or limitation you want to solve.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Outline the API, configuration, or behavior you have in mind.

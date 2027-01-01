@@ -5,49 +5,83 @@
 [project]
 authors = [{ name = "Cody Fincher", email = "cody@litestar.dev" }]
 classifiers = [
-  "Development Status :: 3 - Alpha",
+  "Development Status :: 4 - Beta",
   "Environment :: Web Environment",
+  "Framework :: AsyncIO",
   "Intended Audience :: Developers",
-  "License :: OSI Approved :: MIT License",
+  "Intended Audience :: System Administrators",
   "Natural Language :: English",
   "Operating System :: OS Independent",
   "Programming Language :: Python",
+  "Programming Language :: Python :: 3 :: Only",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
   "Programming Language :: Python :: 3.14",
   "Programming Language :: Python :: 3.15",
+  "Topic :: Database",
+  "Topic :: Internet :: WWW/HTTP",
   "Topic :: Software Development",
+  "Topic :: Software Development :: Libraries :: Application Frameworks",
+  "Topic :: Software Development :: Libraries :: Python Modules",
+  "Topic :: System :: Distributed Computing",
   "Typing :: Typed",
 ]
-dependencies = ["litestar>=2.25.0", "typing_extensions>=4.12.0"]
-description = "Task queues, workers, schedules, and backend integrations for Litestar"
+dependencies = ["litestar>=2.25.0", "msgspec>=0.19.0", "typing-extensions>=4.12.0"]
+description = "Async task queues, workers, cron schedules, and realtime events for Litestar with PostgreSQL, SQLite, Redis, Valkey, SQS, RabbitMQ, Kafka, and Google Cloud."
 keywords = [
   "advanced-alchemy",
+  "asgi",
+  "async-tasks",
+  "asyncio",
+  "aws-sqs",
   "background-jobs",
+  "background-tasks",
   "cloud-run",
+  "cloud-tasks",
+  "cron",
+  "distributed-tasks",
+  "duckdb",
+  "google-cloud",
+  "job-queue",
+  "kafka",
   "litestar",
-  "queue",
+  "litestar-plugin",
+  "msgspec",
+  "mysql",
+  "opentelemetry",
+  "oracle",
+  "postgresql",
+  "prometheus",
+  "pubsub",
+  "rabbitmq",
   "redis",
   "scheduled-tasks",
+  "scheduler",
+  "spanner",
+  "sqlalchemy",
+  "sqlite",
   "sqlspec",
+  "sqs",
+  "sse",
   "task-queue",
-  "tasks",
   "valkey",
+  "websockets",
   "workers",
 ]
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 name = "litestar-queues"
 readme = "README.md"
 requires-python = ">=3.11"
-version = "0.21.0"
+version = "0.22.0"
 
 [project.urls]
-Changelog = "https://cofin.github.io/litestar-queues/changelog"
-Discord = "https://discord.gg/litestar-919193495116337154"
+Changelog = "https://cofin.github.io/litestar-queues/changelog/"
+Discord = "https://discord.gg/litestar"
 Documentation = "https://cofin.github.io/litestar-queues/"
 Homepage = "https://cofin.github.io/litestar-queues/"
-Issue = "https://github.com/cofin/litestar-queues/issues/"
+Issues = "https://github.com/cofin/litestar-queues/issues"
 Source = "https://github.com/cofin/litestar-queues"
 
 [project.entry-points."litestar.commands"]
@@ -55,9 +89,9 @@ queues = "litestar_queues._cli:queues_group"
 
 [project.optional-dependencies]
 advanced-alchemy = ["advanced-alchemy>=1.13.0rc1", "sqlalchemy>=2.0.41"]
+cli = ["click"]
 cloud-tasks = ["google-cloud-tasks>=2.23.0"]
 cloudrun = ["google-cloud-run>=0.10.0"]
-dishka = ["dishka>=1.10.1,<2"]
 kafka = ["aiokafka>=0.14.0"]
 pubsub = ["google-cloud-pubsub>=2.39.0"]
 rabbitmq = ["aio-pika>=10.0.1"]
@@ -73,7 +107,7 @@ valkey = ["valkey>=6.0.0"]
 ######################
 [build-system]
 build-backend = "hatchling.build"
-requires = ["hatchling"]
+requires = ["hatchling>=1.27.0"]
 
 [tool.hatch.build.targets.sdist]
 dev-mode-dirs = ["."]
@@ -87,25 +121,28 @@ exclude = [
   "/.dolt",
   "/.gemini",
   "/.github",
+  "/.pre-commit-config.yaml",
   "/AGENTS.md",
   "/CLAUDE.md",
   "/GEMINI.md",
+  "/Makefile",
   "/docs",
+  "/examples",
   "/specs",
+  "/tools",
+  "/uv.lock",
   "/uv.toml",
+  "/zensical.toml",
 ]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/litestar_queues"]
 
-[tool.hatch.metadata]
-allow-direct-references = true
-
 [tool.bumpversion]
 allow_dirty = true
 commit = false
 commit_args = "--no-verify"
-current_version = "0.21.0"
+current_version = "0.22.0"
 ignore_missing_files = false
 ignore_missing_version = false
 message = "chore(release): bump to v{new_version}"
@@ -181,8 +218,16 @@ docs = [
   "zensical>=0.0.71",
 ]
 e2e = ["playwright>=1.50.0", "pytest-playwright>=0.7.0"]
-examples = ["aiosqlite>=0.20.0", "jinja2>=3.1.0", "litestar-vite>=0.36.2"]
-lint = ["mypy", "pyright", "ruff", "slotscheck"]
+examples = ["aiosqlite>=0.20.0", "jinja2>=3.1.0", "litestar-vite>=0.38.0"]
+lint = [
+  "codespell",
+  "mypy>=1.13.0",
+  "prek>=0.4.11",
+  "ruff>=0.17.7",
+  "slotscheck>=0.21.0",
+  "zizmor>=1.33.0",
+  "zuban>=0.11.0",
+]
 test-adapters = [
   "adbc-driver-sqlite",
   "advanced-alchemy>=1.13.0rc1",
@@ -207,6 +252,7 @@ test-core = [
   "anyio",
   "coverage[toml]",
   "dishka>=1.10.1,<2",
+  "httpx>=0.29,<1",
   "litestar[standard,attrs,pydantic]",
   "pydantic>=2.0.0",
   "pytest",
@@ -215,6 +261,7 @@ test-core = [
   "pytest-sugar",
   "pytest-timeout",
   "pytest-xdist>=3.9.0",
+  "svcs>=24.1.0",
 ]
 tests = [{ include-group = "test-core" }, { include-group = "test-adapters" }]
 
@@ -222,13 +269,18 @@ tests = [{ include-group = "test-core" }, { include-group = "test-adapters" }]
 # Testing           #
 #####################
 [tool.pytest.ini_options]
-addopts = "-ra -q --dist loadgroup"
+addopts = [
+  "-ra",
+  "-q",
+  "--strict-markers",
+  "--strict-config",
+]
 filterwarnings = [
   "ignore::DeprecationWarning:pkg_resources.*",
   "ignore::DeprecationWarning:xdist.*",
   "ignore::DeprecationWarning:importlib._bootstrap",
   "ignore::FutureWarning:google.api_core._python_version_support",
-  "ignore:This declarative base already contains a class with the same class name:sqlalchemy.exc.SAWarning",
+  "ignore:This declarative base already contains a class with the same class name:Warning:sqlalchemy.*",
   "ignore:Table .* already exists:Warning:aiomysql.*",
   "ignore:Exception ignored .*OneShotCallback:pytest.PytestUnraisableExceptionWarning",
   "ignore::pytest.PytestUnhandledThreadExceptionWarning",
@@ -239,8 +291,11 @@ markers = [
   "e2e: end-to-end tests that start real example processes and Chromium",
   "topology: cross-process queue and Channels topology tests",
 ]
+minversion = "8.0"
 pythonpath = ["."]
 testpaths = ["src/tests"]
+tmp_path_retention_count = 3
+tmp_path_retention_policy = "failed"
 
 [tool.coverage.report]
 exclude_lines = [
@@ -255,10 +310,11 @@ exclude_lines = [
   'class .*\bProtocol\):',
   '@(abc\.)?abstractmethod',
 ]
+show_missing = true
 
 [tool.coverage.run]
 branch = true
-concurrency = ["multiprocessing"]
+concurrency = ["multiprocessing", "thread"]
 disable_warnings = ["no-data-collected", "module-not-measured", "module-not-imported"]
 omit = ["src/tests/*"]
 parallel = true
@@ -287,23 +343,17 @@ litestar-security = false
 litestar-vite = false
 polyfactory = false
 pytest-databases = false
+ruff = false
 sqlglot = false
 sqlglotc = false
 sqlspec = false
+zensical = false
+zuban = false
 
 [tool.ruff]
-exclude = [".agents", ".venv", "node_modules", "tmp", ".tmp", ".bugs", "docs/_build", "site"]
-include = [
-  "pyproject.toml",
-  "src/litestar_queues/**/*.py",
-  "src/litestar_queues/**/*.pyi",
-  "src/tests/**/*.py",
-  "src/tests/**/*.pyi",
-  "docs/**/*.py",
-  "tools/**/*.py",
-]
+extend-exclude = [".agents", ".venv", "node_modules", "tmp", ".tmp", ".bugs", "docs/_build", "site"]
 line-length = 120
-src = ["src/litestar_queues", "src/tests", "docs", "tools"]
+src = ["src/litestar_queues", "src/tests", "docs", "tools", "examples"]
 target-version = "py311"
 
 [tool.ruff.format]
@@ -314,12 +364,12 @@ preview = true
 skip-magic-trailing-comma = true
 
 [tool.ruff.lint]
+dummy-variable-rgx = "^(_+|(_+[a-zA-Z0-9_]*[a-zA-Z0-9]+?))$"
 explicit-preview-rules = true
 extend-safe-fixes = ["TC"]
 extend-select = ["ASYNC119", "DOC402"]
 fixable = ["ALL"]
 ignore = [
-  "A003",
   "A005",
   "ANN401",
   "ARG001",
@@ -334,28 +384,17 @@ ignore = [
   "D103",
   "D104",
   "D105",
-  "D106",
   "D107",
   "D202",
-  "D205",
   "D415",
-  "DOC201",
   "E501",
   "FA100",
-  "FBT001",
-  "FBT002",
-  "FBT003",
-  "FIX002",
+  "FBT",
   "ISC001",
-  "PGH003",
   "PLC0415",
   "PLR0913",
-  "PLW0717",
   "PLW2901",
   "RUF012",
-  "RUF029",
-  "TD002",
-  "TD003",
   "UP037",
 ]
 preview = true
@@ -370,6 +409,9 @@ split-on-trailing-comma = false
 
 [tool.ruff.lint.flake8-tidy-imports]
 ban-relative-imports = "all"
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"__future__.annotations".msg = "Do not use `from __future__ import annotations`; quote TYPE_CHECKING-only annotations instead."
 
 [tool.ruff.lint.per-file-ignores]
 "__init__.py" = ["F401"]
@@ -444,9 +486,6 @@ module = ["google.cloud.*"]
 [tool.codespell]
 skip = "uv.lock"
 
-[tool.pyright]
-include = ["src/litestar_queues"]
-pythonVersion = "3.11"
-reportAssignmentType = "warning"
-reportOptionalMemberAccess = "warning"
-typeCheckingMode = "standard"
+[tool.zuban]
+files = ["src/litestar_queues"]
+mode = "mypy"

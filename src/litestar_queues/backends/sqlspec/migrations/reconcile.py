@@ -254,63 +254,66 @@ def _validate_reconcile_adapter(config: "Any", *, queue_settings: "Mapping[str, 
         raise MigrationError(str(exc)) from exc
 
 
-def _resolve_stores(context: "MigrationContext", config: "Any") -> "list[SQLSpecQueueStore]":
-    try:
-        queue_settings = _merged_queue_settings(context, config)
-        raw_queue_table = queue_settings.get("queue_table_name", DEFAULT_TABLE_NAME)
-        queue_table_name = validate_table_name(str(DEFAULT_TABLE_NAME if raw_queue_table is None else raw_queue_table))
-        stores: list[SQLSpecQueueStore] = [
-            create_queue_store(
-                cast("Any", config),
-                table_name=queue_table_name,
-                column_map=queue_settings.get("column_map"),
-                manage_schema=True,
-                terminal_ttl=queue_settings.get("terminal_ttl"),
-                native_uuid_id=queue_settings.get("native_uuid_id", False),
-                queue_store_class=queue_settings.get("queue_store_class"),
-            )
-        ]
-        if bool(queue_settings.get("event_history_enabled")):
-            configured_event_table = queue_settings.get("event_history_table_name")
-            event_history_table_name = str(configured_event_table) if configured_event_table is not None else None
-            extra_columns = _build_extra_columns(queue_settings.get("event_history_extra_columns"))
-            stores.append(
-                create_event_log_store(
-                    cast("Any", config),
-                    queue_table_name=queue_table_name,
-                    event_history_table_name=event_history_table_name,
-                    manage_schema=True,
-                    extra_columns=extra_columns,
-                )
-            )
-        coordination = validate_maintenance_coordination(queue_settings.get("maintenance_coordination", "table"))
-        if coordination != "advisory_lock":
-            configured_maintenance = queue_settings.get("maintenance_table_name")
-            maintenance_table_name = str(configured_maintenance) if configured_maintenance is not None else None
-            stores.append(
-                create_maintenance_store(
-                    cast("Any", config),
-                    queue_table_name=queue_table_name,
-                    maintenance_table_name=maintenance_table_name,
-                    manage_schema=True,
-                    queue_store_class=queue_settings.get("queue_store_class"),
-                )
-            )
-        configured_reservation = queue_settings.get("task_reservation_table_name")
-        task_reservation_table_name = str(configured_reservation) if configured_reservation is not None else None
+def _resolve_queue_stores(config: "Any", queue_settings: "Mapping[str, Any]") -> "list[SQLSpecQueueStore]":
+    raw_queue_table = queue_settings.get("queue_table_name", DEFAULT_TABLE_NAME)
+    queue_table_name = validate_table_name(str(DEFAULT_TABLE_NAME if raw_queue_table is None else raw_queue_table))
+    stores: list[SQLSpecQueueStore] = [
+        create_queue_store(
+            cast("Any", config),
+            table_name=queue_table_name,
+            column_map=queue_settings.get("column_map"),
+            manage_schema=True,
+            terminal_ttl=queue_settings.get("terminal_ttl"),
+            native_uuid_id=queue_settings.get("native_uuid_id", False),
+            queue_store_class=queue_settings.get("queue_store_class"),
+        )
+    ]
+    if bool(queue_settings.get("event_history_enabled")):
+        configured_event_table = queue_settings.get("event_history_table_name")
+        event_history_table_name = str(configured_event_table) if configured_event_table is not None else None
+        extra_columns = _build_extra_columns(queue_settings.get("event_history_extra_columns"))
         stores.append(
-            create_task_reservation_store(
+            create_event_log_store(
                 cast("Any", config),
                 queue_table_name=queue_table_name,
-                task_reservation_table_name=task_reservation_table_name,
+                event_history_table_name=event_history_table_name,
                 manage_schema=True,
+                extra_columns=extra_columns,
             )
         )
+    coordination = validate_maintenance_coordination(queue_settings.get("maintenance_coordination", "table"))
+    if coordination != "advisory_lock":
+        configured_maintenance = queue_settings.get("maintenance_table_name")
+        maintenance_table_name = str(configured_maintenance) if configured_maintenance is not None else None
+        stores.append(
+            create_maintenance_store(
+                cast("Any", config),
+                queue_table_name=queue_table_name,
+                maintenance_table_name=maintenance_table_name,
+                manage_schema=True,
+                queue_store_class=queue_settings.get("queue_store_class"),
+            )
+        )
+    configured_reservation = queue_settings.get("task_reservation_table_name")
+    task_reservation_table_name = str(configured_reservation) if configured_reservation is not None else None
+    stores.append(
+        create_task_reservation_store(
+            cast("Any", config),
+            queue_table_name=queue_table_name,
+            task_reservation_table_name=task_reservation_table_name,
+            manage_schema=True,
+        )
+    )
+    return stores
+
+
+def _resolve_stores(context: "MigrationContext", config: "Any") -> "list[SQLSpecQueueStore]":
+    try:
+        return _resolve_queue_stores(config, _merged_queue_settings(context, config))
     except MigrationError:
         raise
     except (QueueConfigurationError, SQLSpecError, KeyError, ValueError, TypeError) as exc:
         raise MigrationError(str(exc)) from exc
-    return stores
 
 
 def _build_extra_columns(declared: "Any") -> "tuple[EventHistoryExtraColumn, ...]":
@@ -364,23 +367,69 @@ def _resolve_index_query_schema(
     return "public"
 
 
+def _row_value(row: "Any", key: "str") -> "Any":
+    if isinstance(row, Mapping):
+        for candidate in (key, key.lower(), key.upper()):
+            if candidate in row:
+                return row[candidate]
+        return None
+    return getattr(row, key, None)
+
+
+def _has_equivalent_index(rows: "Sequence[Any]", target: "SchemaTarget", expected_columns: "tuple[str, ...]") -> "bool":
+    if not expected_columns:
+        return False
+    expected = tuple(col.strip().lower() for col in expected_columns)
+    target_table = target.table_name.lower()
+    target_schema = target.schema.lower() if target.schema is not None else None
+    for row in rows:
+        raw_table = _row_value(row, "table_name")
+        if not isinstance(raw_table, str) or raw_table.lower() != target_table:
+            continue
+        if target_schema is not None:
+            raw_schema = _row_value(row, "schema_name")
+            if isinstance(raw_schema, str) and raw_schema.lower() != target_schema:
+                continue
+        raw_columns = _row_value(row, "columns")
+        if not isinstance(raw_columns, str):
+            continue
+        parsed = tuple(part.strip().lower() for part in raw_columns.split(",") if part.strip())
+        if parsed == expected:
+            return True
+    return False
+
+
+def _has_companion_index(
+    rows: "Sequence[Any]", target: "SchemaTarget", index_name: "str", index_columns: "Mapping[str, tuple[str, ...]]"
+) -> "bool":
+    if metadata_has_index(rows, target.table_name, index_name, schema_name=target.schema):
+        return True
+    return _has_equivalent_index(rows, target, index_columns.get(index_name, ()))
+
+
 def _missing_companion_indexes(
-    companions: "Sequence[tuple[str, str]]", rows: "Sequence[Any]", target: "SchemaTarget"
+    companions: "Sequence[tuple[str, str]]",
+    rows: "Sequence[Any]",
+    target: "SchemaTarget",
+    index_columns: "Mapping[str, tuple[str, ...]]",
 ) -> "list[tuple[str, str]]":
     return [
         (index_name, ddl)
         for index_name, ddl in companions
-        if not metadata_has_index(rows, target.table_name, index_name, schema_name=target.schema)
+        if not _has_companion_index(rows, target, index_name, index_columns)
     ]
 
 
 def _raise_unresolved_indexes(
-    missing: "Sequence[tuple[str, str]]", after_rows: "Sequence[Any]", target: "SchemaTarget"
+    missing: "Sequence[tuple[str, str]]",
+    after_rows: "Sequence[Any]",
+    target: "SchemaTarget",
+    index_columns: "Mapping[str, tuple[str, ...]]",
 ) -> "None":
     unresolved = [
         index_name
         for index_name, _ddl in missing
-        if not metadata_has_index(after_rows, target.table_name, index_name, schema_name=target.schema)
+        if not _has_companion_index(after_rows, target, index_name, index_columns)
     ]
     if unresolved:
         joined = ", ".join(unresolved)
@@ -397,15 +446,16 @@ def _reconcile_companion_indexes_sync(
     companions = store.companion_indexes()
     if not companions:
         return
+    index_columns = store.companion_index_columns()
     query_schema = _resolve_index_query_schema(driver, config, store, target)
     rows = driver.data_dictionary.get_indexes(driver, table=target.table_name, schema=query_schema)
-    missing = _missing_companion_indexes(companions, rows, target)
+    missing = _missing_companion_indexes(companions, rows, target, index_columns)
     if not missing:
         return
     for _index_name, ddl in missing:
         driver.execute_script(ddl)
     after_rows = driver.data_dictionary.get_indexes(driver, table=target.table_name, schema=query_schema)
-    _raise_unresolved_indexes(missing, after_rows, target)
+    _raise_unresolved_indexes(missing, after_rows, target, index_columns)
 
 
 async def _reconcile_companion_indexes_async(
@@ -414,15 +464,16 @@ async def _reconcile_companion_indexes_async(
     companions = store.companion_indexes()
     if not companions:
         return
+    index_columns = store.companion_index_columns()
     query_schema = _resolve_index_query_schema(driver, config, store, target)
     rows = await driver.data_dictionary.get_indexes(driver, table=target.table_name, schema=query_schema)
-    missing = _missing_companion_indexes(companions, rows, target)
+    missing = _missing_companion_indexes(companions, rows, target, index_columns)
     if not missing:
         return
     for _index_name, ddl in missing:
         await driver.execute_script(ddl)
     after_rows = await driver.data_dictionary.get_indexes(driver, table=target.table_name, schema=query_schema)
-    _raise_unresolved_indexes(missing, after_rows, target)
+    _raise_unresolved_indexes(missing, after_rows, target, index_columns)
 
 
 def _resolve_events_schema_flags(events_store: "Any") -> "tuple[bool, bool]":

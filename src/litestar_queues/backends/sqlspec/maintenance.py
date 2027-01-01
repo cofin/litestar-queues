@@ -3,12 +3,18 @@
 import hashlib
 import struct
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from sqlspec import sql
 
 from litestar_queues.backends.sqlspec.schema import maintenance_table_name_for, validate_table_name
-from litestar_queues.backends.sqlspec.stores.base import SQLSpecQueueStore, _adapter_name, _validate_queue_store_class
+from litestar_queues.backends.sqlspec.stores.base import (
+    SQLSpecQueueStore,
+    _adapter_name,
+    _CompanionStoreMixin,
+    _oracle_ddl_block,
+    _validate_queue_store_class,
+)
 from litestar_queues.backends.sqlspec.stores.factory import _adapter_store_type
 
 if TYPE_CHECKING:
@@ -25,6 +31,9 @@ __all__ = (
     "create_maintenance_store",
     "resolve_maintenance_table_name",
 )
+
+_MAX_MAINTENANCE_STORE_CACHE = 64
+_MAINTENANCE_STORE_TYPES: "dict[type[SQLSpecQueueStore], type[SQLSpecMaintenanceStore]]" = {}
 
 
 @dataclass(slots=True)
@@ -64,7 +73,7 @@ def advisory_lock_keys(namespace: "str", name: "str") -> "tuple[int, int]":
     return classid, objid
 
 
-class SQLSpecMaintenanceStore(SQLSpecQueueStore):
+class SQLSpecMaintenanceStore(_CompanionStoreMixin):
     """SQLSpec statement store for distributed maintenance coordination.
 
     The table has one row per operation name carrying the current holder's
@@ -84,27 +93,6 @@ class SQLSpecMaintenanceStore(SQLSpecQueueStore):
         if not self._manage_schema:
             return ""
         return self._create_table_sql()
-
-    def companion_indexes(self) -> "tuple[tuple[str, str], ...]":
-        """Return empty companion index tuple (maintenance uses primary key only)."""
-        return ()
-
-    def create_statements(self) -> "list[str]":
-        """Return statements that create the maintenance coordination table."""
-        statement = self.create_table_statement()
-        return [statement] if statement else []
-
-    def prepare_schema_sync(self, driver: "Any") -> "None":
-        """Prevent inherited adapter queue stores from running queue schema prep."""
-
-    async def prepare_schema_async(self, driver: "Any") -> "None":
-        """Prevent inherited adapter queue stores from running queue schema prep."""
-
-    def reconcile_storage_options_sync(self, driver: "Any") -> "None":
-        """Prevent inherited Postgres or CockroachDB queue options from running on maintenance."""
-
-    async def reconcile_storage_options_async(self, driver: "Any") -> "None":
-        """Prevent inherited Postgres or CockroachDB queue options from running on maintenance."""
 
     def drop_statements(self) -> "list[str]":
         """Return statements that drop the maintenance coordination table."""
@@ -176,7 +164,7 @@ class SQLSpecMaintenanceStore(SQLSpecQueueStore):
 
     def _create_table_sql(self) -> "str":
         if self._is_oracle():
-            return _oracle_ddl_block(self._rendered_create(if_not_exists=False), ignored_code=-955)
+            return _oracle_ddl_block(self._rendered_create(if_not_exists=False), ignored_codes=-955)
         if self._is_tsql():
             columns = (
                 f"{self._quoted_col('name')} {self._indexed_text_type()} PRIMARY KEY, "
@@ -191,7 +179,7 @@ class SQLSpecMaintenanceStore(SQLSpecQueueStore):
 
     def _drop_table_sql(self) -> "str":
         if self._is_oracle():
-            return _oracle_ddl_block(f"DROP TABLE {self._quoted_table_name()}", ignored_code=-942)
+            return _oracle_ddl_block(f"DROP TABLE {self._quoted_table_name()}", ignored_codes=-942)
         if self._is_tsql():
             return f"IF OBJECT_ID(N'{self.table_name}', N'U') IS NOT NULL DROP TABLE {self._quoted_table_name()};"
         return self._to_sql(sql.drop_table(self.table_name).if_exists())
@@ -262,9 +250,21 @@ def _maintenance_store_type_for(adapter_store_type: "type[SQLSpecQueueStore]") -
     """
     if adapter_store_type is SQLSpecQueueStore:
         return SQLSpecMaintenanceStore
-    return type(
-        f"{adapter_store_type.__name__}Maintenance", (SQLSpecMaintenanceStore, adapter_store_type), {"__slots__": ()}
+    cached = _MAINTENANCE_STORE_TYPES.get(adapter_store_type)
+    if cached is not None:
+        return cached
+    store_type = cast(
+        "type[SQLSpecMaintenanceStore]",
+        type(
+            f"{adapter_store_type.__name__}Maintenance",
+            (SQLSpecMaintenanceStore, adapter_store_type),
+            {"__slots__": ()},
+        ),
     )
+    if len(_MAINTENANCE_STORE_TYPES) >= _MAX_MAINTENANCE_STORE_CACHE:
+        _MAINTENANCE_STORE_TYPES.clear()
+    _MAINTENANCE_STORE_TYPES[adapter_store_type] = store_type
+    return store_type
 
 
 def create_maintenance_store(
@@ -307,17 +307,3 @@ def resolve_maintenance_table_name(queue_table_name: "str", *, maintenance_table
     if maintenance_table_name is not None:
         return validate_table_name(maintenance_table_name)
     return maintenance_table_name_for(queue_table_name)
-
-
-def _oracle_ddl_block(statement: "str", *, ignored_code: "int") -> "str":
-    escaped = statement.replace("'", "''")
-    return f"""
-    BEGIN
-        EXECUTE IMMEDIATE '{escaped}';
-    EXCEPTION
-        WHEN OTHERS THEN
-            IF SQLCODE != {ignored_code} THEN
-                RAISE;
-            END IF;
-    END;
-    """

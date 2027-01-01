@@ -24,7 +24,6 @@ class ChannelsQueueEventSink:
     __slots__ = (
         "_channels_backend",
         "_lifecycle_opened",
-        "_lifecycle_resource",
         "_manage_lifecycle",
         "_max_payload_bytes",
         "_payload_size_estimator",
@@ -43,7 +42,6 @@ class ChannelsQueueEventSink:
         self._channels_backend = channels_backend
         self._manage_lifecycle = manage_lifecycle
         self._lifecycle_opened = False
-        self._lifecycle_resource: "object | None" = None
         self._max_payload_bytes = max_payload_bytes
         self._payload_size_estimator = payload_size_estimator
         publish_many = getattr(channels_backend, "publish_many", None)
@@ -77,12 +75,10 @@ class ChannelsQueueEventSink:
         if not self._manage_lifecycle or self._lifecycle_opened:
             return
         if isinstance(self._channels_backend, ChannelsPlugin):
-            resource = await self._channels_backend.__aenter__()
-            self._lifecycle_resource = resource
+            await self._channels_backend.__aenter__()
             self._lifecycle_opened = True
             return
         if await _call_optional_lifecycle(self._channels_backend, "on_startup"):
-            self._lifecycle_resource = self._channels_backend
             self._lifecycle_opened = True
 
     async def close(self) -> "None":
@@ -90,13 +86,10 @@ class ChannelsQueueEventSink:
         if not self._lifecycle_opened:
             return
         self._lifecycle_opened = False
-        try:
-            if isinstance(self._channels_backend, ChannelsPlugin):
-                await self._channels_backend.__aexit__(None, None, None)
-            else:
-                await _call_optional_lifecycle(self._channels_backend, "on_shutdown")
-        finally:
-            self._lifecycle_resource = None
+        if isinstance(self._channels_backend, ChannelsPlugin):
+            await self._channels_backend.__aexit__(None, None, None)
+        else:
+            await _call_optional_lifecycle(self._channels_backend, "on_shutdown")
 
     async def publish(self, event: "QueueEvent", *, channels: "Sequence[str]") -> "None":
         """Publish an event to Litestar Channels."""

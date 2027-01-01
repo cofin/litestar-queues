@@ -11,7 +11,6 @@ Two flavours of tests live here:
 """
 
 import asyncio
-import importlib
 import logging
 import sqlite3
 import sys
@@ -36,7 +35,6 @@ from litestar_queues.backends import InMemoryQueueBackend, get_queue_backend_cla
 from litestar_queues.backends.sqlspec import SQLSpecBackendConfig, SQLSpecQueueBackend, SQLSpecWorkerWakeupConfig
 from litestar_queues.backends.sqlspec.backend import _bridge_session, _transaction
 from litestar_queues.backends.sqlspec.extension import QUEUE_EXTENSION_NAME
-from litestar_queues.backends.sqlspec.schema import migration_directory
 from litestar_queues.backends.sqlspec.stores import create_queue_store
 from litestar_queues.backends.sqlspec.stores.aiomysql import AiomysqlQueueStore
 from litestar_queues.backends.sqlspec.stores.aiosqlite import AiosqliteQueueStore
@@ -1050,7 +1048,7 @@ async def test_sqlspec_backend_uses_spanner_update_ddl_for_event_log_schema_boot
 
 @pytest.mark.parametrize("config_type_name", ("OracleSyncConfig", "OracleAsyncConfig"))
 async def test_sqlspec_oracle_queue_schema_uses_retry_safe_version_compatible_ddl(config_type_name: "str") -> "None":
-    migration = importlib.import_module("litestar_queues.backends.sqlspec.migrations.0001_create_queue_tasks")
+    from litestar_queues.backends.sqlspec.migrations.reconcile import _resolve_stores
     from litestar_queues.backends.sqlspec.reservation import create_task_reservation_store
 
     config = _fake_adapter_config(
@@ -1074,14 +1072,17 @@ async def test_sqlspec_oracle_queue_schema_uses_retry_safe_version_compatible_dd
         .build(dialect=store.dialect_name)
         .sql
     )
+    stores = _resolve_stores(cast("Any", SimpleNamespace(config=config, extension_config={})), config)
     create_statements = [
         statement
-        for statement in await migration.up(SimpleNamespace(config=config))
+        for resolved_store in stores
+        for statement in resolved_store.create_statements()
         if "_maintenance" in statement or "_reservation" in statement
     ]
     drop_statements = [
         statement
-        for statement in await migration.down(SimpleNamespace(config=config))
+        for resolved_store in reversed(stores)
+        for statement in resolved_store.drop_statements()
         if "_maintenance" in statement or "_reservation" in statement
     ]
     assert len(create_statements) == 2
@@ -2188,59 +2189,6 @@ async def test_sqlspec_backend_uses_sqlspec_json_serializer(sqlspec_backend: "SQ
 def test_sqlspec_backend_does_not_create_sqlspec_litestar_plugin() -> "None":
     with pytest.raises(TypeError):
         SQLSpecQueueBackend(register_plugin=True)  # type: ignore[call-arg]
-
-
-async def test_sqlspec_backend_can_start_with_packaged_migrations(
-    tmp_path: "Path", sqlite_config_factory: "SqliteConfigFactory"
-) -> "None":
-    db_path = tmp_path / "migrated.db"
-
-    first_config = sqlite_config_factory(db_path)
-    await run_queue_migrations(first_config, migration_mode="versioned")
-
-    first = SQLSpecQueueBackend(backend_config=SQLSpecBackendConfig(sqlspec_config=first_config))
-    await first.open()
-    await first.create_schema()
-    await first.close()
-
-    second_config = sqlite_config_factory(db_path)
-    await run_queue_migrations(second_config, migration_mode="versioned")
-
-    second = SQLSpecQueueBackend(backend_config=SQLSpecBackendConfig(sqlspec_config=second_config))
-    await second.open()
-    await second.create_schema()
-    try:
-        record = await second.enqueue("tasks.migrated")
-    finally:
-        await second.close()
-
-    assert record.task_name == "tasks.migrated"
-
-    discovered = [
-        f"ext_{QUEUE_EXTENSION_NAME}_{path.name.split('_', maxsplit=1)[0]}"
-        for path in sorted(migration_directory().glob("[0-9]*.py"))
-    ]
-
-    with closing(sqlite3.connect(db_path)) as connection:
-        versions = [
-            row[0]
-            for row in connection.execute("SELECT version_num FROM ddl_migrations")
-            if str(row[0]).startswith(f"ext_{QUEUE_EXTENSION_NAME}_")
-        ]
-
-    assert versions == discovered
-
-    third_config = sqlite_config_factory(db_path)
-    await run_queue_migrations(third_config, migration_mode="versioned")
-
-    with closing(sqlite3.connect(db_path)) as connection:
-        after_second = [
-            row[0]
-            for row in connection.execute("SELECT version_num FROM ddl_migrations")
-            if str(row[0]).startswith(f"ext_{QUEUE_EXTENSION_NAME}_")
-        ]
-
-    assert after_second == discovered
 
 
 async def test_sqlspec_backend_can_start_with_default_reconcile_migrations(

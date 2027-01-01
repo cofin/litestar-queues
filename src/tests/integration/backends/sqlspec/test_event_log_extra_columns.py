@@ -1,6 +1,5 @@
 """Adopter-declared scoping columns on the SQLSpec event-history table."""
 
-import importlib
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -144,8 +143,10 @@ async def test_packaged_migration_ddl_matches_managed_schema(
     settings = config.get_migration_commands().extension_configs[QUEUE_EXTENSION_NAME]
     config.extension_config = {QUEUE_EXTENSION_NAME: settings}
 
-    migration = importlib.import_module("litestar_queues.backends.sqlspec.migrations.0001_create_queue_tasks")
-    statements = await migration.up(SimpleNamespace(config=config))
+    from litestar_queues.backends.sqlspec.migrations.reconcile import _resolve_stores
+
+    stores = _resolve_stores(cast("Any", SimpleNamespace(config=config, extension_config={})), config)
+    statements = [statement for store in stores for statement in store.create_statements()]
 
     expected = create_event_log_store(
         config, queue_table_name="queue_task", extra_columns=(_TENANT_COLUMN,)
@@ -176,8 +177,10 @@ async def test_packaged_migration_ddl_includes_dimensions(
     settings = config.get_migration_commands().extension_configs[QUEUE_EXTENSION_NAME]
     config.extension_config = {QUEUE_EXTENSION_NAME: settings}
 
-    migration = importlib.import_module("litestar_queues.backends.sqlspec.migrations.0001_create_queue_tasks")
-    statements = await migration.up(SimpleNamespace(config=config))
+    from litestar_queues.backends.sqlspec.migrations.reconcile import _resolve_stores
+
+    stores = _resolve_stores(cast("Any", SimpleNamespace(config=config, extension_config={})), config)
+    statements = [statement for store in stores for statement in store.create_statements()]
 
     create_table = next(s for s in statements if s.startswith("CREATE TABLE") and "event_history" in s)
     for dimension in ("scope", "scope_key", "actor", "entity"):

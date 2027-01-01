@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, ClassVar, Literal
 
 from litestar_queues._environment import TASK_ID_ENV
 from litestar_queues.exceptions import QueueConfigurationError
+from litestar_queues.execution.base import resolve_execution_config
 
 if TYPE_CHECKING:
     from litestar_queues.config import QueueConfig
@@ -110,12 +111,9 @@ def _execution_config_from_queue_config(config: "QueueConfig | None") -> "CloudR
     Raises:
         QueueConfigurationError: If no Cloud Run execution config is available.
     """
-    if config is not None:
-        if isinstance(config.execution_backend, CloudRunExecutionConfig):
-            return config.execution_backend
-        resolved = config.resolved_execution_backends().get("cloudrun")
-        if isinstance(resolved, CloudRunExecutionConfig):
-            return resolved
-
-    msg = "Cloud Run execution requires QueueConfig.execution_backend with a CloudRunExecutionConfig value."
-    raise QueueConfigurationError(msg)
+    return resolve_execution_config(
+        config,
+        CloudRunExecutionConfig,
+        backend_name="cloudrun",
+        error_message="Cloud Run execution requires QueueConfig.execution_backend with a CloudRunExecutionConfig value.",
+    )

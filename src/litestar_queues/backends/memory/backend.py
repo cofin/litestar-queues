@@ -6,18 +6,32 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from litestar_queues.backends._notification_wait import PendingNativeRead
+from litestar_queues.backends._transitions import (
+    ACTIVE_STATUSES,
+    apply_assign_worker,
+    apply_cancel_task,
+    apply_claim_task,
+    apply_complete_task,
+    apply_fail_task,
+    apply_finalize_external_dispatch,
+    apply_interrupt_task,
+    apply_release_external_dispatch,
+    apply_replace_execution_ref,
+    apply_reserve_external_dispatch,
+    apply_set_execution_ref,
+    apply_stale_recovery,
+    apply_touch_heartbeat,
+    build_new_record,
+    build_record_from_request,
+    expire_record,
+)
 from litestar_queues.backends.base import (
-    STALE_HEARTBEAT_ERROR,
+    NEXT_DUE_LOOKBACK_SECONDS,
     BaseQueueBackend,
     DispatchRepairCandidates,
-    attempts_consumed,
-    interruption_count,
     is_external_dispatch_reservation,
     normalize_task_list_query,
     record_matches_filters,
-    retry_schedule,
-    stale_requeue_error,
-    stale_requeue_priority,
 )
 from litestar_queues.backends.memory.event_log import InMemoryQueueEventLog
 from litestar_queues.exceptions import QueueConfigurationError
@@ -29,6 +43,7 @@ from litestar_queues.models import (
     StaleTaskRecoveryResult,
     TaskListPage,
     TaskReservation,
+    _ensure_utc_datetime,
 )
 
 if TYPE_CHECKING:
@@ -136,36 +151,33 @@ class InMemoryQueueBackend(BaseQueueBackend):
             The created or deduplicated queued task record.
         """
         async with self._lock:
-            if key is not None:
-                existing_id = self._keys.get(key)
-                if existing_id is not None:
-                    existing = self._records.get(existing_id)
-                    if existing is not None and not existing.is_terminal:
-                        return existing
+            with self._heartbeat_thread_lock:
+                if key is not None:
+                    existing_id = self._keys.get(key)
+                    if existing_id is not None:
+                        existing = self._records.get(existing_id)
+                        if existing is not None and not existing.is_terminal:
+                            return existing
 
-            now = _utc_now()
-            record = QueuedTaskRecord(
-                task_name=task_name,
-                args=args,
-                kwargs=dict(kwargs or {}),
-                queue=queue,
-                execution_backend=execution_backend,
-                execution_profile=execution_profile,
-                status="scheduled" if scheduled_at is not None and scheduled_at > _utc_now() else "pending",
-                priority=priority,
-                max_retries=max_retries,
-                scheduled_at=scheduled_at,
-                expires_at=expires_at,
-                key=key,
-                metadata=dict(metadata or {}),
-                created_at=now,
-                queued_at=now,
-            )
-            if id is not None:
-                record.id = id
-            self._records[record.id] = record
-            if key is not None:
-                self._keys[key] = record.id
+                record = build_new_record(
+                    task_name,
+                    args=args,
+                    kwargs=kwargs,
+                    queue=queue,
+                    priority=priority,
+                    max_retries=max_retries,
+                    scheduled_at=scheduled_at,
+                    expires_at=expires_at,
+                    key=key,
+                    execution_backend=execution_backend,
+                    execution_profile=execution_profile,
+                    metadata=metadata,
+                    now=_utc_now(),
+                    task_id=id,
+                )
+                self._records[record.id] = record
+                if key is not None:
+                    self._keys[key] = record.id
         await self.notify_new_task(record)
         return record
 
@@ -179,41 +191,22 @@ class InMemoryQueueBackend(BaseQueueBackend):
             return []
 
         records: "list[QueuedTaskRecord]" = []
-        now = _utc_now()
         async with self._lock:
-            for request in requests:
-                if request.key is not None:
-                    existing_id = self._keys.get(request.key)
-                    if existing_id is not None:
-                        existing = self._records.get(existing_id)
-                        if existing is not None and not existing.is_terminal:
-                            records.append(existing)
-                            continue
+            with self._heartbeat_thread_lock:
+                for request in requests:
+                    if request.key is not None:
+                        existing_id = self._keys.get(request.key)
+                        if existing_id is not None:
+                            existing = self._records.get(existing_id)
+                            if existing is not None and not existing.is_terminal:
+                                records.append(existing)
+                                continue
 
-                record_now = _utc_now()
-                record = QueuedTaskRecord(
-                    task_name=request.task_name,
-                    args=request.args,
-                    kwargs=dict(request.kwargs or {}),
-                    queue=request.queue,
-                    execution_backend=request.execution_backend,
-                    execution_profile=request.execution_profile,
-                    status=(
-                        "scheduled" if request.scheduled_at is not None and request.scheduled_at > now else "pending"
-                    ),
-                    priority=request.priority,
-                    max_retries=request.max_retries,
-                    scheduled_at=request.scheduled_at,
-                    expires_at=request.expires_at,
-                    key=request.key,
-                    metadata=dict(request.metadata or {}),
-                    created_at=record_now,
-                    queued_at=record_now,
-                )
-                self._records[record.id] = record
-                if request.key is not None:
-                    self._keys[request.key] = record.id
-                records.append(record)
+                    record = build_record_from_request(request, now=_utc_now())
+                    self._records[record.id] = record
+                    if request.key is not None:
+                        self._keys[request.key] = record.id
+                    records.append(record)
 
         await self.notify_new_tasks(records)
         self._record_enqueue_batch(len(requests))
@@ -275,26 +268,32 @@ class InMemoryQueueBackend(BaseQueueBackend):
     ) -> "QueuedTaskRecord | None":
         """Record the active worker owner on a fenced running task attempt."""
         async with self._lock:
-            record = self._records.get(task_id)
-            if record is None or record.status != "running" or record.retry_count != expected_retry_count:
-                return None
-            record.worker_id = worker_id
-            return record
+            with self._heartbeat_thread_lock:
+                record = self._records.get(task_id)
+                if record is None or not apply_assign_worker(
+                    record, worker_id=worker_id, expected_retry_count=expected_retry_count
+                ):
+                    return None
+                return record
 
     async def list_pending(
         self, *, limit: "int" = 1, queue: "str | None" = None, execution_backend: "str | None" = None
     ) -> "list[QueuedTaskRecord]":
         """Return due pending or scheduled tasks ordered for execution."""
-        due_records = [
-            record
-            for record in self._records.values()
-            if record.status in {"pending", "scheduled"}
-            and record.is_due
-            and not record.is_expired
-            and not is_external_dispatch_reservation(record.execution_ref)
-            and (queue is None or record.queue == queue)
-            and (execution_backend is None or record.execution_backend == execution_backend)
-        ]
+        if limit <= 0:
+            return []
+        now = _utc_now()
+        with self._heartbeat_thread_lock:
+            due_records = [
+                record
+                for record in self._records.values()
+                if record.status in ACTIVE_STATUSES
+                and (record.scheduled_at is None or _ensure_utc_datetime(record.scheduled_at) <= now)
+                and (record.expires_at is None or _ensure_utc_datetime(record.expires_at) > now)
+                and not is_external_dispatch_reservation(record.execution_ref)
+                and (queue is None or record.queue == queue)
+                and (execution_backend is None or record.execution_backend == execution_backend)
+            ]
         due_records.sort(key=lambda record: (-record.priority, record.queued_at, record.created_at, record.id.int))
         return due_records[:limit]
 
@@ -314,23 +313,15 @@ class InMemoryQueueBackend(BaseQueueBackend):
         async with self._lock:
             with self._heartbeat_thread_lock:
                 record = self._records.get(task_id)
-                if (
-                    record is None
-                    or record.status not in {"pending", "scheduled"}
-                    or not record.is_due
-                    or is_external_dispatch_reservation(record.execution_ref)
-                    or (expected_retry_count is not None and record.retry_count != expected_retry_count)
-                    or (expected_execution_ref is not None and record.execution_ref != expected_execution_ref)
-                ):
+                if record is None:
                     return None, None
-                now = _utc_now()
-                if record.execution_ref is None and record.expires_at is not None and record.expires_at <= now:
-                    _expire_record(record, now)
-                    return None, record
-                record.status = "running"
-                record.started_at = now
-                record.heartbeat_at = now
-                return record, None
+                claimed, expired = apply_claim_task(
+                    record,
+                    now=_utc_now(),
+                    expected_retry_count=expected_retry_count,
+                    expected_execution_ref=expected_execution_ref,
+                )
+                return (record, None) if claimed else ((None, record) if expired else (None, None))
 
     async def claim_many(
         self,
@@ -373,7 +364,7 @@ class InMemoryQueueBackend(BaseQueueBackend):
                 eligible: "list[QueuedTaskRecord]" = []
                 expired: "list[QueuedTaskRecord]" = []
                 for record in self._records.values():
-                    if record.status not in {"pending", "scheduled"}:
+                    if record.status not in ACTIVE_STATUSES:
                         continue
                     if queues and record.queue not in queues:
                         continue
@@ -383,7 +374,7 @@ class InMemoryQueueBackend(BaseQueueBackend):
                         continue
                     if record.expires_at is not None and record.expires_at <= now:
                         if record.execution_ref is None:
-                            _expire_record(record, now)
+                            expire_record(record, now)
                             expired.append(record)
                         continue
                     if record.scheduled_at is not None and record.scheduled_at > now:
@@ -417,22 +408,14 @@ class InMemoryQueueBackend(BaseQueueBackend):
         async with self._lock:
             with self._heartbeat_thread_lock:
                 record = self._records.get(task_id)
-                if record is None:
+                if record is None or not apply_complete_task(
+                    record,
+                    result=result,
+                    now=_utc_now(),
+                    expected_retry_count=expected_retry_count,
+                    expected_execution_ref=expected_execution_ref,
+                ):
                     return None
-                if (
-                    expected_retry_count is not None or expected_execution_ref is not None
-                ) and record.status != "running":
-                    return None
-                if expected_retry_count is not None and record.retry_count != expected_retry_count:
-                    return None
-                if expected_execution_ref is not None and record.execution_ref != expected_execution_ref:
-                    return None
-                now = _utc_now()
-                record.status = "completed"
-                record.completed_at = now
-                record.heartbeat_at = None
-                record.result = result
-                record.error = None
                 return record
 
     async def fail_task(
@@ -452,37 +435,19 @@ class InMemoryQueueBackend(BaseQueueBackend):
         async with self._lock:
             with self._heartbeat_thread_lock:
                 record = self._records.get(task_id)
-                if record is None:
+                if record is None or not apply_fail_task(
+                    record,
+                    error=error,
+                    retry=retry,
+                    now=_utc_now(),
+                    retry_at=retry_at,
+                    queued_at=queued_at,
+                    expected_retry_count=expected_retry_count,
+                    expected_execution_ref=expected_execution_ref,
+                    expected_status=expected_status,
+                    clear_execution_ref=clear_execution_ref,
+                ):
                     return None
-                if expected_status == "unclaimed":
-                    if record.status not in {"pending", "scheduled"}:
-                        return None
-                elif (
-                    expected_retry_count is not None or expected_execution_ref is not None
-                ) and record.status != "running":
-                    return None
-                if expected_retry_count is not None and record.retry_count != expected_retry_count:
-                    return None
-                if expected_execution_ref is not None and record.execution_ref != expected_execution_ref:
-                    return None
-
-                record.error = error
-                if retry and attempts_consumed(record) < record.max_retries:
-                    now = queued_at or _utc_now()
-                    record.retry_count += 1
-                    record.queued_at = now
-                    record.scheduled_at = retry_at
-                    record.status = "scheduled" if retry_at is not None and retry_at > now else "pending"
-                    record.started_at = None
-                    record.heartbeat_at = None
-                    if clear_execution_ref:
-                        record.execution_ref = None
-                    return record
-
-                now = _utc_now()
-                record.status = "failed"
-                record.completed_at = now
-                record.heartbeat_at = None
                 return record
 
     async def cancel_task(
@@ -497,20 +462,13 @@ class InMemoryQueueBackend(BaseQueueBackend):
         async with self._lock:
             with self._heartbeat_thread_lock:
                 record = self._records.get(task_id)
-                cancellable_statuses = (
-                    {"pending", "scheduled", "running"} if include_running else {"pending", "scheduled"}
+                return record is not None and apply_cancel_task(
+                    record,
+                    now=_utc_now(),
+                    include_running=include_running,
+                    expected_retry_count=expected_retry_count,
+                    expected_execution_ref=expected_execution_ref,
                 )
-                if (
-                    record is None
-                    or record.status not in cancellable_statuses
-                    or (expected_retry_count is not None and record.retry_count != expected_retry_count)
-                    or (expected_execution_ref is not None and record.execution_ref != expected_execution_ref)
-                ):
-                    return False
-                record.status = "cancelled"
-                record.completed_at = _utc_now()
-                record.heartbeat_at = None
-                return True
 
     async def interrupt_task(
         self, task_id: "UUID", *, expected_retry_count: "int", worker_id: "str", queued_at: "datetime"
@@ -519,23 +477,10 @@ class InMemoryQueueBackend(BaseQueueBackend):
         async with self._lock:
             with self._heartbeat_thread_lock:
                 record = self._records.get(task_id)
-                if (
-                    record is None
-                    or record.status != "running"
-                    or record.retry_count != expected_retry_count
-                    or record.worker_id != worker_id
+                if record is None or not apply_interrupt_task(
+                    record, expected_retry_count=expected_retry_count, worker_id=worker_id, queued_at=queued_at
                 ):
                     return None
-                record.status = "pending"
-                record.queued_at = queued_at
-                record.scheduled_at = None
-                record.started_at = None
-                record.heartbeat_at = None
-                record.completed_at = None
-                record.execution_ref = None
-                record.worker_id = None
-                record.metadata["interruptions"] = interruption_count(record) + 1
-                record.retry_count += 1
                 return record
 
     async def cancel_tasks(
@@ -548,21 +493,17 @@ class InMemoryQueueBackend(BaseQueueBackend):
         include_running: "bool" = False,
     ) -> "int":
         """Cancel all tasks matching the provided filter predicates."""
-        cancellable_statuses = {"pending", "scheduled", "running"} if include_running else {"pending", "scheduled"}
         cancelled = 0
+        now = _utc_now()
         async with self._lock:
             with self._heartbeat_thread_lock:
                 for record in self._records.values():
-                    if record.status not in cancellable_statuses:
-                        continue
                     if not record_matches_filters(
                         record, task_name=task_name, queue=queue, kwargs=kwargs, metadata=metadata
                     ):
                         continue
-                    record.status = "cancelled"
-                    record.completed_at = _utc_now()
-                    record.heartbeat_at = None
-                    cancelled += 1
+                    if apply_cancel_task(record, now=now, include_running=include_running):
+                        cancelled += 1
         return cancelled
 
     def _touch_heartbeats_sync(self, touches: "Sequence[HeartbeatTouch]") -> "HeartbeatTouchResult":
@@ -574,16 +515,10 @@ class InMemoryQueueBackend(BaseQueueBackend):
         with self._heartbeat_thread_lock:
             for touch in touches:
                 record = self._records.get(touch.task_id)
-                if record is None or record.status != "running":
+                if record is not None and apply_touch_heartbeat(record, touch, now=now):
+                    result.touched_task_ids.add(touch.task_id)
+                else:
                     result.missed_task_ids.add(touch.task_id)
-                    continue
-                if touch.expected_retry_count is not None and record.retry_count != touch.expected_retry_count:
-                    result.missed_task_ids.add(touch.task_id)
-                    continue
-                record.heartbeat_at = now
-                if touch.metadata_patch:
-                    record.metadata.update(touch.metadata_patch)
-                result.touched_task_ids.add(touch.task_id)
         return result
 
     def open_threaded_heartbeater(self) -> "ThreadedHeartbeater":
@@ -618,8 +553,10 @@ class InMemoryQueueBackend(BaseQueueBackend):
         self, *, stale_after: "timedelta", limit: "int | None" = None
     ) -> "StaleTaskRecoveryResult":
         """Recover running tasks whose heartbeats are older than ``stale_after``."""
-        cutoff = _utc_now() - stale_after
         result = StaleTaskRecoveryResult()
+        if limit is not None and limit <= 0:
+            return result
+        cutoff = _utc_now() - stale_after
         async with self._lock:
             with self._heartbeat_thread_lock:
                 candidates = [
@@ -630,31 +567,9 @@ class InMemoryQueueBackend(BaseQueueBackend):
                 candidates.sort(key=_stale_sort_key)
                 if limit is not None:
                     candidates = candidates[:limit]
+                policy = self._stale_requeue_priority_policy()
                 for record in candidates:
-                    requeue_on_stale = record.metadata.get("requeue_on_stale", True) is not False
-                    if requeue_on_stale and attempts_consumed(record) < record.max_retries:
-                        queued_at, retry_at = retry_schedule(record)
-                        record.status = "scheduled" if retry_at is not None else "pending"
-                        record.queued_at = queued_at
-                        record.scheduled_at = retry_at
-                        record.priority = stale_requeue_priority(record.priority, self._stale_requeue_priority_policy())
-                        record.started_at = None
-                        record.heartbeat_at = None
-                        record.execution_ref = None
-                        record.error = stale_requeue_error(record.error)
-                        record.retry_count += 1
-                        result.requeued += 1
-                        result.requeued_task_ids.append(record.id)
-                        continue
-                    record.status = "failed"
-                    record.completed_at = _utc_now()
-                    record.heartbeat_at = None
-                    record.error = STALE_HEARTBEAT_ERROR
-                    result.failed += 1
-                    result.failed_task_ids.append(record.id)
-                    if not requeue_on_stale:
-                        result.handler_needed += 1
-                        result.handler_needed_task_ids.append(record.id)
+                    apply_stale_recovery(record, now=_utc_now(), policy=policy, result=result)
         return result
 
     async def expire_overdue(self, *, limit: "int | None" = None) -> "list[QueuedTaskRecord]":
@@ -663,20 +578,23 @@ class InMemoryQueueBackend(BaseQueueBackend):
         Returns:
             Records transitioned during this call.
         """
+        if limit is not None and limit <= 0:
+            return []
         now = _utc_now()
         expired: "list[QueuedTaskRecord]" = []
         async with self._lock:
-            for record in self._records.values():
-                if limit is not None and len(expired) >= limit:
-                    break
-                if record.status not in {"pending", "scheduled"}:
-                    continue
-                if record.execution_ref is not None:
-                    continue
-                if record.expires_at is None or record.expires_at > now:
-                    continue
-                _expire_record(record, now)
-                expired.append(record)
+            with self._heartbeat_thread_lock:
+                for record in self._records.values():
+                    if limit is not None and len(expired) >= limit:
+                        break
+                    if record.status not in ACTIVE_STATUSES:
+                        continue
+                    if record.execution_ref is not None:
+                        continue
+                    if record.expires_at is None or record.expires_at > now:
+                        continue
+                    expire_record(record, now)
+                    expired.append(record)
         return expired
 
     async def list_dispatch_repair_candidates(
@@ -699,7 +617,7 @@ class InMemoryQueueBackend(BaseQueueBackend):
                     record
                     for record in self._records.values()
                     if record.execution_backend == execution_backend
-                    and record.status in {"pending", "scheduled"}
+                    and record.status in ACTIVE_STATUSES
                     and (record.expires_at is None or record.expires_at > now)
                 ),
                 key=lambda record: (record.dispatch_checked_at or record.created_at, str(record.id)),
@@ -727,7 +645,7 @@ class InMemoryQueueBackend(BaseQueueBackend):
                 or record.execution_backend != execution_backend
                 or record.retry_count != expected_retry_count
                 or record.execution_ref != expected_execution_ref
-                or record.status not in {"pending", "scheduled"}
+                or record.status not in ACTIVE_STATUSES
                 or (record.expires_at is not None and record.expires_at <= now)
             ):
                 return None
@@ -747,21 +665,17 @@ class InMemoryQueueBackend(BaseQueueBackend):
         now = _utc_now()
         async with self._lock:
             record = self._records.get(task_id)
-            if (
-                record is None
-                or record.status not in {"pending", "scheduled"}
-                or not record.is_due
-                or record.execution_ref is not None
-                or (expected_retry_count is not None and record.retry_count != expected_retry_count)
-            ):
+            if record is None:
                 return None
-            if record.expires_at is not None and record.expires_at <= now:
-                _expire_record(record, now)
-                return None
-            record.execution_backend = execution_backend
-            record.execution_profile = execution_profile
-            record.execution_ref = reservation_ref
-            return record
+            reserved = apply_reserve_external_dispatch(
+                record,
+                now=now,
+                execution_backend=execution_backend,
+                reservation_ref=reservation_ref,
+                execution_profile=execution_profile,
+                expected_retry_count=expected_retry_count,
+            )
+            return record if reserved else None
 
     async def clear_execution_ref(
         self, task_id: "UUID", expected_retry_count: "int", expected_execution_ref: "str"
@@ -769,14 +683,13 @@ class InMemoryQueueBackend(BaseQueueBackend):
         """Clear a fenced ``execution_ref`` on a pending or scheduled task."""
         async with self._lock:
             record = self._records.get(task_id)
-            if (
-                record is None
-                or record.status not in {"pending", "scheduled"}
-                or record.retry_count != expected_retry_count
-                or record.execution_ref != expected_execution_ref
+            if record is None or not apply_replace_execution_ref(
+                record,
+                expected_retry_count=expected_retry_count,
+                expected_execution_ref=expected_execution_ref,
+                execution_ref=None,
             ):
                 return None
-            record.execution_ref = None
         await self.notify_new_task(record)
         return record
 
@@ -786,14 +699,13 @@ class InMemoryQueueBackend(BaseQueueBackend):
         """Replace a fenced ``execution_ref`` on a pending or scheduled task."""
         async with self._lock:
             record = self._records.get(task_id)
-            if (
-                record is None
-                or record.status not in {"pending", "scheduled"}
-                or record.retry_count != expected_retry_count
-                or record.execution_ref != expected_execution_ref
+            if record is None or not apply_replace_execution_ref(
+                record,
+                expected_retry_count=expected_retry_count,
+                expected_execution_ref=expected_execution_ref,
+                execution_ref=execution_ref,
             ):
                 return None
-            record.execution_ref = execution_ref
             return record
 
     async def release_external_dispatch(
@@ -807,11 +719,13 @@ class InMemoryQueueBackend(BaseQueueBackend):
         """Release a provisional external-dispatch reservation back to the queue."""
         async with self._lock:
             record = self._records.get(task_id)
-            if record is None or record.execution_ref != reservation_ref:
+            if record is None or not apply_release_external_dispatch(
+                record,
+                reservation_ref=reservation_ref,
+                execution_backend=execution_backend,
+                execution_profile=execution_profile,
+            ):
                 return None
-            record.execution_backend = execution_backend
-            record.execution_profile = execution_profile
-            record.execution_ref = None
         await self.notify_new_task(record)
         return record
 
@@ -827,15 +741,14 @@ class InMemoryQueueBackend(BaseQueueBackend):
         """Commit the concrete provider ``execution_ref`` for a dispatch reservation."""
         async with self._lock:
             record = self._records.get(task_id)
-            if (
-                record is None
-                or record.execution_ref != reservation_ref
-                or record.status not in {"pending", "scheduled"}
+            if record is None or not apply_finalize_external_dispatch(
+                record,
+                reservation_ref=reservation_ref,
+                execution_backend=execution_backend,
+                execution_ref=execution_ref,
+                execution_profile=execution_profile,
             ):
                 return None
-            record.execution_backend = execution_backend
-            record.execution_profile = execution_profile
-            record.execution_ref = execution_ref
             return record
 
     async def set_execution_ref(
@@ -846,9 +759,12 @@ class InMemoryQueueBackend(BaseQueueBackend):
             record = self._records.get(task_id)
             if record is None:
                 return None
-            record.execution_backend = execution_backend
-            record.execution_profile = execution_profile
-            record.execution_ref = execution_ref
+            apply_set_execution_ref(
+                record,
+                execution_backend=execution_backend,
+                execution_ref=execution_ref,
+                execution_profile=execution_profile,
+            )
             return record
 
     async def set_execution_backend(
@@ -859,24 +775,31 @@ class InMemoryQueueBackend(BaseQueueBackend):
             record = self._records.get(task_id)
             if record is None:
                 return None
-            record.execution_backend = execution_backend
-            record.execution_profile = execution_profile
-            record.execution_ref = None
+            apply_set_execution_ref(
+                record, execution_backend=execution_backend, execution_ref=None, execution_profile=execution_profile
+            )
         await self.notify_new_task(record)
         return record
 
     async def list_running_external(self, *, limit: "int | None" = None) -> "list[QueuedTaskRecord]":
         """Return non-terminal tasks carrying an external ``execution_ref``."""
-        records = [
-            record for record in self._records.values() if not record.is_terminal and record.execution_ref is not None
-        ]
+        if limit is not None and limit <= 0:
+            return []
+        with self._heartbeat_thread_lock:
+            records = [
+                record
+                for record in self._records.values()
+                if not record.is_terminal and record.execution_ref is not None
+            ]
         records.sort(key=lambda record: (record.started_at or record.created_at, str(record.id)))
         return records[:limit] if limit is not None else records
 
     async def get_statistics(self, *, queue: "str | None" = None) -> "QueueStatistics":
         """Return aggregate task counts grouped by status."""
         statistics = QueueStatistics()
-        for record in self._records.values():
+        with self._heartbeat_thread_lock:
+            records = list(self._records.values())
+        for record in records:
             if queue is not None and record.queue != queue:
                 continue
             setattr(statistics, record.status, getattr(statistics, record.status) + 1)
@@ -886,26 +809,33 @@ class InMemoryQueueBackend(BaseQueueBackend):
         self, task_name: "str", *, since: "datetime | None" = None, limit: "int" = 10
     ) -> "list[QueuedTaskRecord]":
         """Return recent completed records for ``task_name`` ordered newest first."""
-        records = [
-            record
-            for record in self._records.values()
-            if record.task_name == task_name
-            and record.status == "completed"
-            and record.completed_at is not None
-            and (since is None or record.completed_at >= since)
-        ]
+        if limit <= 0:
+            return []
+        since_utc = _ensure_utc_datetime(since) if since is not None else None
+        with self._heartbeat_thread_lock:
+            records = [
+                record
+                for record in self._records.values()
+                if record.task_name == task_name
+                and record.status == "completed"
+                and record.completed_at is not None
+                and (since_utc is None or record.completed_at >= since_utc)
+            ]
         records.sort(key=lambda record: record.completed_at or record.created_at, reverse=True)
         return records[:limit]
 
     async def cleanup_terminal(self, before: "datetime", *, limit: "int | None" = None) -> "int":
         """Delete terminal task records completed before ``before``."""
+        if limit is not None and limit <= 0:
+            return 0
+        before_utc = _ensure_utc_datetime(before)
         removed = 0
         async with self._lock:
             with self._heartbeat_thread_lock:
                 candidates = [
                     record
                     for record in self._records.values()
-                    if record.is_terminal and record.completed_at is not None and record.completed_at < before
+                    if record.is_terminal and record.completed_at is not None and record.completed_at < before_utc
                 ]
                 candidates.sort(key=lambda record: (record.completed_at, str(record.id)))
                 if limit is not None:
@@ -982,34 +912,30 @@ class InMemoryQueueBackend(BaseQueueBackend):
 
     async def notify_new_task(self, record: "QueuedTaskRecord") -> "None":
         """Signal in-process worker waiters when ``record`` is due."""
-        if record.status in {"pending", "scheduled"} and record.is_due:
+        if record.status in ACTIVE_STATUSES and record.is_due:
             self._notification_event.set()
             self._record_wakeup_emitted()
 
-    async def wait_for_wakeups(self, timeout: "float | None" = None) -> "bool":
-        """Wait for a task wakeup notification or until ``timeout`` elapses."""
-        if not self._pending_read.has_pending and self._notification_event.is_set():
-            self._notification_event.clear()
+    @staticmethod
+    async def _wait_event(pending_read: "PendingNativeRead", event: "asyncio.Event", timeout: "float | None") -> "bool":
+        if not pending_read.has_pending and event.is_set():
+            event.clear()
             return True
-        task = await self._pending_read.race(self._notification_event.wait, timeout)
-        if task is None:
+        task = await pending_read.race(event.wait, timeout)
+        if task is None or task.cancelled():
             return False
         task.result()
-        self._notification_event.clear()
+        event.clear()
         return True
+
+    async def wait_for_wakeups(self, timeout: "float | None" = None) -> "bool":
+        """Wait for a task wakeup notification or until ``timeout`` elapses."""
+        return await self._wait_event(self._pending_read, self._notification_event, timeout)
 
     async def wait_for_worker_control(self, *, worker_id: "str", timeout: "float | None" = None) -> "bool":
         """Wait for a worker-control notification or until ``timeout`` elapses."""
         del worker_id
-        if not self._control_pending_read.has_pending and self._control_event.is_set():
-            self._control_event.clear()
-            return True
-        task = await self._control_pending_read.race(self._control_event.wait, timeout)
-        if task is None:
-            return False
-        task.result()
-        self._control_event.clear()
-        return True
+        return await self._wait_event(self._control_pending_read, self._control_event, timeout)
 
     async def time_until_next_due(self, *, queues: "tuple[str, ...]" = ()) -> "float | None":
         """Return seconds until the earliest not-yet-due pending/scheduled record.
@@ -1019,13 +945,15 @@ class InMemoryQueueBackend(BaseQueueBackend):
             upcoming scheduled work.
         """
         now = _utc_now()
+        lookback = now - timedelta(seconds=NEXT_DUE_LOOKBACK_SECONDS)
         async with self._lock:
             upcoming = [
                 record.scheduled_at
                 for record in self._records.values()
-                if record.status in {"pending", "scheduled"}
+                if record.status in ACTIVE_STATUSES
                 and record.scheduled_at is not None
-                and record.scheduled_at > now
+                and record.scheduled_at > lookback
+                and (record.expires_at is None or record.expires_at > now)
                 and (not queues or record.queue in queues)
             ]
         if not upcoming:
@@ -1066,9 +994,3 @@ def _stale_sort_key(record: "QueuedTaskRecord") -> "tuple[datetime, str]":
 
 def _utc_now() -> "datetime":
     return datetime.now(UTC)
-
-
-def _expire_record(record: "QueuedTaskRecord", completed_at: "datetime") -> "None":
-    record.status = "expired"
-    record.completed_at = completed_at
-    record.heartbeat_at = None

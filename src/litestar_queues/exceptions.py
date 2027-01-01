@@ -136,8 +136,11 @@ class MissingDependencyError(QueueError, ImportError):
             package: The missing import package.
             install_package: Optional package or extra to install.
         """
-        install_name = install_package or package
-        super().__init__(
-            f"Package {package!r} is not installed but required. Install it with "
-            f"'pip install litestar-queues[{install_name}]' or install {install_name!r} separately."
-        )
+        if install_package is not None:
+            message = (
+                f"Package {package!r} is not installed but required. Install it with "
+                f"'pip install litestar-queues[{install_package}]' or install {package!r} separately."
+            )
+        else:
+            message = f"Package {package!r} is not installed but required. Install it with 'pip install {package}'."
+        super().__init__(message)

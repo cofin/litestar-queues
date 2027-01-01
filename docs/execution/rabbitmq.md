@@ -66,7 +66,7 @@ config = QueueConfig(
 
 ## Running the Dispatcher & Quorum Queue Consumers
 
-Start the dispatcher (`litestar queues run`) and one or more RabbitMQ consumer processes (`litestar queues run-consumer --backend rabbitmq`):
+Start the dispatcher (`litestar queues run`) and one or more RabbitMQ consumer processes (`litestar queues run-consumer --backend rabbitmq`). Running `litestar queues` commands requires the `cli` extra (`litestar-queues[rabbitmq,cli]`):
 
 ```bash
 litestar --app my_app.main:app queues run

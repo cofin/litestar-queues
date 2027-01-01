@@ -1,9 +1,8 @@
 """Queue backend registry and factory functions."""
 
-from importlib import import_module
-from inspect import signature
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING
 
+from litestar_queues._registry import _BackendRegistry
 from litestar_queues.config import QueueBackendConfig, QueueConfig, queue_backend_name
 
 if TYPE_CHECKING:
@@ -12,8 +11,6 @@ if TYPE_CHECKING:
     from litestar_queues.backends.base import BaseQueueBackend
 
 __all__ = ("get_queue_backend", "get_queue_backend_class", "list_queue_backends", "queue_backend")
-
-_queue_backend_registry: "dict[str, type[BaseQueueBackend]]" = {}
 
 _BUILTIN_BACKENDS: "dict[str, str]" = {
     "advanced-alchemy": "litestar_queues.backends.advanced_alchemy:SQLAlchemyBackend",
@@ -24,6 +21,22 @@ _BUILTIN_BACKENDS: "dict[str, str]" = {
     "valkey": "litestar_queues.backends.valkey:ValkeyQueueBackend",
 }
 
+_BUILTIN_BACKEND_EXTRAS: "dict[str, tuple[tuple[str, ...], str]]" = {
+    "advanced-alchemy": (("advanced_alchemy", "sqlalchemy"), "advanced-alchemy"),
+    "redis": (("redis",), "redis"),
+    "sqlspec": (("sqlspec", "sqlglot"), "sqlspec"),
+    "valkey": (("valkey",), "valkey"),
+}
+
+_REGISTRY: "_BackendRegistry[BaseQueueBackend]" = _BackendRegistry(
+    kind="queue",
+    config_kwarg="backend_config",
+    config_label="backend",
+    builtins=_BUILTIN_BACKENDS,
+    extras=_BUILTIN_BACKEND_EXTRAS,
+)
+_queue_backend_registry = _REGISTRY.entries
+
 
 def queue_backend(name: "str") -> "Callable[[type[BaseQueueBackend]], type[BaseQueueBackend]]":
     """Decorator to register a queue backend class with a short name.
@@ -31,12 +44,7 @@ def queue_backend(name: "str") -> "Callable[[type[BaseQueueBackend]], type[BaseQ
     Returns:
         A decorator that registers the backend class.
     """
-
-    def decorator(cls: "type[BaseQueueBackend]") -> "type[BaseQueueBackend]":
-        _queue_backend_registry[name] = cls
-        return cls
-
-    return decorator
+    return _REGISTRY.register_decorator(name)
 
 
 def get_queue_backend_class(backend_path: "str") -> "type[BaseQueueBackend]":
@@ -51,24 +59,7 @@ def get_queue_backend_class(backend_path: "str") -> "type[BaseQueueBackend]":
     Raises:
         ValueError: If a short backend name is unknown.
     """
-    if backend_path in _queue_backend_registry:
-        return _queue_backend_registry[backend_path]
-
-    if backend_path in _BUILTIN_BACKENDS:
-        module_path, class_name = _BUILTIN_BACKENDS[backend_path].split(":", 1)
-        module = import_module(module_path)
-        backend_class = _backend_class(getattr(module, class_name))
-        _queue_backend_registry[backend_path] = backend_class
-        return backend_class
-
-    if "." not in backend_path:
-        available = sorted({*_queue_backend_registry, *_BUILTIN_BACKENDS})
-        msg = f"Unknown queue backend: {backend_path!r}. Available: {available}"
-        raise ValueError(msg)
-
-    module_path, class_name = backend_path.rsplit(".", 1)
-    module = import_module(module_path)
-    return _backend_class(getattr(module, class_name))
+    return _REGISTRY.get_class(backend_path)
 
 
 def get_queue_backend(
@@ -83,27 +74,13 @@ def get_queue_backend(
         TypeError: If a typed backend config selects a backend class that does
             not accept ``backend_config``.
     """
-    backend_config = None if isinstance(backend, str) else backend
-    backend_class = get_queue_backend_class(queue_backend_name(backend))
-    backend_kwargs: "dict[str, Any]" = {"config": config}
-    if backend_config is not None:
-        backend_kwargs["backend_config"] = backend_config
-
-    init_signature = signature(backend_class.__init__)
-    accepts_kwargs = any(param.kind == param.VAR_KEYWORD for param in init_signature.parameters.values())
-    if backend_config is not None and not accepts_kwargs and "backend_config" not in init_signature.parameters:
-        msg = f"{backend_class.__name__} must accept backend_config when selected by a typed backend config."
-        raise TypeError(msg)
-    if not accepts_kwargs:
-        backend_kwargs = {key: value for key, value in backend_kwargs.items() if key in init_signature.parameters}
-
-    return backend_class(**backend_kwargs)
+    return _REGISTRY.instantiate(
+        backend_name=queue_backend_name(backend),
+        typed_config=None if isinstance(backend, str) else backend,
+        config=config,
+    )
 
 
 def list_queue_backends() -> "list[str]":
     """Return registered queue backend names (built-ins + dynamically registered)."""
-    return sorted({*_queue_backend_registry, *_BUILTIN_BACKENDS})
-
-
-def _backend_class(value: "Any") -> "type[BaseQueueBackend]":
-    return cast("type[BaseQueueBackend]", value)
+    return _REGISTRY.list_names()

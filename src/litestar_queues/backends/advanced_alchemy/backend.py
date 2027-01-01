@@ -294,9 +294,10 @@ class SQLAlchemyBackend(BaseQueueBackend):
         Returns:
             The created or deduplicated queued task record.
         """
+        created = False
         try:
             async with self._operation() as service:
-                record = await service.enqueue(
+                record, created = await service.enqueue_with_created(
                     task_name,
                     args=args,
                     kwargs=dict(kwargs or {}),
@@ -319,7 +320,9 @@ class SQLAlchemyBackend(BaseQueueBackend):
             if existing is None or existing.is_terminal:
                 raise
             record = existing
-        await self.notify_new_task(record)
+        if created:
+            self._increment_queue_metric("enqueue")
+            await self.notify_new_task(record)
         return record
 
     async def enqueue_many(self, requests: "Sequence[TaskRequest]") -> "list[QueuedTaskRecord]":
@@ -331,9 +334,10 @@ class SQLAlchemyBackend(BaseQueueBackend):
         if not requests:
             return []
         async with self._operation() as service:
-            records = await service.enqueue_many(requests)
-        self._increment_queue_metric("enqueue", float(len(records)))
-        await self.notify_new_tasks(records)
+            records, created_records = await service.enqueue_many_with_created(requests)
+        if created_records:
+            self._increment_queue_metric("enqueue", float(len(created_records)))
+            await self.notify_new_tasks(created_records)
         self._record_enqueue_batch(len(requests))
         return records
 
@@ -523,7 +527,7 @@ class SQLAlchemyBackend(BaseQueueBackend):
     ) -> "QueuedTaskRecord | None":
         """Record a task failure and either schedule a retry or mark it ``failed``."""
         async with self._operation() as service:
-            return await service.fail_task(
+            record = await service.fail_task(
                 task_id,
                 error,
                 retry=retry,
@@ -534,6 +538,9 @@ class SQLAlchemyBackend(BaseQueueBackend):
                 expected_status=expected_status,
                 clear_execution_ref=clear_execution_ref,
             )
+        if record is not None and record.status in {"pending", "scheduled"}:
+            await self.notify_new_task(record)
+        return record
 
     async def assign_worker(
         self, task_id: "UUID", *, worker_id: "str", expected_retry_count: "int"
@@ -547,9 +554,12 @@ class SQLAlchemyBackend(BaseQueueBackend):
     ) -> "QueuedTaskRecord | None":
         """Return a running task interrupted during worker shutdown to ``pending``."""
         async with self._operation() as service:
-            return await service.interrupt_task(
+            record = await service.interrupt_task(
                 task_id, expected_retry_count=expected_retry_count, worker_id=worker_id, queued_at=queued_at
             )
+        if record is not None:
+            await self.notify_new_task(record)
+        return record
 
     async def cancel_task(
         self,
@@ -743,16 +753,20 @@ class SQLAlchemyBackend(BaseQueueBackend):
     async def wait_for_wakeups(self, timeout: "float | None" = None) -> "bool":
         """Wait for a PostgreSQL worker wakeup marker when configured.
 
+        Due rows are checked only when the listener opens or reconnects. Rows
+        committed without sending a wakeup are picked up by the worker's next
+        claim pass.
+
         Returns:
-            True when a wakeup marker or due-row reconciliation is observed.
+            True when a wakeup marker or due-row check on connect is observed.
         """
         if not self._notifications_supported():
             return await super().wait_for_wakeups(timeout=timeout)
         if self._notification_listener is None:
             self._notification_listener = self._create_notification_listener()
         listener = self._notification_listener
-        await listener.start()
-        if await self._has_due_tasks():
+        reconnected = await listener.start()
+        if reconnected and await self._has_due_tasks():
             self._increment_queue_metric("poll_fallback")
             return True
         if self._event_poll_interval is None:

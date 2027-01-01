@@ -12,7 +12,7 @@ from types import TracebackType
 from typing import TYPE_CHECKING, Any, Self, TypeVar, cast
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable
 
     OPENTELEMETRY_INSTALLED: bool
     OtelMeter: Any
@@ -98,31 +98,20 @@ def asyncapi_message(*args: "Any", **kwargs: "Any") -> "Callable[[_AsyncAPITarge
     return cast("Callable[[_AsyncAPITargetT], _AsyncAPITargetT]", decorator_factory(*args, **kwargs))
 
 
+def _noop(self: "object", *_args: "Any", **_kwargs: "Any") -> "None":
+    return None
+
+
 class _FallbackSpan:
     """Fallback OpenTelemetry span shim."""
 
     __slots__ = ()
 
-    def set_attribute(self, key: "str", value: "Any") -> "None":
-        return None
-
-    def set_attributes(self, attributes: "Mapping[str, Any]") -> "None":
-        return None
-
-    def record_exception(
-        self,
-        exception: "BaseException",
-        attributes: "Mapping[str, Any] | None" = None,
-        timestamp: "int | None" = None,
-        escaped: "bool" = False,
-    ) -> "None":
-        return None
-
-    def set_status(self, status: "Any", description: "str | None" = None) -> "None":
-        return None
-
-    def end(self, end_time: "int | None" = None) -> "None":
-        return None
+    set_attribute = _noop
+    set_attributes = _noop
+    record_exception = _noop
+    set_status = _noop
+    end = _noop
 
     def is_recording(self) -> "bool":
         return False
@@ -136,22 +125,19 @@ class _FallbackSpan:
         return None
 
 
+class _OtelMetric:
+    __slots__ = ()
+
+    add = _noop
+    record = _noop
+
+
 class _FallbackTracer:
     """Fallback OpenTelemetry tracer shim."""
 
     __slots__ = ()
 
-    def start_span(
-        self,
-        name: "str",
-        context: "Any" = None,
-        kind: "Any" = None,
-        attributes: "Mapping[str, Any] | None" = None,
-        links: "Any" = None,
-        start_time: "Any" = None,
-        record_exception: "bool" = True,
-        set_status_on_exception: "bool" = True,
-    ) -> "_FallbackSpan":
+    def start_span(self, *_args: "Any", **_kwargs: "Any") -> "_FallbackSpan":
         return _FallbackSpan()
 
 
@@ -160,24 +146,12 @@ class _FallbackMeter:
 
     __slots__ = ()
 
-    def create_counter(self, *_args: "Any", **_kwargs: "Any") -> "Any":
+    def _metric(self, *_args: "Any", **_kwargs: "Any") -> "_OtelMetric":
         return _OtelMetric()
 
-    def create_up_down_counter(self, *_args: "Any", **_kwargs: "Any") -> "Any":
-        return _OtelMetric()
-
-    def create_histogram(self, *_args: "Any", **_kwargs: "Any") -> "Any":
-        return _OtelMetric()
-
-
-class _OtelMetric:
-    __slots__ = ()
-
-    def add(self, *_args: "Any", **_kwargs: "Any") -> "None":
-        return None
-
-    def record(self, *_args: "Any", **_kwargs: "Any") -> "None":
-        return None
+    create_counter = _metric
+    create_up_down_counter = _metric
+    create_histogram = _metric
 
 
 class _FallbackSpanKind:
@@ -215,78 +189,46 @@ class _FallbackStatus:
 class _TraceModule:
     __slots__ = ()
 
-    def get_tracer(
-        self,
-        instrumenting_module_name: "str",
-        instrumenting_library_version: "str | None" = None,
-        schema_url: "str | None" = None,
-        tracer_provider: "Any" = None,
-    ) -> "_FallbackTracer":
-        return _FallbackTracer()
+    set_span_in_context = _noop
 
-    def set_span_in_context(self, span: "Any", context: "Any" = None) -> "Any":
-        return None
+    def get_tracer(self, *_args: "Any", **_kwargs: "Any") -> "_FallbackTracer":
+        return _FallbackTracer()
 
 
 class _ContextModule:
     __slots__ = ()
 
-    def attach(self, context: "Any") -> "Any":
-        return None
-
-    def detach(self, token: "Any") -> "None":
-        return None
+    attach = _noop
+    detach = _noop
 
 
 class _MetricsModule:
     __slots__ = ()
 
-    def get_meter(
-        self, name: "str", version: "str | None" = None, schema_url: "str | None" = None, meter_provider: "Any" = None
-    ) -> "_FallbackMeter":
+    def get_meter(self, *_args: "Any", **_kwargs: "Any") -> "_FallbackMeter":
         return _FallbackMeter()
 
 
 class _PropagateModule:
     __slots__ = ()
 
-    def inject(self, carrier: "dict[str, str]") -> "None":
-        return None
-
-    def extract(self, carrier: "Mapping[str, str]") -> "Any | None":
-        return None
+    inject = _noop
+    extract = _noop
 
 
 class _PrometheusMetric:
     __slots__ = ()
 
-    def __init__(
-        self,
-        name: "str",
-        documentation: "str",
-        labelnames: "tuple[str, ...]" = (),
-        namespace: "str" = "",
-        subsystem: "str" = "",
-        unit: "str" = "",
-        registry: "Any" = None,
-        **_: "Any",
-    ) -> "None":
+    def __init__(self, *_args: "Any", **_kwargs: "Any") -> "None":
         return None
 
     def labels(self, *_labelvalues: "str", **_labelkwargs: "str") -> "_PrometheusMetric":
         return self
 
-    def inc(self, amount: "float" = 1) -> "None":
-        return None
-
-    def dec(self, amount: "float" = 1) -> "None":
-        return None
-
-    def set(self, value: "float") -> "None":
-        return None
-
-    def observe(self, amount: "float") -> "None":
-        return None
+    inc = _noop
+    dec = _noop
+    set = _noop
+    observe = _noop
 
 
 class _FallbackCounter(_PrometheusMetric):

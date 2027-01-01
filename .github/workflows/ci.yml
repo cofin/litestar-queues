@@ -52,7 +52,7 @@ jobs:
       - name: Run mypy
         run: uv run mypy
 
-  pyright:
+  zuban:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -68,8 +68,8 @@ jobs:
       - name: Install dependencies
         run: make install
 
-      - name: Run pyright
-        run: uv run pyright
+      - name: Run zuban
+        run: uv run zuban check
 
   slotscheck:
     runs-on: ubuntu-latest
@@ -102,6 +102,72 @@ jobs:
       coverage: ${{ matrix.python-version == '3.14' }}
       python-version: ${{ matrix.python-version }}
       timeout: 60
+
+  test_bare_install:
+    name: "bare install (no extras)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v8.3.2
+
+      - name: Set up Python
+        run: uv python install 3.14
+
+      - name: Install bare package and smoke-check imports
+        run: |
+          uv venv .venv-bare --python 3.14
+          uv pip install --python .venv-bare/bin/python .
+          uv pip uninstall --python .venv-bare/bin/python click rich rich-click
+          .venv-bare/bin/python - <<'PY'
+          import sys
+          from litestar import Litestar
+          import litestar_queues
+          from litestar_queues import QueuePlugin
+          from litestar_queues.exceptions import MissingDependencyError
+
+          app = Litestar(plugins=[QueuePlugin()])
+          assert app is not None
+          for forbidden in ("click", "rich", "rich_click", "uvicorn"):
+              assert forbidden not in sys.modules, f"{forbidden} imported on bare install"
+          try:
+              import litestar_queues._cli
+          except MissingDependencyError as exc:
+              assert "litestar-queues[cli]" in str(exc), str(exc)
+          else:
+              raise AssertionError("Expected MissingDependencyError when click is absent")
+          PY
+
+  test_litestar_main:
+    name: "test (litestar@main)"
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v8.3.2
+
+      - name: Set up Python
+        run: uv python install 3.14
+
+      - name: Install dependencies against litestar@main
+        run: |
+          uv sync --all-extras --group tests --group examples
+          uv pip install --python .venv/bin/python --prerelease=if-necessary "litestar @ git+https://github.com/litestar-org/litestar.git@main"
+
+      - name: Run unit tests against litestar@main
+        run: >-
+          uv run --no-sync pytest src/tests/unit
+          -W error::litestar.exceptions.LitestarDeprecationWarning
+          -n 2 --dist loadgroup
 
   test_server_processes:
     name: "server processes (${{ matrix.os }}, python ${{ matrix.python-version }})"
@@ -189,7 +255,7 @@ jobs:
         run: uv python install 3.14
 
       - name: Install dependencies
-        run: uv sync --group docs
+        run: uv sync --group docs --extra cli
 
       - name: Build and verify docs
         run: |

@@ -2,14 +2,16 @@
 
 import asyncio
 from contextlib import suppress
-from importlib import import_module
 from typing import TYPE_CHECKING, Any, ClassVar
-from uuid import UUID
 
 from litestar_queues.consumer import TaskExitCode, consume_one
-from litestar_queues.events.sinks import _select_lifecycle_error
-from litestar_queues.exceptions import MissingDependencyError, QueueConfigurationError, QueueDispatchError
-from litestar_queues.execution.base import BaseConsumerExecutionBackend
+from litestar_queues.exceptions import QueueConfigurationError
+from litestar_queues.execution.base import (
+    ATTEMPT_METADATA_KEY,
+    BaseConsumerExecutionBackend,
+    _close_resources,
+    _import_optional_module,
+)
 from litestar_queues.execution.rabbitmq.config import RabbitMQExecutionConfig, _execution_config_from_queue_config
 
 if TYPE_CHECKING:
@@ -19,7 +21,7 @@ if TYPE_CHECKING:
 
 __all__ = ("RabbitMQExecutionBackend",)
 
-ATTEMPT_HEADER = "litestar_queues_attempt"
+ATTEMPT_HEADER = ATTEMPT_METADATA_KEY
 
 
 class RabbitMQExecutionBackend(BaseConsumerExecutionBackend):
@@ -54,36 +56,19 @@ class RabbitMQExecutionBackend(BaseConsumerExecutionBackend):
         self._setup_lock = asyncio.Lock()
 
     @property
-    def is_external(self) -> "bool":
-        """Whether this backend dispatches records to an external broker consumer."""
-        return True
-
-    @property
     def execution_config(self) -> "RabbitMQExecutionConfig":
         """Resolved RabbitMQ execution transport configuration."""
-        if self._execution_config is None or self._execution_config.queue_name is None:
+        if self._execution_config is None:
             self._execution_config = _execution_config_from_queue_config(self.config)
+        elif self._execution_config.queue_name is None:
+            self._execution_config = self._execution_config.resolve(
+                self.config.names if self.config is not None else None
+            )
         return self._execution_config
 
     @property
     def _dispatch_stale_after(self) -> "float":
         return self.execution_config.dispatch_stale_after
-
-    async def dispatch(self, service: "QueueService", record: "QueuedTaskRecord") -> "str | None":
-        """Reserve external dispatch and publish the task ID to the RabbitMQ quorum queue."""
-        attempt_ref = self._new_attempt(record.retry_count)
-        queue_backend = service.get_queue_backend()
-        reserved = await queue_backend.reserve_external_dispatch(
-            record.id,
-            "rabbitmq",
-            attempt_ref,
-            execution_profile=record.execution_profile,
-            expected_retry_count=record.retry_count,
-        )
-        if reserved is None:
-            return None
-        await self._send(service, reserved, attempt_ref)
-        return attempt_ref
 
     async def _send(self, service: "QueueService", record: "QueuedTaskRecord", attempt_ref: "str") -> "None":
         aio_pika = _aio_pika()
@@ -95,20 +80,17 @@ class RabbitMQExecutionBackend(BaseConsumerExecutionBackend):
             priority=max(0, min(31, record.priority)),
             headers={ATTEMPT_HEADER: attempt_ref},
         )
-        try:
-            confirmed = await asyncio.wait_for(
+        confirmed = await self._run_publish(
+            service,
+            record,
+            attempt_ref,
+            asyncio.wait_for(
                 channel.default_exchange.publish(message, routing_key=self.execution_config.queue_name, mandatory=True),
                 timeout=self.execution_config.api_timeout,
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            if _is_definitive_publish_error(exc, aio_pika):
-                with suppress(Exception):
-                    await service.get_queue_backend().clear_execution_ref(record.id, record.retry_count, attempt_ref)
-                raise
-            msg = "RabbitMQ dispatch outcome is unknown"
-            raise QueueDispatchError(msg, task_id=record.id, committed=True) from exc
+            ),
+            is_definitive=lambda exc: _is_definitive_publish_error(exc, aio_pika),
+            label="RabbitMQ",
+        )
         if confirmed is False:
             with suppress(Exception):
                 await service.get_queue_backend().clear_execution_ref(record.id, record.retry_count, attempt_ref)
@@ -221,21 +203,17 @@ class RabbitMQExecutionBackend(BaseConsumerExecutionBackend):
                     task = asyncio.create_task(self._consume_message(service, message))
                     running.add(task)
                     task.add_done_callback(lambda completed: self._consumer_task_done(running, completed))
-        except asyncio.CancelledError:
+        finally:
             await self._drain_tasks(running, drain_timeout)
-            raise
 
     async def _consume_message(self, service: "QueueService", message: "Any") -> "None":
-        attempt = (message.headers or {}).get(ATTEMPT_HEADER)
-        parsed = self._parse_attempt(attempt)
-        try:
-            task_id = UUID(message.body.decode())
-        except (ValueError, UnicodeDecodeError, AttributeError):
-            task_id = None
-        if task_id is None or not isinstance(attempt, str) or parsed is None:
+        parsed = self._parse_attempt_delivery(
+            getattr(message, "body", None), (message.headers or {}).get(ATTEMPT_HEADER)
+        )
+        if parsed is None:
             await message.ack()
             return
-        retry_count, _timestamp = parsed
+        task_id, retry_count, attempt = parsed
         try:
             current = await service.get_task(task_id)
             if current is None or current.is_terminal:
@@ -244,18 +222,11 @@ class RabbitMQExecutionBackend(BaseConsumerExecutionBackend):
             outcome = await consume_one(
                 service, task_id, expected_retry_count=retry_count, expected_execution_ref=attempt
             )
-            if outcome == TaskExitCode.FAILURE:
-                latest = await service.get_task(task_id)
-                if latest is None:
-                    await message.nack(requeue=True)
-                    return
-                if not latest.is_terminal:
-                    cleared = await service.get_queue_backend().clear_execution_ref(
-                        task_id, latest.retry_count, attempt
-                    )
-                    if cleared is None:
-                        await message.nack(requeue=True)
-                        return
+            if not await self._finalize_failure_outcome(
+                service, task_id, attempt=attempt, failed=outcome is TaskExitCode.FAILURE
+            ):
+                await message.nack(requeue=True)
+                return
             await message.ack()
         except asyncio.CancelledError:
             with suppress(Exception):
@@ -268,29 +239,21 @@ class RabbitMQExecutionBackend(BaseConsumerExecutionBackend):
     async def close(self) -> "None":
         """Close open RabbitMQ channels and any AMQP connection owned by this backend."""
         async with self._setup_lock:
-            errors: "list[BaseException]" = []
+            closers = []
             for channel_name in ("_consumer_channel", "_publisher_channel"):
                 channel = getattr(self, channel_name)
                 setattr(self, channel_name, None)
                 close = getattr(channel, "close", None)
                 if channel is not None and close is not None and not getattr(channel, "is_closed", False):
-                    try:
-                        await close()
-                    except BaseException as exc:  # noqa: BLE001 -- re-raised via _select_lifecycle_error
-                        errors.append(exc)
+                    closers.append(close)
             if self._owns_connection:
                 connection = self._connection
                 self._connection = None
                 self._owns_connection = False
                 if connection is not None and not getattr(connection, "is_closed", False):
-                    try:
-                        await connection.close()
-                    except BaseException as exc:  # noqa: BLE001 -- re-raised via _select_lifecycle_error
-                        errors.append(exc)
+                    closers.append(connection.close)
             self._queue = None
-            error = _select_lifecycle_error(errors)
-            if error is not None:
-                raise error
+            await _close_resources(closers)
 
 
 class _NegativePublishError(Exception):
@@ -298,12 +261,7 @@ class _NegativePublishError(Exception):
 
 
 def _aio_pika() -> "Any":
-    try:
-        return import_module("aio_pika")
-    except ImportError as exc:
-        package = "aio-pika"
-        extra = "rabbitmq"
-        raise MissingDependencyError(package, extra) from exc
+    return _import_optional_module("aio_pika", package="aio-pika", extra="rabbitmq")
 
 
 def _is_definitive_publish_error(exc: "BaseException", aio_pika: "Any") -> "bool":

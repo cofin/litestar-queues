@@ -205,10 +205,18 @@ def test_signature_namespace_carries_only_the_injectable_dependencies() -> "None
     nothing and forced every optional adapter to be imported at startup.
     """
     from litestar_queues import QueueConfig
+    from litestar_queues._compat import get_litestar_di_symbols
+
+    di_symbols = get_litestar_di_symbols()
+    expected = {"QueueEventProducer", "QueueService"}
+    if di_symbols.named_dependency is not None:
+        expected.add("NamedDependency")
+    if di_symbols.type_dependency is not None:
+        expected.add("TypeDependency")
 
     namespace = QueueConfig().signature_namespace
 
-    assert set(namespace) == {"NamedDependency", "QueueEventProducer", "QueueService"}
+    assert set(namespace) == expected
 
 
 def test_consolidated_public_types_are_importable_from_the_package_root() -> "None":
@@ -664,3 +672,153 @@ def test_additional_root_exports_and_deduplicated_dir(name: "str") -> "None":
     assert getattr(litestar_queues, name) is not None
     directory = dir(litestar_queues)
     assert len(directory) == len(set(directory))
+
+
+def test_missing_click_raises_missing_dependency_error_for_cli_extra() -> "None":
+    script = """
+import builtins
+import sys
+from litestar_queues.exceptions import MissingDependencyError
+
+real_import = builtins.__import__
+
+def block_click(name, *args, **kwargs):
+    if name in ("click", "rich_click") or name.startswith(("click.", "rich_click.")):
+        missing = name.split(".", 1)[0]
+        raise ModuleNotFoundError(f"No module named {missing!r}", name=missing)
+    return real_import(name, *args, **kwargs)
+
+builtins.__import__ = block_click
+for key in list(sys.modules):
+    if (
+        key in ("click", "rich_click", "litestar_queues._cli", "litestar_queues.cli")
+        or key.startswith(("click.", "rich_click."))
+    ):
+        sys.modules.pop(key, None)
+
+try:
+    import litestar_queues._cli
+except MissingDependencyError as exc:
+    assert "litestar-queues[cli]" in str(exc), str(exc)
+    assert "'click'" in str(exc), str(exc)
+else:
+    raise SystemExit("Expected MissingDependencyError")
+"""
+    result = subprocess.run([sys.executable, "-c", script], check=False, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr or result.stdout
+
+
+def test_cli_prefers_rich_click_and_falls_back_to_plain_click() -> "None":
+    script_rich = """
+import importlib.util
+import litestar_queues._cli as cli_mod
+
+if importlib.util.find_spec("rich_click") is not None:
+    assert cli_mod.click.__name__ == "rich_click", cli_mod.click.__name__
+"""
+    res_rich = subprocess.run([sys.executable, "-c", script_rich], check=False, capture_output=True, text=True)
+    assert res_rich.returncode == 0, res_rich.stderr or res_rich.stdout
+
+    script_fallback = """
+import builtins
+import sys
+
+real_import = builtins.__import__
+
+def block_rich_click(name, *args, **kwargs):
+    if name in ("rich_click", "rich") or name.startswith(("rich_click.", "rich.")):
+        missing = name.split(".", 1)[0]
+        raise ModuleNotFoundError(f"No module named {missing!r}", name=missing)
+    return real_import(name, *args, **kwargs)
+
+builtins.__import__ = block_rich_click
+for key in list(sys.modules):
+    if (
+        key in ("rich_click", "rich", "litestar_queues._cli", "litestar_queues.cli")
+        or key.startswith(("rich_click.", "rich."))
+    ):
+        sys.modules.pop(key, None)
+
+import litestar_queues._cli as cli_mod
+
+assert cli_mod.click.__name__ == "click", cli_mod.click.__name__
+"""
+    res_fallback = subprocess.run([sys.executable, "-c", script_fallback], check=False, capture_output=True, text=True)
+    assert res_fallback.returncode == 0, res_fallback.stderr or res_fallback.stdout
+
+
+@pytest.mark.parametrize(("package", "extra"), [("redis", "redis"), ("click", "cli")])
+def test_missing_dependency_error_names_package_and_extra(package: "str", extra: "str") -> "None":
+    from litestar_queues.exceptions import MissingDependencyError
+
+    message = str(MissingDependencyError(package, extra))
+    assert f"litestar-queues[{extra}]" in message
+    assert f"install {package!r} separately" in message
+
+
+@pytest.mark.parametrize(
+    ("backend_name", "missing_pkg", "expected_extra"),
+    [
+        ("advanced-alchemy", "advanced_alchemy", "advanced-alchemy"),
+        ("advanced-alchemy", "sqlalchemy", "advanced-alchemy"),
+        ("sqlspec", "sqlspec", "sqlspec"),
+        ("sqlspec", "sqlglot", "sqlspec"),
+        ("redis", "redis", "redis"),
+        ("valkey", "valkey", "valkey"),
+    ],
+)
+def test_missing_storage_backend_dependency_raises_missing_dependency_error(
+    monkeypatch: "pytest.MonkeyPatch", backend_name: "str", missing_pkg: "str", expected_extra: "str"
+) -> "None":
+    from litestar_queues import _registry as backend_registry
+    from litestar_queues.backends import factory as backend_factory
+    from litestar_queues.exceptions import MissingDependencyError
+
+    monkeypatch.setattr(backend_factory._REGISTRY, "entries", {})
+
+    def fail_import(_module_path: "str") -> "object":
+        msg = f"No module named {missing_pkg!r}"
+        raise ModuleNotFoundError(msg, name=missing_pkg)
+
+    monkeypatch.setattr(backend_registry, "import_module", fail_import)
+
+    with pytest.raises(MissingDependencyError, match=expected_extra):
+        backend_factory.get_queue_backend_class(backend_name)
+
+
+def test_unrelated_internal_import_error_is_not_masked_by_backend_factory(monkeypatch: "pytest.MonkeyPatch") -> "None":
+    from litestar_queues import _registry as backend_registry
+    from litestar_queues.backends import factory as backend_factory
+    from litestar_queues.exceptions import MissingDependencyError
+
+    monkeypatch.setattr(backend_factory._REGISTRY, "entries", {})
+
+    def fail_import(_module_path: "str") -> "object":
+        msg = "No module named 'broken_internal_module'"
+        raise ModuleNotFoundError(msg, name="broken_internal_module")
+
+    monkeypatch.setattr(backend_registry, "import_module", fail_import)
+
+    with pytest.raises(ModuleNotFoundError, match="broken_internal_module") as exc_info:
+        backend_factory.get_queue_backend_class("sqlspec")
+    assert not isinstance(exc_info.value, MissingDependencyError)
+
+
+def test_incompatible_installed_package_import_error_is_not_masked_as_missing(
+    monkeypatch: "pytest.MonkeyPatch",
+) -> "None":
+    from litestar_queues import _registry as backend_registry
+    from litestar_queues.backends import factory as backend_factory
+    from litestar_queues.exceptions import MissingDependencyError
+
+    monkeypatch.setattr(backend_factory._REGISTRY, "entries", {})
+
+    def fail_import(_module_path: "str") -> "object":
+        msg = "cannot import name 'RemovedSymbol' from 'sqlspec'"
+        raise ImportError(msg, name="sqlspec")
+
+    monkeypatch.setattr(backend_registry, "import_module", fail_import)
+
+    with pytest.raises(ImportError, match="RemovedSymbol") as exc_info:
+        backend_factory.get_queue_backend_class("sqlspec")
+    assert not isinstance(exc_info.value, MissingDependencyError)

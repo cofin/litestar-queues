@@ -65,7 +65,7 @@ config = QueueConfig(
 
 ## Running the Dispatcher & Pull Consumers
 
-Start the dispatcher (`litestar queues run`) and one or more Pub/Sub consumer processes (`litestar queues run-consumer --backend pubsub`):
+Start the dispatcher (`litestar queues run`) and one or more Pub/Sub consumer processes (`litestar queues run-consumer --backend pubsub`). Running `litestar queues` commands requires the `cli` extra (`litestar-queues[pubsub,cli]`):
 
 ```bash
 litestar --app my_app.main:app queues run

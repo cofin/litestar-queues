@@ -7,6 +7,7 @@ from sqlspec.utils.serializers import from_json
 
 from litestar_queues.backends.base import EXTERNAL_DISPATCH_RESERVATION_PREFIX
 from litestar_queues.backends.sqlspec.stores.base import SQLSpecQueueStore, _escape_like_prefix
+from litestar_queues.exceptions import MissingDependencyError
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -29,6 +30,7 @@ class SpannerQueueStore(SQLSpecQueueStore):
         "result_json",
     })
     supports_native_uuid_id: "ClassVar[bool]" = False
+    result_json_not_null: "ClassVar[bool]" = False
 
     def create_statements(self) -> "list[str]":
         """Return statements that create the Spanner queue table and indexes."""
@@ -77,7 +79,11 @@ class SpannerQueueStore(SQLSpecQueueStore):
             serialized JSON value.
         """
         if canonical in self._native_json_columns:
-            from sqlspec.adapters.spanner import spanner_json
+            try:
+                from sqlspec.adapters.spanner import spanner_json
+            except ModuleNotFoundError as exc:
+                package = exc.name or "google-cloud-spanner"
+                raise MissingDependencyError(package) from exc
 
             return spanner_json(value)
         return super().serialize_json(canonical, value)
@@ -93,34 +99,7 @@ class SpannerQueueStore(SQLSpecQueueStore):
         return super().deserialize_json(canonical, value)
 
     def _build_create_table_sql(self) -> "str":
-        columns = [
-            f"{self._quoted_col('id')} {self._id_type()} NOT NULL",
-            f"{self._quoted_col('task_name')} {self._indexed_text_type()} NOT NULL",
-            f"{self._quoted_col('args_json')} {self._payload_json_type('args_json')} NOT NULL",
-            f"{self._quoted_col('kwargs_json')} {self._payload_json_type('kwargs_json')} NOT NULL",
-            f"{self._quoted_col('queue')} {self._indexed_text_type()} NOT NULL",
-            f"{self._quoted_col('execution_backend')} {self._indexed_text_type()} NOT NULL",
-            f"{self._quoted_col('execution_profile')} {self._indexed_text_type()}",
-            f"{self._quoted_col('execution_ref')} {self._indexed_text_type()}",
-            f"{self._quoted_col('worker_id')} {self._indexed_text_type()}",
-            f"{self._quoted_col('status')} {self._indexed_text_type()} NOT NULL",
-            f"{self._quoted_col('priority')} {self._integer_type()} NOT NULL",
-            f"{self._quoted_col('max_retries')} {self._integer_type()} NOT NULL",
-            f"{self._quoted_col('retry_count')} {self._integer_type()} NOT NULL",
-            f"{self._quoted_col('scheduled_at')} {self._timestamp_type()}",
-            f"{self._quoted_col('expires_at')} {self._timestamp_type()}",
-            f"{self._quoted_col('created_at')} {self._timestamp_type()} NOT NULL",
-            f"{self._quoted_col('queued_at')} {self._timestamp_type()} NOT NULL",
-            f"{self._quoted_col('started_at')} {self._timestamp_type()}",
-            f"{self._quoted_col('completed_at')} {self._timestamp_type()}",
-            f"{self._quoted_col('heartbeat_at')} {self._timestamp_type()}",
-            f"{self._quoted_col('dispatch_checked_at')} {self._dispatch_checked_type()}",
-            f"{self._quoted_col('result_json')} {self._result_json_type('result_json')}",
-            f"{self._quoted_col('error')} {self._error_type()}",
-            f"{self._quoted_col('task_key')} {self._indexed_text_type()}",
-            f"{self._quoted_col('metadata_json')} {self._metadata_json_type('metadata_json')} NOT NULL",
-        ]
-        column_sql = ",\n  ".join(columns)
+        column_sql = ",\n  ".join(self._render_task_columns(inline_primary_key=False, inline_unique_task_key=False))
         ddl = f"CREATE TABLE {self._quoted_table_name()} (\n  {column_sql}\n) PRIMARY KEY ({self._quoted_col('id')})"
         if self._terminal_ttl is not None:
             ttl_days = max(1, math.ceil(self._terminal_ttl / 86400))

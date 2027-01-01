@@ -5,7 +5,6 @@ module resolves to, so a change to a shared dialect base cannot silently alter
 what a given adapter does.
 """
 
-import importlib
 import re
 import sys
 import types
@@ -562,9 +561,12 @@ def test_spanner_queue_store_emits_row_deletion_policy_ddl() -> "None":
         ("spanner", "ROW DELETION POLICY (OLDER_THAN(`completed_at`, INTERVAL 1 DAY))"),
     ],
 )
-async def test_initial_migration_applies_configured_terminal_ttl(adapter: "str", expected_clause: "str") -> "None":
-    """The 0001_create_queue_tasks migration threads terminal_ttl into native DDL."""
-    migration = importlib.import_module("litestar_queues.backends.sqlspec.migrations.0001_create_queue_tasks")
+async def test_reconcile_store_resolution_applies_configured_terminal_ttl(
+    adapter: "str", expected_clause: "str"
+) -> "None":
+    """Reconcile store resolution threads terminal_ttl into native DDL."""
+    from litestar_queues.backends.sqlspec.migrations.reconcile import _resolve_stores
+
     sqlspec_config = _fake_config(adapter, is_async=(adapter != "spanner"), dialect="postgres")
     sqlspec_config.migration_config = {}
     sqlspec_config.set_migration_config = lambda cfg: setattr(sqlspec_config, "migration_config", cfg)
@@ -575,8 +577,9 @@ async def test_initial_migration_applies_configured_terminal_ttl(adapter: "str",
     queue_config = QueueConfig(queue_backend=backend_config)
     backend_config.configure_migrations(queue_config)
 
-    context = types.SimpleNamespace(config=sqlspec_config)
-    statements = await migration.up(cast("Any", context))
+    context = types.SimpleNamespace(config=sqlspec_config, extension_config={})
+    stores = _resolve_stores(cast("Any", context), sqlspec_config)
+    statements = [stmt for store in stores for stmt in store.create_statements()]
     assert any(expected_clause in stmt for stmt in statements)
 
 
@@ -2118,3 +2121,68 @@ def test_postgres_bulk_touch_heartbeats_uses_sorted_for_no_key_update_skip_locke
     assert classified.missed_task_ids == {superseded_id, completed_id, missing_id}
     assert high_id not in classified.touched_task_ids
     assert high_id not in classified.missed_task_ids
+
+
+@pytest.mark.parametrize(
+    ("adapter", "dialect"), [("aiosqlite", "sqlite"), ("asyncpg", "postgres"), ("pymssql", "tsql")]
+)
+def test_store_drop_statements_include_dispatch_repair_index(adapter: "str", dialect: "str") -> "None":
+    store = create_queue_store(
+        _fake_config(adapter, is_async=(adapter != "pymssql"), dialect=dialect), manage_schema=True
+    )
+    index_name = store._index_name("dispatch_repair")
+    assert any("DROP INDEX" in stmt and index_name in stmt for stmt in store.drop_statements())
+
+
+def test_complete_returning_sql_only_fences_running_when_guarded() -> "None":
+    store = create_queue_store(_fake_config("asyncpg", dialect="postgres"))
+    unfenced_where = (
+        store
+        .complete_returning_sql(fence_retry_count=False, fence_execution_ref=False)
+        .split("WHERE", maxsplit=1)[1]
+        .split("RETURNING", maxsplit=1)[0]
+    )
+    fenced_where = (
+        store
+        .complete_returning_sql(fence_retry_count=True, fence_execution_ref=False)
+        .split("WHERE", maxsplit=1)[1]
+        .split("RETURNING", maxsplit=1)[0]
+    )
+
+    assert "IN ('pending', 'scheduled', 'running')" in unfenced_where
+    assert "= 'running'" not in unfenced_where
+    assert "= 'running'" in fenced_where
+
+
+@pytest.mark.parametrize(("adapter", "dialect"), [("oracledb", "oracle"), ("pymssql", "tsql")])
+def test_event_store_drop_statements_include_entity_and_scope_key(adapter: "str", dialect: "str") -> "None":
+    from litestar_queues.backends.sqlspec.event_log import create_event_log_store
+
+    event_store = create_event_log_store(
+        _fake_config(adapter, is_async=(adapter == "oracledb"), dialect=dialect),
+        queue_table_name="queue_task",
+        manage_schema=True,
+    )
+    statements = event_store.drop_statements()
+    for suffix in ("entity", "scope_key"):
+        index_name = event_store._index_name(suffix)
+        assert any("DROP INDEX" in stmt and index_name in stmt for stmt in statements)
+
+
+def test_oracle_create_index_block_ignores_ora_01408() -> "None":
+    from litestar_queues.backends.sqlspec.stores.oracledb import _create_index_block
+
+    oracle_store = create_queue_store(_fake_config("oracledb", is_async=True, dialect="oracle"))
+    assert "-1408" in _create_index_block(oracle_store, "pending", "status, scheduled_at")
+
+
+def test_events_queue_store_reraises_unrelated_missing_dependency(monkeypatch: "pytest.MonkeyPatch") -> "None":
+    def _fail_import(name: "str") -> "Any":
+        del name
+        msg = "No module named 'missing_transitive_dep'"
+        raise ModuleNotFoundError(msg, name="missing_transitive_dep")
+
+    monkeypatch.setattr("litestar_queues.backends.sqlspec.backend._sqlspec_resolve_extension_store_class", None)
+    monkeypatch.setattr("litestar_queues.backends.sqlspec.backend.import_module", _fail_import)
+    with pytest.raises(ModuleNotFoundError, match="missing_transitive_dep"):
+        _events_queue_store(_fake_config("asyncpg", is_async=True, dialect="postgres"))

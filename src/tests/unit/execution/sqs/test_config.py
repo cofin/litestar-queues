@@ -12,6 +12,7 @@ from litestar_queues.execution.sqs.config import _execution_config_from_queue_co
         {"queue_url": ""},
         {"queue_url": "url", "wait_time_seconds": 21},
         {"queue_url": "url", "receive_batch_size": 0},
+        {"queue_url": "url", "visibility_timeout": 1},
         {"queue_url": "url", "visibility_timeout": 43_201},
         {"queue_url": "url", "visibility_timeout": 30, "visibility_extension_interval": 30},
         {"queue_url": "url", "dispatch_stale_after": 0},
@@ -40,3 +41,9 @@ def test_sqs_config_resolves_from_execution_backends_mapping() -> "None":
     queue_config = QueueConfig(execution_backend="local", execution_backends={"sqs": execution_config})
 
     assert _execution_config_from_queue_config(queue_config) is execution_config
+
+
+def test_sqs_config_strips_queue_url_and_allows_zero_visibility() -> "None":
+    config = SqsExecutionConfig(queue_url="  https://sqs.us-east-1.amazonaws.com/123/queue  ", visibility_timeout=0)
+    assert config.queue_url == "https://sqs.us-east-1.amazonaws.com/123/queue"
+    assert config.visibility_timeout == 0

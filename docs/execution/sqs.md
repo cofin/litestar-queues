@@ -61,14 +61,14 @@ config = QueueConfig(
 | `message_group_id` | `str \| None` | `None` | Explicit FIFO group identifier (`requires fifo=True`; derived from logical queue name when omitted) |
 | `wait_time_seconds` | `int` | `20` | SQS `ReceiveMessage` long-poll duration in seconds (`0`–`20`) |
 | `receive_batch_size` | `int` | `10` | Maximum messages requested per `ReceiveMessage` call (`1`–`10`) |
-| `visibility_timeout` | `int` | `60` | Initial SQS message visibility timeout in seconds (`0`–`43200`) |
-| `visibility_extension_interval` | `int` | `30` | Interval in seconds at which the consumer calls `ChangeMessageVisibility` during execution (`0 < visibility_extension_interval < visibility_timeout`) |
+| `visibility_timeout` | `int` | `60` | Initial SQS message visibility timeout in seconds (`0` to use the queue default and disable automatic extension, or `2`–`43200`) |
+| `visibility_extension_interval` | `int` | `30` | Interval in seconds at which the consumer calls `ChangeMessageVisibility` during execution (`0 < visibility_extension_interval < visibility_timeout` when `visibility_timeout > 0`) |
 | `dispatch_stale_after` | `int` | `60` | Seconds after which an unacknowledged dispatch reservation can be rotated and republished |
 | `api_timeout` | `float` | `30.0` | Timeout in seconds for individual SQS API calls |
 
 ## Running the Dispatcher & Long-Poll Consumers
 
-Start the dispatcher (`litestar queues run`) and one or more SQS consumer processes (`litestar queues run-consumer --backend sqs`):
+Start the dispatcher (`litestar queues run`) and one or more SQS consumer processes (`litestar queues run-consumer --backend sqs`). Running `litestar queues` commands requires the `cli` extra (`litestar-queues[sqs,cli]`):
 
 ```bash
 litestar --app my_app.main:app queues run

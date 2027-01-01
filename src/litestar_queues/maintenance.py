@@ -13,7 +13,6 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from inspect import isawaitable
-from math import isfinite
 from time import perf_counter
 from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
@@ -26,6 +25,7 @@ from litestar_queues.execution.cloudtasks.config import _validate_route_opt, _va
 from litestar_queues.execution.cloudtasks.oidc import _build_oidc_route_options
 from litestar_queues.models import StaleTaskRecoveryResult
 from litestar_queues.namespace import QueueNamespace
+from litestar_queues.task import _is_finite_number
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Collection
@@ -89,9 +89,10 @@ class QueueMaintenanceConfig:
 
     Durations and retention values are seconds. Every limit and duration must be
     positive and ``coordination_timeout`` must exceed ``time_budget`` so ownership outlives
-    the whole run. ``stale_after``,
-    ``terminal_retention``, and ``event_retention_rules`` default to ``None`` (or empty) which
-    disables their phase; there are no destructive defaults.
+    the whole run. ``stale_after`` defaults to ``None``, which inherits
+    ``WorkerConfig.stale_after`` (``300.0`` seconds by default).
+    ``terminal_retention`` and ``event_retention_rules`` default to ``None`` (or empty),
+    disabling their phases so there are no destructive retention defaults.
     """
 
     time_budget: "float" = 300.0
@@ -107,7 +108,7 @@ class QueueMaintenanceConfig:
     """Maximum external executions reconciled in one run."""
 
     stale_after: "float | None" = None
-    """Running-task age threshold in seconds; ``None`` disables stale recovery."""
+    """Running-task age threshold in seconds; ``None`` inherits ``WorkerConfig.stale_after``."""
 
     stale_limit: "int" = 100
     """Maximum stale running tasks recovered in one run."""
@@ -173,7 +174,7 @@ class QueueMaintenanceConfig:
         if self._route_path_derived:
             self.route_path = "/_litestar-queues/maintenance"
         for name, value in (("time_budget", self.time_budget), ("coordination_timeout", self.coordination_timeout)):
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value) or value <= 0:
+            if not _is_finite_number(value) or value <= 0:
                 msg = f"QueueMaintenanceConfig.{name} must be a finite number greater than 0."
                 raise QueueConfigurationError(msg)
         for name, limit in (
@@ -188,12 +189,7 @@ class QueueMaintenanceConfig:
                 msg = f"QueueMaintenanceConfig.{name} must be a positive integer."
                 raise QueueConfigurationError(msg)
         for name, retention in (("stale_after", self.stale_after), ("terminal_retention", self.terminal_retention)):
-            if retention is not None and (
-                isinstance(retention, bool)
-                or not isinstance(retention, (int, float))
-                or not isfinite(retention)
-                or retention <= 0
-            ):
+            if retention is not None and (not _is_finite_number(retention) or retention <= 0):
                 msg = f"QueueMaintenanceConfig.{name} must be a finite number greater than 0 when set."
                 raise QueueConfigurationError(msg)
         if not isinstance(self.event_retention_rules, (tuple, list)):
@@ -289,16 +285,13 @@ class QueueMaintenanceConfig:
             msg = "QueueMaintenanceConfig.guards must be a tuple or list of Guard callables."  # type: ignore[unreachable]
             raise QueueConfigurationError(msg)
         object.__setattr__(self, "guards", tuple(self.guards))
-        if self.oidc_service_account_email is not None and (
-            not isinstance(self.oidc_service_account_email, str) or not self.oidc_service_account_email.strip()
+        for name, raw in (
+            ("oidc_service_account_email", self.oidc_service_account_email),
+            ("oidc_audience", self.oidc_audience),
         ):
-            msg = "QueueMaintenanceConfig.oidc_service_account_email must be a non-empty string when set."
-            raise QueueConfigurationError(msg)
-        if self.oidc_audience is not None and (
-            not isinstance(self.oidc_audience, str) or not self.oidc_audience.strip()
-        ):
-            msg = "QueueMaintenanceConfig.oidc_audience must be a non-empty string when set."
-            raise QueueConfigurationError(msg)
+            if raw is not None and (not isinstance(raw, str) or not raw.strip()):
+                msg = f"QueueMaintenanceConfig.{name} must be a non-empty string when set."
+                raise QueueConfigurationError(msg)
         if self.verify_oidc and self.oidc_audience is None:
             msg = "QueueMaintenanceConfig.oidc_audience is required when verify_oidc=True."
             raise QueueConfigurationError(msg)
@@ -460,7 +453,6 @@ class QueueMaintenanceService:
 
         results = []
         try:
-            cutoffs = self._cutoffs(started_at)
             budget_exhausted = False
             for phase in selected:
                 if not self._phase_enabled(phase):
@@ -470,7 +462,7 @@ class QueueMaintenanceService:
                     budget_exhausted = True
                     results.append(QueueMaintenancePhaseResult(phase=phase, status="partial"))
                     continue
-                results.append(await self._run_phase(phase, cutoffs, started_at))
+                results.append(await self._run_phase(phase, started_at))
         finally:
             await backend.release_maintenance(maintenance_name, token)
 
@@ -492,31 +484,28 @@ class QueueMaintenanceService:
             raise QueueConfigurationError(msg)
         return tuple(phase for phase in PHASE_ORDER if phase in requested)
 
+    def _effective_stale_after(self) -> "float | None":
+        if self._config.stale_after is not None:
+            return self._config.stale_after
+        return self._service.config.worker.stale_after
+
     def _phase_enabled(self, phase: "MaintenancePhase") -> "bool":
         if phase == "expire":
             return True
         if phase == "external":
             return any(backend.is_external for backend in self._service.get_execution_backends().values())
         if phase == "stale":
-            return self._config.stale_after is not None
+            return self._effective_stale_after() is not None
         if phase == "schedules":
             return self._service.has_registered_schedules(include_resident_only=False)
         if phase == "terminal":
             return self._config.terminal_retention is not None
         return bool(self._config.event_retention_rules) and self._service.get_event_log() is not None
 
-    def _cutoffs(self, started_at: "datetime") -> "dict[str, datetime]":
-        cutoffs: "dict[str, datetime]" = {}
-        if self._config.terminal_retention is not None:
-            cutoffs["terminal"] = started_at - timedelta(seconds=self._config.terminal_retention)
-        return cutoffs
-
-    async def _run_phase(
-        self, phase: "MaintenancePhase", cutoffs: "dict[str, datetime]", started_at: "datetime"
-    ) -> "QueueMaintenancePhaseResult":
+    async def _run_phase(self, phase: "MaintenancePhase", started_at: "datetime") -> "QueueMaintenancePhaseResult":
         phase_start = self._monotonic()
         try:
-            result = await self._execute_phase(phase, cutoffs, started_at)
+            result = await self._execute_phase(phase, started_at)
         except Exception as exc:  # noqa: BLE001 - phase failures are contained and sanitized.
             return QueueMaintenancePhaseResult(
                 phase=phase,
@@ -544,7 +533,7 @@ class QueueMaintenanceService:
         )
 
     async def _execute_phase(
-        self, phase: "MaintenancePhase", cutoffs: "dict[str, datetime]", started_at: "datetime"
+        self, phase: "MaintenancePhase", started_at: "datetime"
     ) -> "int | ExternalReconciliationResult | StaleTaskRecoveryResult | ScheduleAssertionResult":
         if phase == "expire":
             expired = await self._service.expire_overdue_tasks(limit=self._config.expire_limit)
@@ -555,7 +544,7 @@ class QueueMaintenanceService:
             )
         if phase == "stale":
             return await self._service.recover_stale_tasks(
-                stale_after=timedelta(seconds=cast("float", self._config.stale_after)),
+                stale_after=timedelta(seconds=cast("float", self._effective_stale_after())),
                 limit=self._config.stale_limit,
                 include_resident_only=False,
             )
@@ -564,9 +553,8 @@ class QueueMaintenanceService:
                 limit=self._config.schedules_limit, include_resident_only=False
             )
         if phase == "terminal":
-            return await self._service.get_queue_backend().cleanup_terminal(
-                cutoffs["terminal"], limit=self._config.terminal_limit
-            )
+            cutoff = started_at - timedelta(seconds=cast("float", self._config.terminal_retention))
+            return await self._service.get_queue_backend().cleanup_terminal(cutoff, limit=self._config.terminal_limit)
         event_log = self._service.get_event_log()
         if event_log is None:  # pragma: no cover - guarded by _phase_enabled.
             return 0

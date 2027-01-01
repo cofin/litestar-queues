@@ -18,15 +18,17 @@ from litestar_queues.backends.base import (
     is_external_dispatch_reservation,
 )
 from litestar_queues.events import QueueEvent
-from litestar_queues.events.sinks import _select_lifecycle_error
 from litestar_queues.exceptions import MissingDependencyError, QueueConfigurationError
 from litestar_queues.execution.base import (
     BaseExecutionBackend,
     DispatchRepairResult,
     ExecutionCancelResult,
     _close_owned_client,
+    _close_resources,
+    _is_not_found_error,
     _queue_metric_attributes,
     _queue_observability_attributes,
+    _run_repair_page,
 )
 from litestar_queues.execution.cloudrun.config import CloudRunExecutionConfig, _execution_config_from_queue_config
 from litestar_queues.execution.cloudtasks.config import (
@@ -53,7 +55,6 @@ _GOOGLE_CLOUD_RUN_PACKAGE = "google-cloud-run"
 _CLOUDRUN_EXTRA = "cloudrun"
 _DISPATCH_RESERVATION_LEASE_SECONDS = 15 * 60
 _DISPATCH_OWNERSHIP_LOST_ERROR = "Cloud Run dispatch reservation ownership was lost before finalization"
-_HTTP_NOT_FOUND = 404
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,28 +108,20 @@ class CloudRunExecutionBackend(BaseExecutionBackend):
 
         Injected clients belong to whoever built them and are left untouched.
         """
-        errors: "list[BaseException]" = []
+        closers: "list[Any]" = []
         if self._owns_jobs_client:
             client = self.jobs_client
             self.jobs_client = None
             self._owns_jobs_client = False
             if client is not None:
-                try:
-                    await _close_owned_client(client)
-                except BaseException as exc:
-                    errors.append(exc)
+                closers.append(lambda owned=client: _close_owned_client(owned))
         if self._owns_executions_client:
             exec_client = self.executions_client
             self.executions_client = None
             self._owns_executions_client = False
             if exec_client is not None:
-                try:
-                    await _close_owned_client(exec_client)
-                except BaseException as exc:
-                    errors.append(exc)
-        error = _select_lifecycle_error(errors)
-        if error is not None:
-            raise error
+                closers.append(lambda owned=exec_client: _close_owned_client(owned))
+        await _close_resources(closers)
 
     @property
     def is_external(self) -> "bool":
@@ -219,23 +212,12 @@ class CloudRunExecutionBackend(BaseExecutionBackend):
             return DispatchRepairResult(examined=0, changed=0)
         queue_backend = service.get_queue_backend()
         page = await queue_backend.list_dispatch_repair_candidates("cloudrun", limit=limit)
-        changed = failed = 0
-        unchanged = page.examined - len(page.records)
         now = datetime.now(UTC)
-        for candidate in page.records:
-            outcome = await self._repair_candidate(service, queue_backend, candidate, now)
-            if outcome == "changed":
-                changed += 1
-            elif outcome == "failed":
-                failed += 1
-            else:
-                unchanged += 1
-        return DispatchRepairResult(
+        return await _run_repair_page(
+            page.records,
             examined=page.examined,
-            changed=changed,
-            failed=failed,
-            unchanged=unchanged,
             limit_reached=page.limit_reached,
+            repair_one=lambda candidate: self._repair_candidate(service, queue_backend, candidate, now),
         )
 
     async def _repair_candidate(
@@ -370,54 +352,57 @@ class CloudRunExecutionBackend(BaseExecutionBackend):
             f"{EXTERNAL_DISPATCH_RESERVATION_PREFIX}{int(time.time() + _DISPATCH_RESERVATION_LEASE_SECONDS)}:{uuid4()}"
         )
         queue_backend = service.get_queue_backend()
-        reserved = await queue_backend.reserve_external_dispatch(
-            record.id, "cloudrun", reservation_ref, execution_profile=record.execution_profile
-        )
-        if reserved is None:
-            runtime.record_counter(
-                "litestar_queues.execution.dispatch",
-                attributes={**metric_attributes, "queue.execution.status": "skipped"},
-            )
-            runtime.end_span(span)
-            return None
         try:
-            request = self.build_run_job_request(service, reserved)
-            client = await self._get_jobs_client()
-            operation = await client.run_job(request=request)
-            execution_ref = _require_operation_execution_ref(operation)
-        except asyncio.CancelledError:
-            with suppress(Exception):
-                await asyncio.shield(
-                    queue_backend.release_external_dispatch(
+            reserved = await queue_backend.reserve_external_dispatch(
+                record.id, "cloudrun", reservation_ref, execution_profile=record.execution_profile
+            )
+            if reserved is None:
+                runtime.record_counter(
+                    "litestar_queues.execution.dispatch",
+                    attributes={**metric_attributes, "queue.execution.status": "skipped"},
+                )
+                return None
+            try:
+                request = self.build_run_job_request(service, reserved)
+                client = await self._get_jobs_client()
+                operation = await client.run_job(request=request)
+                execution_ref = _require_operation_execution_ref(operation)
+            except asyncio.CancelledError:
+                with suppress(Exception):
+                    await asyncio.shield(
+                        queue_backend.release_external_dispatch(
+                            record.id,
+                            reservation_ref,
+                            record.execution_backend,
+                            execution_profile=record.execution_profile,
+                        )
+                    )
+                runtime.record_counter(
+                    "litestar_queues.execution.dispatch",
+                    attributes={**metric_attributes, "queue.execution.status": "cancelled"},
+                )
+                raise
+            except Exception as exc:
+                runtime.record_exception(span, exc)
+                await self._publish_dispatch_failure(service, record, exc)
+                fallback = self.execution_config.fallback_execution_backend
+                if fallback is None:
+                    await queue_backend.release_external_dispatch(
                         record.id, reservation_ref, record.execution_backend, execution_profile=record.execution_profile
                     )
-                )
-            runtime.record_counter(
-                "litestar_queues.execution.dispatch",
-                attributes={**metric_attributes, "queue.execution.status": "cancelled"},
-            )
-            raise
-        except Exception as exc:
-            runtime.record_exception(span, exc)
-            await self._publish_dispatch_failure(service, record, exc)
-            fallback = self.execution_config.fallback_execution_backend
-            if fallback is None:
+                    runtime.record_counter(
+                        "litestar_queues.execution.dispatch",
+                        attributes={**metric_attributes, "queue.execution.status": "error"},
+                    )
+                    raise
                 await queue_backend.release_external_dispatch(
-                    record.id, reservation_ref, record.execution_backend, execution_profile=record.execution_profile
+                    record.id, reservation_ref, fallback, execution_profile=record.execution_profile
                 )
                 runtime.record_counter(
                     "litestar_queues.execution.dispatch",
-                    attributes={**metric_attributes, "queue.execution.status": "error"},
+                    attributes={**metric_attributes, "queue.execution.status": "fallback"},
                 )
-                raise
-            await queue_backend.release_external_dispatch(
-                record.id, reservation_ref, fallback, execution_profile=record.execution_profile
-            )
-            runtime.record_counter(
-                "litestar_queues.execution.dispatch",
-                attributes={**metric_attributes, "queue.execution.status": "fallback"},
-            )
-            return None
+                return None
         finally:
             runtime.end_span(span)
 
@@ -713,7 +698,7 @@ class CloudRunExecutionBackend(BaseExecutionBackend):
         if self.jobs_client is None:
             try:
                 run_v2 = import_module("google.cloud.run_v2")
-            except ImportError as exc:
+            except ModuleNotFoundError as exc:
                 raise MissingDependencyError(_GOOGLE_CLOUD_RUN_PACKAGE, _CLOUDRUN_EXTRA) from exc
             self.jobs_client = cast("CloudRunJobsClient", run_v2.JobsAsyncClient())
             self._owns_jobs_client = True
@@ -723,7 +708,7 @@ class CloudRunExecutionBackend(BaseExecutionBackend):
         if self.executions_client is None:
             try:
                 run_v2 = import_module("google.cloud.run_v2")
-            except ImportError as exc:
+            except ModuleNotFoundError as exc:
                 raise MissingDependencyError(_GOOGLE_CLOUD_RUN_PACKAGE, _CLOUDRUN_EXTRA) from exc
             self.executions_client = cast("CloudRunExecutionsClient", run_v2.ExecutionsAsyncClient())
             self._owns_executions_client = True
@@ -822,13 +807,3 @@ def _execution_ref_from_value(value: "object") -> "str | None":
 
 def _within_cloudtasks_horizon(scheduled_at: "datetime", now: "datetime") -> "bool":
     return scheduled_at <= now + CLOUD_TASKS_MAX_SCHEDULE_HORIZON
-
-
-def _is_not_found_error(exc: "BaseException") -> "bool":
-    if exc.__class__.__name__ == "NotFound":
-        return True
-    for attr in ("status_code", "status", "code"):
-        value = getattr(exc, attr, None)
-        if isinstance(value, int) and not isinstance(value, bool) and value != 0:
-            return value == _HTTP_NOT_FOUND
-    return False

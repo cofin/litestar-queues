@@ -1,7 +1,6 @@
 """Unit tests for SQLSpec maintenance table naming and ownership fencing."""
 
 import asyncio
-import importlib
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from types import SimpleNamespace
@@ -378,24 +377,6 @@ def test_companion_stores_manage_schema_false(store_kind: "str", config_factory:
     assert store.create_table_statement() == ""
     assert store.companion_indexes() == ()
     assert store.create_statements() == []
-
-
-@pytest.mark.anyio
-async def test_migration_0001_skips_maintenance_table_when_advisory_lock() -> "None":
-    migration = importlib.import_module("litestar_queues.backends.sqlspec.migrations.0001_create_queue_tasks")
-    config = AsyncpgConfig(
-        connection_config={"dsn": "postgresql://localhost/db"},
-        extension_config={QUEUE_EXTENSION_NAME: {"maintenance_coordination": "advisory_lock"}},
-    )
-    context = cast("MigrationContext", SimpleNamespace(config=config))
-
-    up_statements = await migration.up(context)
-    down_statements = await migration.down(context)
-
-    assert any("queue_task" in statement for statement in up_statements)
-    assert any("queue_task_reservation" in statement for statement in up_statements)
-    assert not any("queue_maintenance" in statement for statement in up_statements)
-    assert not any("queue_maintenance" in statement for statement in down_statements)
 
 
 @pytest.mark.parametrize(("coordination", "expect_maintenance_store"), [("table", True), ("advisory_lock", False)])

@@ -198,24 +198,11 @@ class LiveEventBuffer:
             self._state = "closing"
             self._stop_event.set()
             self._close_task = asyncio.create_task(self._close())
-        cancelled: asyncio.CancelledError | None = None
-        while True:
-            try:
-                await asyncio.shield(self._close_task)
-            except asyncio.CancelledError as exc:
-                if self._close_task.cancelled():
-                    raise
-                cancelled = exc
-            except Exception:
-                if cancelled is not None:
-                    with contextlib.suppress(Exception):
-                        self._logger.warning("Final live event drain failed during cancellation.", exc_info=True)
-                    raise cancelled from None
-                raise
-            else:
-                break
-        if cancelled is not None:
-            raise cancelled
+        await _await_close_task(
+            self._close_task,
+            runtime_logger=self._logger,
+            failure_message="Final live event drain failed during cancellation.",
+        )
 
     def _drain_token(self) -> "_DrainToken | None":
         token = _active_drain.get()
@@ -405,3 +392,27 @@ class LiveEventBuffer:
             "Queue event buffer full; dropping event",
             extra={"queue_event_scope": event.scope, "queue_event_type": event.type},
         )
+
+
+async def _await_close_task(
+    close_task: "asyncio.Task[None]", *, runtime_logger: "logging.Logger", failure_message: "str"
+) -> "None":
+    """Shield a background drain task from caller cancellation until it finishes."""
+    cancelled: asyncio.CancelledError | None = None
+    while True:
+        try:
+            await asyncio.shield(close_task)
+        except asyncio.CancelledError as exc:
+            if close_task.cancelled():
+                raise
+            cancelled = exc
+        except Exception:
+            if cancelled is not None:
+                with contextlib.suppress(Exception):
+                    runtime_logger.warning(failure_message, exc_info=True)
+                raise cancelled from None
+            raise
+        else:
+            break
+    if cancelled is not None:
+        raise cancelled

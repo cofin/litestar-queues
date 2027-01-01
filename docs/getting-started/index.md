@@ -8,7 +8,7 @@ Welcome to `litestar-queues`. Follow this learning path to install the library, 
 
     ---
 
-    Install `litestar-queues` and optional extras for SQLSpec, Advanced Alchemy, Redis, Valkey, Google Cloud Tasks, Cloud Run Jobs, message brokers, Dishka, and OpenTelemetry or Prometheus.
+    Install `litestar-queues` and optional extras for CLI commands, SQLSpec, Advanced Alchemy, Redis, Valkey, Google Cloud Tasks, Cloud Run Jobs, message brokers, and OpenTelemetry or Prometheus.
 
     [:lucide-arrow-right: Installation Guide](installation.md)
 

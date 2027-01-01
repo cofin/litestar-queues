@@ -11,17 +11,27 @@ import pytest
 
 pytest.importorskip("advanced_alchemy")
 pytest.importorskip("aiosqlite")
+pytest.importorskip("alembic")
 pytest.importorskip("sqlalchemy")
 
 from advanced_alchemy.base import UUIDAuditBase
 from advanced_alchemy.extensions.litestar import SQLAlchemyAsyncConfig
-from sqlalchemy import String
+from alembic import autogenerate as alembic_autogenerate
+from alembic import migration as alembic_migration
+from alembic import operations as alembic_operations
+from sqlalchemy import MetaData, String, create_engine, inspect
 from sqlalchemy.orm import Mapped, mapped_column
 
 from litestar_queues import EventHistoryConfig, QueueConfig, WorkerConfig
 from litestar_queues.backends.advanced_alchemy import SQLAlchemyBackend, SQLAlchemyBackendConfig
 from litestar_queues.backends.advanced_alchemy.mixins import QueueEventHistoryModelMixin, QueueTaskModelMixin
-from litestar_queues.events import QueueEventsConfig
+from litestar_queues.backends.advanced_alchemy.models import (
+    QueueEventHistoryModel,
+    QueueMaintenanceModel,
+    QueueTaskModel,
+    QueueTaskReservationModel,
+)
+from litestar_queues.events import QueueEvent, QueueEventsConfig
 from litestar_queues.exceptions import QueueConfigurationError
 from tests.integration.backends.advanced_alchemy._aa_schema import create_tables
 
@@ -543,3 +553,98 @@ def test_missing_required_model_columns_fail_configuration(
     }
     with pytest.raises(QueueConfigurationError, match=missing_column):
         SQLAlchemyBackend(backend_config=SQLAlchemyBackendConfig(**config_kwargs))
+
+
+def test_alembic_autogenerate_produces_default_tables_and_indexes_with_no_second_diff(tmp_path: "Path") -> "None":
+    """Alembic autogenerate emits all four default AA tables and indexes cleanly.
+
+    Uses Alembic's default ``compare_type=False`` because SQLite reflects
+    Advanced Alchemy's ``GUID(binary=True)`` primary keys back as
+    ``NUMERIC(precision=16)``.
+    """
+    models = (QueueTaskModel, QueueEventHistoryModel, QueueMaintenanceModel, QueueTaskReservationModel)
+    target_metadata = MetaData()
+    for model in models:
+        _table(model).to_metadata(target_metadata)
+    expected_tables = {table.name for table in target_metadata.tables.values()}
+    expected_indexes = {
+        index.name for table in target_metadata.tables.values() for index in table.indexes if index.name is not None
+    }
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'alembic_aa.db'}")
+    try:
+        with engine.begin() as connection:
+            context = alembic_migration.MigrationContext.configure(
+                connection, opts={"target_metadata": target_metadata, "compare_type": False}
+            )
+            migration_script = alembic_autogenerate.produce_migrations(context, target_metadata)
+            assert migration_script.upgrade_ops is not None
+            operations = alembic_operations.Operations(context)
+            for op in migration_script.upgrade_ops.ops:
+                nested = getattr(op, "ops", None)
+                if nested is not None:
+                    for inner in nested:
+                        operations.invoke(inner)
+                else:
+                    operations.invoke(op)
+
+        inspector = inspect(engine)
+        actual_tables = set(inspector.get_table_names())
+        assert expected_tables <= actual_tables
+        actual_indexes = {
+            index["name"]
+            for table_name in expected_tables
+            for index in inspector.get_indexes(table_name)
+            if index.get("name") is not None
+        }
+        assert expected_indexes <= actual_indexes
+
+        with engine.connect() as connection:
+            context = alembic_migration.MigrationContext.configure(
+                connection, opts={"target_metadata": target_metadata, "compare_type": False}
+            )
+            assert alembic_autogenerate.compare_metadata(context, target_metadata) == []
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("operation", ["cleanup_terminal", "list_completed_by_task", "cleanup_events"])
+async def test_aa_naive_datetime_bounds_are_treated_as_utc(tmp_path: "Path", operation: "str") -> "None":
+    sa_config = _sqlite_config(tmp_path / f"naive-{operation}.db")
+    await create_tables(sa_config, QueueTaskModel, QueueEventHistoryModel)
+    event_history = EventHistoryConfig(strict=True)
+    backend = SQLAlchemyBackend(backend_config=SQLAlchemyBackendConfig(sqlalchemy_config=sa_config))
+    await backend.open()
+    try:
+        old_time = datetime(2025, 1, 1, 12, 0, 0, tzinfo=UTC)
+        naive_cutoff = datetime(2025, 1, 2, 0, 0, 0, tzinfo=UTC).replace(tzinfo=None)
+        if operation == "cleanup_events":
+            event_log = backend.get_event_log(event_history)
+            await event_log.publish_event(
+                QueueEvent(
+                    type="task.completed",
+                    scope="task",
+                    task_id=str(uuid4()),
+                    task_name="tasks.naive_ev",
+                    queue="default",
+                    occurred_at=old_time,
+                )
+            )
+            await event_log.flush_events()
+            assert await event_log.cleanup_events(before=naive_cutoff) == 1
+        else:
+            record = await backend.enqueue("tasks.naive_aa")
+            claimed = await backend.claim_task(record.id)
+            assert claimed is not None
+            completed = await backend.complete_task(record.id, result="ok")
+            assert completed is not None
+            if operation == "cleanup_terminal":
+                cutoff = datetime.now(UTC).replace(tzinfo=None) + timedelta(minutes=1)
+                assert await backend.cleanup_terminal(cutoff) == 1
+            else:
+                since = datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=1)
+                listed = await backend.list_completed_by_task("tasks.naive_aa", since=since, limit=10)
+                assert [item.id for item in listed] == [record.id]
+    finally:
+        await backend.close()
+        await sa_config.get_engine().dispose()

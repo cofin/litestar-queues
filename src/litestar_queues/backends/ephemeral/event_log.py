@@ -140,6 +140,8 @@ class EphemeralQueueEventLog:
         limit: "int | None" = None,
     ) -> "int":
         """Delete the oldest matching records occurring before ``before``."""
+        if limit is not None and limit <= 0:
+            return 0
         where, values = _where(match)
 
         def operation(connection: "sqlite3.Connection") -> "int":

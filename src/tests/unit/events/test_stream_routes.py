@@ -21,7 +21,7 @@ from litestar_queues.exceptions import QueueConfigurationError
 from tests.helpers._timing import wait_until
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import AsyncIterator, Callable
 
 
 def test_build_stream_router_registers_all_scopes_by_default() -> None:
@@ -169,15 +169,15 @@ def test_stream_router_applies_guards_and_denies_before_accept() -> None:
         EventStreamConfig(guards=[_deny_guard], scopes={"task"}),
     )
 
-    assert router.guards == [_deny_guard]
+    assert list(router.guards) == [_deny_guard]
     with (
         create_test_client(route_handlers=[router], openapi_config=None) as client,
-        pytest.raises(WebSocketDisconnect) as exc_info,
+        pytest.raises((WebSocketDisconnect, ExceptionGroup)) as exc_info,
         client.websocket_connect("/queues/events/tasks/abc"),
     ):
         pass
 
-    assert exc_info.value.code == 4001
+    assert _unwrap_ws_disconnect(exc_info.value).code == 4001
 
 
 @pytest.mark.anyio
@@ -244,44 +244,222 @@ async def test_task_stream_prefers_configured_channels_backend_to_connection_plu
     assert socket.sent_json == [event.to_dict()]
 
 
+def test_stream_resolves_namespaced_event_channels_state_key() -> None:
+    from types import SimpleNamespace
+
+    from litestar_queues.events.streaming import _resolve_channels_backend
+
+    backend = MemoryChannelsBackend(history=0)
+    config = QueueConfig(namespace="billing", worker=WorkerConfig(placement="external"), queue_backend="memory")
+    connection = SimpleNamespace(app=SimpleNamespace(state={config.event_channels_state_key: backend}), scope={})
+
+    assert _resolve_channels_backend(connection, config=config) is backend
+
+
+def test_stream_sse_raises_before_opening_response_when_backend_missing() -> None:
+    from types import SimpleNamespace
+
+    from litestar_queues.events.streaming import _stream_queue_events_sse
+
+    connection = SimpleNamespace(app=SimpleNamespace(state={}), scope={})
+    with pytest.raises(RuntimeError, match="Channels backend or plugin"):
+        _stream_queue_events_sse(connection, [QueueChannels.task("task-1")], channels_backend=None)
+
+
+@pytest.mark.anyio
+async def test_sse_event_frames_skips_heartbeat_when_disabled_with_max_stream_duration() -> None:
+    from collections import OrderedDict
+
+    from litestar_queues.events.streaming import _sse_event_frames
+
+    async def never_yield() -> "AsyncIterator[bytes]":
+        await asyncio.sleep(60)
+        yield b""
+
+    frames = [
+        frame
+        async for frame in _sse_event_frames(
+            never_yield(),
+            heartbeat_interval=0.0,
+            max_stream_duration=0.05,
+            retry_ms=None,
+            stream_metrics=None,
+            scope="task",
+            seen_dedup_keys=OrderedDict(),
+        )
+    ]
+
+    assert frames == []
+
+
+@pytest.mark.anyio
+async def test_run_shielded_cleanup_does_not_busy_loop_under_anyio_cancellation(
+    monkeypatch: "pytest.MonkeyPatch",
+) -> None:
+    import anyio
+
+    from litestar_queues.events import streaming
+
+    wait_calls = 0
+    real_wait = asyncio.wait
+
+    async def counting_wait(*args: "Any", **kwargs: "Any") -> "Any":
+        nonlocal wait_calls
+        wait_calls += 1
+        return await real_wait(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "wait", counting_wait)
+    cleanup_finished = False
+
+    async def slow_cleanup() -> "None":
+        nonlocal cleanup_finished
+        await asyncio.sleep(0.08)
+        cleanup_finished = True
+
+    async def child() -> "None":
+        try:
+            await anyio.sleep(10)
+        finally:
+            await streaming._run_shielded_cleanup(slow_cleanup())
+
+    async with anyio.create_task_group() as task_group:
+        task_group.start_soon(child)
+        await anyio.sleep(0.02)
+        task_group.cancel_scope.cancel()
+
+    assert cleanup_finished is True
+    assert wait_calls == 1
+
+
+@pytest.mark.anyio
+async def test_run_shielded_cleanup_handles_native_cancel_timeout_errors_and_self_cancel() -> None:
+    from litestar_queues.events import streaming
+
+    cleanup_finished = False
+
+    async def slow_cleanup() -> "None":
+        nonlocal cleanup_finished
+        await asyncio.sleep(0.05)
+        cleanup_finished = True
+
+    async def native_child() -> "None":
+        try:
+            await asyncio.sleep(10)
+        finally:
+            await streaming._run_shielded_cleanup(slow_cleanup())
+
+    runner = asyncio.create_task(native_child())
+    await asyncio.sleep(0.01)
+    runner.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await runner
+    assert cleanup_finished is True
+
+    hung_cancelled = False
+
+    async def hung_cleanup() -> "None":
+        nonlocal hung_cancelled
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            hung_cancelled = True
+            raise
+
+    await streaming._run_shielded_cleanup(hung_cleanup(), timeout=0.04)
+    assert hung_cancelled is True
+
+    async def failing_cleanup() -> "None":
+        msg = "cleanup boom"
+        raise RuntimeError(msg)
+
+    with pytest.raises(RuntimeError, match="cleanup boom"):
+        await streaming._run_shielded_cleanup(failing_cleanup())
+
+    async def self_cancelling_cleanup() -> "None":
+        current = asyncio.current_task()
+        assert current is not None
+        current.cancel()
+        await asyncio.sleep(0)
+
+    await streaming._run_shielded_cleanup(self_cancelling_cleanup())
+
+
+@pytest.mark.anyio
+async def test_global_scope_stream_handler_relays_events() -> None:
+    channels = MemoryChannelsBackend(history=0)
+    config = QueueConfig(
+        worker=WorkerConfig(placement="external"),
+        queue_backend="memory",
+        events=QueueEventsConfig(channels=channels, delivery=EventDeliveryConfig()),
+    )
+    router = _build_stream_router(config, EventStreamConfig(scopes={"global"}))
+    handler = _stream_handler(router, "/global")
+    socket = _RecordingSocket()
+    event = QueueEvent(type="task.completed", scope="global", task_name="tasks.global")
+
+    async def publish() -> None:
+        await socket.accepted.wait()
+        channel = QueueChannels.global_channel()
+        await wait_until(
+            lambda: channel in channels._channels, message=f"stream handler did not subscribe to {channel!r}"
+        )
+        await channels.publish(event.to_json(), [channel])
+
+    await channels.on_startup()
+    try:
+        await asyncio.wait_for(asyncio.gather(handler.fn(socket), publish()), timeout=1.0)
+    finally:
+        await channels.on_shutdown()
+
+    assert socket.sent_json == [event.to_dict()]
+
+
+def _unwrap_ws_disconnect(exc: BaseException) -> WebSocketDisconnect:
+    if isinstance(exc, WebSocketDisconnect):
+        return exc
+    if isinstance(exc, ExceptionGroup):
+        for nested in exc.exceptions:
+            if isinstance(nested, WebSocketDisconnect):
+                return nested
+    msg = f"Expected WebSocketDisconnect, got {exc!r}"
+    raise AssertionError(msg)
+
+
 def _stream_paths(router: Any) -> "set[str]":
     app = Litestar(route_handlers=[router], openapi_config=None)
     return {route.path for route in app.routes}
 
 
 def _stream_handler(router: Any, path: str) -> "WebsocketRouteHandler":
-    for route in router.routes:
-        handler = route.route_handler
-        if path in handler.paths:
+    app = Litestar(route_handlers=[router], openapi_config=None)
+    full_path = f"{router.path.rstrip('/')}{path}"
+    for route in app.routes:
+        handler = getattr(route, "route_handler", None)
+        if handler is not None and (path in handler.paths or full_path in handler.paths):
             return cast("WebsocketRouteHandler", handler)
     msg = f"No stream handler registered for {path!r}."
     raise AssertionError(msg)
 
 
 def _any_route_handler(router: Any, path: str) -> BaseRouteHandler:
-    for route in router.routes:
+    app = Litestar(route_handlers=[router], openapi_config=None)
+    full_path = f"{router.path.rstrip('/')}{path}"
+    for route in app.routes:
         handlers = getattr(route, "route_handlers", None)
         if handlers is None:
             handler = getattr(route, "route_handler", None)
             handlers = () if handler is None else (handler,)
         for handler in handlers:
-            if path in handler.paths:
+            if getattr(handler, "http_methods", None) == {"OPTIONS"}:
+                continue
+            if path in handler.paths or full_path in handler.paths:
                 return cast("BaseRouteHandler", handler)
     msg = f"No stream handler registered for {path!r}."
     raise AssertionError(msg)
 
 
 def _stream_handler_name(router: Any, path: str) -> "str | None":
-    for route in router.routes:
-        handlers = getattr(route, "route_handlers", None)
-        if handlers is None:
-            handler = getattr(route, "route_handler", None)
-            handlers = () if handler is None else (handler,)
-        for handler in handlers:
-            if path in handler.paths:
-                return cast("str | None", handler.name)
-    msg = f"No stream handler registered for {path!r}."
-    raise AssertionError(msg)
+    return _any_route_handler(router, path).name
 
 
 def _deny_guard(connection: ASGIConnection, route_handler: BaseRouteHandler) -> None:
@@ -301,3 +479,7 @@ class _RecordingSocket:
         self.sent_json.append(data)
         msg = "stop after first event"
         raise RuntimeError(msg)
+
+    async def receive(self) -> "dict[str, object]":
+        await asyncio.Event().wait()
+        return {"type": "websocket.disconnect"}

@@ -2,14 +2,16 @@
 
 import asyncio
 from contextlib import suppress
-from importlib import import_module
 from typing import TYPE_CHECKING, Any, ClassVar, cast
-from uuid import UUID
 
 from litestar_queues.consumer import TaskExitCode, consume_one
-from litestar_queues.events.sinks import _select_lifecycle_error
-from litestar_queues.exceptions import MissingDependencyError, QueueDispatchError
-from litestar_queues.execution.base import BaseConsumerExecutionBackend
+from litestar_queues.exceptions import MissingDependencyError
+from litestar_queues.execution.base import (
+    ATTEMPT_METADATA_KEY,
+    BaseConsumerExecutionBackend,
+    _close_resources,
+    _import_optional_module,
+)
 from litestar_queues.execution.kafka.config import KafkaExecutionConfig, _execution_config_from_queue_config
 
 if TYPE_CHECKING:
@@ -22,7 +24,8 @@ if TYPE_CHECKING:
 
 __all__ = ("KafkaExecutionBackend",)
 
-ATTEMPT_HEADER = "litestar_queues_attempt"
+ATTEMPT_HEADER = ATTEMPT_METADATA_KEY
+_REDELIVERY_BACKOFF_SECONDS = 1.0
 
 
 class KafkaExecutionBackend(BaseConsumerExecutionBackend):
@@ -37,6 +40,7 @@ class KafkaExecutionBackend(BaseConsumerExecutionBackend):
         "_owns_consumer",
         "_owns_producer",
         "_producer",
+        "_producer_lock",
     )
 
     backend_name: "ClassVar[str]" = "kafka"
@@ -58,11 +62,7 @@ class KafkaExecutionBackend(BaseConsumerExecutionBackend):
         self._inflight: "dict[Any, asyncio.Task[None]]" = {}
         self._listener: "Any | None" = None
         self._drain_timeout = 0.0
-
-    @property
-    def is_external(self) -> "bool":
-        """Whether this backend dispatches records to an external broker consumer."""
-        return True
+        self._producer_lock = asyncio.Lock()
 
     @property
     def execution_config(self) -> "KafkaExecutionConfig":
@@ -75,62 +75,47 @@ class KafkaExecutionBackend(BaseConsumerExecutionBackend):
     def _dispatch_stale_after(self) -> "float":
         return self.execution_config.dispatch_stale_after
 
-    async def dispatch(self, service: "QueueService", record: "QueuedTaskRecord") -> "str | None":
-        """Reserve external dispatch and publish the task ID to the configured Kafka topic."""
-        attempt_ref = self._new_attempt(record.retry_count)
-        reserved = await service.get_queue_backend().reserve_external_dispatch(
-            record.id,
-            "kafka",
-            attempt_ref,
-            execution_profile=record.execution_profile,
-            expected_retry_count=record.retry_count,
-        )
-        if reserved is None:
-            return None
-        await self._send(service, reserved, attempt_ref)
-        return attempt_ref
-
     async def _send(self, service: "QueueService", record: "QueuedTaskRecord", attempt_ref: "str") -> "None":
         producer = await self._get_producer()
-        try:
-            await asyncio.wait_for(
+        await self._run_publish(
+            service,
+            record,
+            attempt_ref,
+            asyncio.wait_for(
                 producer.send_and_wait(
                     self.execution_config.topic,
                     str(record.id).encode(),
                     headers=[(ATTEMPT_HEADER, attempt_ref.encode())],
                 ),
                 timeout=self.execution_config.api_timeout,
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            if _is_definitive_publish_error(exc):
-                with suppress(Exception):
-                    await service.get_queue_backend().clear_execution_ref(record.id, record.retry_count, attempt_ref)
-                raise
-            msg = "Kafka dispatch outcome is unknown"
-            raise QueueDispatchError(msg, task_id=record.id, committed=True) from exc
+            ),
+            is_definitive=_is_definitive_publish_error,
+            label="Kafka",
+        )
 
     async def _get_producer(self) -> "KafkaProducer":
-        if self._producer is None:
-            aiokafka = _aiokafka()
-            producer = cast(
-                "KafkaProducer",
-                aiokafka.AIOKafkaProducer(
-                    bootstrap_servers=self.execution_config.bootstrap_servers,
-                    acks="all",
-                    **self.execution_config.producer_options,
-                ),
-            )
-            try:
-                await producer.start()
-            except BaseException:
-                with suppress(Exception):
-                    await producer.stop()
-                raise
-            self._producer = producer
-            self._owns_producer = True
-        return self._producer
+        if self._producer is not None:
+            return self._producer
+        async with self._producer_lock:
+            if self._producer is None:
+                aiokafka = _aiokafka()
+                producer = cast(
+                    "KafkaProducer",
+                    aiokafka.AIOKafkaProducer(
+                        bootstrap_servers=self.execution_config.bootstrap_servers,
+                        acks="all",
+                        **self.execution_config.producer_options,
+                    ),
+                )
+                try:
+                    await producer.start()
+                except BaseException:
+                    with suppress(Exception):
+                        await producer.stop()
+                    raise
+                self._producer = producer
+                self._owns_producer = True
+            return self._producer
 
     async def _get_consumer(self) -> "KafkaConsumer":
         if self._consumer is None:
@@ -220,10 +205,12 @@ class KafkaExecutionBackend(BaseConsumerExecutionBackend):
     ) -> "None":
         """Process one partition in order and commit only its contiguous durable prefix."""
         for message in messages:
-            assignment = getattr(consumer, "assignment", None)
-            if assignment is not None and partition not in assignment():
+            if not _is_assigned(consumer, partition):
                 return
             if not await self._consume_message(service, message):
+                if _is_assigned(consumer, partition):
+                    consumer.seek(partition, message.offset)
+                    await asyncio.sleep(_REDELIVERY_BACKOFF_SECONDS)
                 return
             try:
                 await consumer.commit({partition: message.offset + 1})
@@ -231,21 +218,17 @@ class KafkaExecutionBackend(BaseConsumerExecutionBackend):
                 raise
             except Exception:
                 self._logger.warning("Kafka offset commit failed", exc_info=True)
+                if _is_assigned(consumer, partition):
+                    consumer.seek(partition, message.offset + 1)
                 return
 
     async def _consume_message(self, service: "QueueService", message: "Any") -> "bool":
-        attempt = dict(message.headers or ()).get(ATTEMPT_HEADER)
-        if isinstance(attempt, bytes):
-            with suppress(UnicodeDecodeError):
-                attempt = attempt.decode()
-        parsed = self._parse_attempt(attempt)
-        try:
-            task_id = UUID(message.value.decode())
-        except (ValueError, UnicodeDecodeError, AttributeError):
-            task_id = None
-        if task_id is None or not isinstance(attempt, str) or parsed is None:
+        parsed = self._parse_attempt_delivery(
+            getattr(message, "value", None), dict(message.headers or ()).get(ATTEMPT_HEADER)
+        )
+        if parsed is None:
             return True
-        retry_count, _timestamp = parsed
+        task_id, retry_count, attempt = parsed
         try:
             current = await service.get_task(task_id)
             if current is None or current.is_terminal:
@@ -253,49 +236,39 @@ class KafkaExecutionBackend(BaseConsumerExecutionBackend):
             outcome = await consume_one(
                 service, task_id, expected_retry_count=retry_count, expected_execution_ref=attempt
             )
-            if outcome == TaskExitCode.FAILURE:
-                latest = await service.get_task(task_id)
-                if latest is None:
-                    return False
-                if not latest.is_terminal:
-                    cleared = await service.get_queue_backend().clear_execution_ref(
-                        task_id, latest.retry_count, attempt
-                    )
-                    if cleared is None:
-                        return False
+            return await self._finalize_failure_outcome(
+                service, task_id, attempt=attempt, failed=outcome is TaskExitCode.FAILURE
+            )
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 -- leave the offset uncommitted for broker redelivery
             return False
-        else:
-            return True
 
     async def close(self) -> "None":
         """Stop owned Kafka producer and consumer clients and clear in-flight state."""
-        errors: "list[BaseException]" = []
+        closers = []
         if self._owns_consumer:
             consumer = self._consumer
             self._consumer = None
             self._owns_consumer = False
             if consumer is not None:
-                try:
-                    await consumer.stop()
-                except BaseException as exc:  # noqa: BLE001 -- re-raised via _select_lifecycle_error after sibling closes
-                    errors.append(exc)
-        if self._owns_producer:
-            producer = self._producer
-            self._producer = None
-            self._owns_producer = False
-            if producer is not None:
-                try:
-                    await producer.stop()
-                except BaseException as exc:  # noqa: BLE001 -- re-raised via _select_lifecycle_error after sibling closes
-                    errors.append(exc)
+                closers.append(consumer.stop)
+        producer: "KafkaProducer | None" = None
+        async with self._producer_lock:
+            if self._owns_producer:
+                producer = self._producer
+                self._producer = None
+                self._owns_producer = False
+        if producer is not None:
+            closers.append(producer.stop)
         self._inflight.clear()
         self._listener = None
-        error = _select_lifecycle_error(errors)
-        if error is not None:
-            raise error
+        await _close_resources(closers)
+
+
+def _is_assigned(consumer: "KafkaConsumer", partition: "Any") -> "bool":
+    assignment = getattr(consumer, "assignment", None)
+    return assignment is None or partition in assignment()
 
 
 def _create_rebalance_listener(on_revoked: "Callable[[set[Any]], Awaitable[None]]") -> "Any":
@@ -317,12 +290,7 @@ def _create_rebalance_listener(on_revoked: "Callable[[set[Any]], Awaitable[None]
 
 
 def _aiokafka() -> "Any":
-    try:
-        return import_module("aiokafka")
-    except ImportError as exc:
-        package = "aiokafka"
-        extra = "kafka"
-        raise MissingDependencyError(package, extra) from exc
+    return _import_optional_module("aiokafka", package="aiokafka", extra="kafka")
 
 
 def _is_definitive_publish_error(exc: "BaseException") -> "bool":

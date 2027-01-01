@@ -11,6 +11,7 @@ from litestar import Litestar
 from litestar.channels import ChannelsPlugin
 from litestar.channels.backends.memory import MemoryChannelsBackend
 from litestar.config.app import AppConfig
+from litestar.datastructures import State
 from litestar.testing import AsyncTestClient
 
 from litestar_queues import (
@@ -727,26 +728,40 @@ async def test_plugin_lifespan_filters_resident_only_schedules_by_placement() ->
         _execution_backend_registry.pop(backend_name, None)
 
 
-async def test_plugin_auto_binds_and_rebinds_dishka_container_from_app_state() -> "None":
-    from dishka import FromDishka, Provider, Scope, make_async_container, provide
-    from dishka.integrations.litestar import setup_dishka
+async def test_plugin_auto_binds_and_rebinds_dependency_provider_from_app_state() -> "None":
+    class _AppStateProvider:
+        def __init__(self) -> "None":
+            self.bound_label: "str | None" = None
+            self.auto_bound = False
 
-    from litestar_queues.integrations.dishka import DishkaTaskDependencyProvider
+        def bind_app_state(self, state: "Any") -> "bool":
+            label = state.get("container_label")
+            if label is None or self.bound_label is not None:
+                return False
+            self.bound_label = label
+            self.auto_bound = True
+            return True
 
-    class _LabeledProvider(Provider):
-        def __init__(self, label: "str") -> "None":
-            super().__init__()
-            self._label = label
+        def unbind_app_state(self) -> "None":
+            if self.auto_bound:
+                self.bound_label = None
+                self.auto_bound = False
 
-        @provide(scope=Scope.REQUEST)
-        def label(self) -> "str":
-            return self._label
+        def dependency_parameter_names(self, task: "Any") -> "frozenset[str]":
+            del task
+            return frozenset({"label"})
 
-    @task("tests.dishka.auto_bind")
-    async def auto_bind_task(*, label: FromDishka[str]) -> "str":
+        @contextlib.asynccontextmanager
+        async def __call__(self, task: "Any", record: "Any", context: "Any") -> "AsyncIterator[dict[str, object]]":
+            del task, record, context
+            assert self.bound_label is not None
+            yield {"label": self.bound_label}
+
+    @task("tests.provider.auto_bind")
+    async def auto_bind_task(*, label: str) -> "str":
         return label
 
-    provider = DishkaTaskDependencyProvider()
+    provider = _AppStateProvider()
     shared_config = QueueConfig(
         queue_backend="memory",
         execution_backend="local",
@@ -754,58 +769,56 @@ async def test_plugin_auto_binds_and_rebinds_dishka_container_from_app_state() -
         task_dependency_provider=provider,
     )
 
-    first_container = make_async_container(_LabeledProvider("first"))
-    second_container = make_async_container(_LabeledProvider("second"))
-    try:
-        first_app = Litestar(plugins=[QueuePlugin(shared_config)])
-        setup_dishka(first_container, first_app)
-        async with AsyncTestClient(app=first_app) as client:
-            first_result = await client.app.state[shared_config.service_state_key].enqueue(auto_bind_task)
-            await first_result.wait(timeout=5.0, poll_interval=0.01)
-            assert first_result.status == "completed", first_result.error
-            assert first_result.result == "first"
+    first_app = Litestar(plugins=[QueuePlugin(shared_config)], state=State({"container_label": "first"}))
+    async with AsyncTestClient(app=first_app) as client:
+        first_result = await client.app.state[shared_config.service_state_key].enqueue(auto_bind_task)
+        await first_result.wait(timeout=5.0, poll_interval=0.01)
+        assert first_result.status == "completed", first_result.error
+        assert first_result.result == "first"
 
-        assert provider._bound_container is None
-        assert provider._auto_bound_container is None
+    assert provider.bound_label is None
+    assert provider.auto_bound is False
 
-        second_app = Litestar(plugins=[QueuePlugin(shared_config)])
-        setup_dishka(second_container, second_app)
-        async with AsyncTestClient(app=second_app) as client:
-            second_result = await client.app.state[shared_config.service_state_key].enqueue(auto_bind_task)
-            await second_result.wait(timeout=5.0, poll_interval=0.01)
-            assert second_result.status == "completed", second_result.error
-            assert second_result.result == "second"
+    second_app = Litestar(plugins=[QueuePlugin(shared_config)], state=State({"container_label": "second"}))
+    async with AsyncTestClient(app=second_app) as client:
+        second_result = await client.app.state[shared_config.service_state_key].enqueue(auto_bind_task)
+        await second_result.wait(timeout=5.0, poll_interval=0.01)
+        assert second_result.status == "completed", second_result.error
+        assert second_result.result == "second"
 
-        assert provider._bound_container is None
-        assert provider._auto_bound_container is None
-    finally:
-        await first_container.close()
-        await second_container.close()
+    assert provider.bound_label is None
+    assert provider.auto_bound is False
 
 
-async def test_plugin_preserves_explicit_dishka_container_over_app_state() -> "None":
-    from dishka import FromDishka, Provider, Scope, make_async_container, provide
-    from dishka.integrations.litestar import setup_dishka
+async def test_plugin_preserves_explicit_dependency_provider_binding_over_app_state() -> "None":
+    class _ExplicitProvider:
+        def __init__(self, explicit_label: "str") -> "None":
+            self.bound_label = explicit_label
+            self.bind_calls = 0
+            self.unbind_calls = 0
 
-    from litestar_queues.integrations.dishka import DishkaTaskDependencyProvider
+        def bind_app_state(self, state: "Any") -> "bool":
+            del state
+            self.bind_calls += 1
+            return False
 
-    class _LabeledProvider(Provider):
-        def __init__(self, label: "str") -> "None":
-            super().__init__()
-            self._label = label
+        def unbind_app_state(self) -> "None":
+            self.unbind_calls += 1
 
-        @provide(scope=Scope.REQUEST)
-        def label(self) -> "str":
-            return self._label
+        def dependency_parameter_names(self, task: "Any") -> "frozenset[str]":
+            del task
+            return frozenset({"label"})
 
-    @task("tests.dishka.explicit_bind")
-    async def explicit_bind_task(*, label: FromDishka[str]) -> "str":
+        @contextlib.asynccontextmanager
+        async def __call__(self, task: "Any", record: "Any", context: "Any") -> "AsyncIterator[dict[str, object]]":
+            del task, record, context
+            yield {"label": self.bound_label}
+
+    @task("tests.provider.explicit_bind")
+    async def explicit_bind_task(*, label: str) -> "str":
         return label
 
-    explicit_container = make_async_container(_LabeledProvider("explicit"))
-    app_container = make_async_container(_LabeledProvider("app-state"))
-    provider = DishkaTaskDependencyProvider()
-    provider.bind(explicit_container)
+    provider = _ExplicitProvider("explicit")
     plugin = QueuePlugin(
         QueueConfig(
             queue_backend="memory",
@@ -814,20 +827,15 @@ async def test_plugin_preserves_explicit_dishka_container_over_app_state() -> "N
             task_dependency_provider=provider,
         )
     )
-    app = Litestar(plugins=[plugin])
-    setup_dishka(app_container, app)
-    try:
-        async with AsyncTestClient(app=app) as client:
-            result = await client.app.state[plugin.config.service_state_key].enqueue(explicit_bind_task)
-            await result.wait(timeout=5.0, poll_interval=0.01)
-            assert result.status == "completed", result.error
-            assert result.result == "explicit"
+    app = Litestar(plugins=[plugin], state=State({"container_label": "app-state"}))
+    async with AsyncTestClient(app=app) as client:
+        result = await client.app.state[plugin.config.service_state_key].enqueue(explicit_bind_task)
+        await result.wait(timeout=5.0, poll_interval=0.01)
+        assert result.status == "completed", result.error
+        assert result.result == "explicit"
 
-        assert provider._bound_container is explicit_container
-        assert provider._auto_bound_container is None
-    finally:
-        await explicit_container.close()
-        await app_container.close()
+    assert provider.bind_calls == 1
+    assert provider.unbind_calls == 0
 
 
 async def test_queue_config_provide_service_binds_and_restores_default() -> "None":
@@ -1215,3 +1223,129 @@ async def test_server_placement_does_not_initialize_schedules_on_asgi_worker() -
         async with AsyncTestClient(app=app) as client:
             service = client.app.state[plugin.config.service_state_key]
             assert await service.get_queue_backend().get_task_by_key("scheduled:tests.server_schedule_skip") is None
+
+
+async def test_standalone_lifespan_restores_event_state_keys_and_refcounts_dependency_group() -> "None":
+    from litestar_queues.config import TaskDependencyGroup
+
+    events: "list[str]" = []
+
+    class _TrackingProvider:
+        def bind_app_state(self, state: "Any") -> "bool":
+            events.append(f"bind:{state.get('tag')}")
+            return True
+
+        def unbind_app_state(self) -> "None":
+            events.append("unbind")
+
+        @contextlib.asynccontextmanager
+        async def __call__(self, task: "Any", record: "Any", context: "Any") -> "AsyncIterator[dict[str, object]]":
+            del task, record, context
+            yield {}
+
+    group = TaskDependencyGroup((_TrackingProvider(),))
+    app_state: "dict[str, Any]" = {"tag": "first"}
+    assert group.bind_app_state(app_state) is True
+    assert group.bind_app_state(app_state) is True
+    group.unbind_app_state()
+    assert events == ["bind:first"]
+    group.unbind_app_state()
+    assert events == ["bind:first", "unbind"]
+
+    channels = ChannelsPlugin(backend=MemoryChannelsBackend(), arbitrary_channels_allowed=True)
+    config = QueueConfig(
+        queue_backend="memory",
+        worker=WorkerConfig(placement="external"),
+        events=QueueEventsConfig(channels=channels, delivery=EventDeliveryConfig(buffer=None)),
+    )
+    plugin = QueuePlugin(config)
+    app = Litestar(plugins=[channels, plugin])
+    prior_publisher = object()
+    prior_channels = object()
+    app.state[config.event_publisher_state_key] = prior_publisher
+    app.state[config.event_channels_state_key] = prior_channels
+
+    standalone = QueueService(config)
+    async with plugin.standalone_app_lifespan(app, service=standalone):
+        assert app.state[config.event_publisher_state_key] is standalone.get_event_publisher()
+
+    assert app.state[config.event_publisher_state_key] is prior_publisher
+    assert app.state[config.event_channels_state_key] is prior_channels
+
+
+async def test_nested_lifespan_with_non_binding_provider_keeps_outer_provider_bound() -> "None":
+    events: "list[str]" = []
+
+    class _ToggleBindProvider:
+        def __init__(self) -> "None":
+            self._calls = 0
+
+        def bind_app_state(self, state: "Any") -> "bool":
+            del state
+            self._calls += 1
+            if self._calls == 1:
+                events.append("bind:outer")
+                return True
+            events.append("skip:inner")
+            return False
+
+        def unbind_app_state(self) -> "None":
+            events.append("unbind")
+
+        @contextlib.asynccontextmanager
+        async def __call__(self, task: "Any", record: "Any", context: "Any") -> "AsyncIterator[dict[str, object]]":
+            del task, record, context
+            yield {}
+
+    config = QueueConfig(
+        queue_backend="memory",
+        worker=WorkerConfig(placement="external", run_app_lifespan=False),
+        task_dependency_provider=_ToggleBindProvider(),
+    )
+    plugin = QueuePlugin(config)
+    app = Litestar(plugins=[plugin])
+    standalone = QueueService(config)
+
+    async with AsyncTestClient(app=app):
+        assert events == ["bind:outer"]
+        async with plugin.standalone_app_lifespan(app, service=standalone), plugin._lifespan(app):
+            assert events == ["bind:outer", "skip:inner"]
+        assert events == ["bind:outer", "skip:inner"]
+
+    assert events == ["bind:outer", "skip:inner", "unbind"]
+
+
+async def test_get_service_before_on_app_init_does_not_create_premature_auto_channels_publisher(
+    monkeypatch: "pytest.MonkeyPatch",
+) -> "None":
+    config = QueueConfig(
+        queue_backend="memory",
+        worker=WorkerConfig(placement="external"),
+        events=QueueEventsConfig(delivery=EventDeliveryConfig(buffer=None)),
+    )
+    plugin = QueuePlugin(config)
+    calls: "list[tuple[Any, bool]]" = []
+    original = QueueConfig.get_event_publisher
+
+    def _spy_get_event_publisher(
+        self: "QueueConfig", *, channels_backend: "Any" = None, manage_channels_lifecycle: "bool" = False
+    ) -> "Any":
+        calls.append((channels_backend, manage_channels_lifecycle))
+        return original(self, channels_backend=channels_backend, manage_channels_lifecycle=manage_channels_lifecycle)
+
+    monkeypatch.setattr(QueueConfig, "get_event_publisher", _spy_get_event_publisher)
+
+    service_before_init = plugin.get_service()
+    assert service_before_init._event_publisher is None
+    assert calls == []
+
+    channels = ChannelsPlugin(backend=MemoryChannelsBackend(), arbitrary_channels_allowed=True)
+    app_config = AppConfig(plugins=[channels, plugin])
+    plugin.on_app_init(app_config)
+    assert len(calls) == 1
+    assert calls[0][0] is channels
+
+    service_after_init = plugin.get_service()
+    assert service_after_init._event_publisher is not None
+    assert len(calls) == 2
+    assert calls[1][0] is channels

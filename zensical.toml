@@ -1,6 +1,6 @@
 [project]
 site_name = "Litestar Queues"
-site_description = "Task queues, workers, schedules, and backend integrations for Litestar"
+site_description = "Async task queues, workers, and schedules for Litestar"
 site_url = "https://cofin.github.io/litestar-queues/"
 repo_url = "https://github.com/cofin/litestar-queues"
 repo_name = "cofin/litestar-queues"
@@ -126,7 +126,7 @@ toggle = { icon = "lucide/moon", name = "Switch to light mode" }
 generator = false
 social = [
   { icon = "fontawesome/brands/github", link = "https://github.com/cofin/litestar-queues", name = "GitHub" },
-  { icon = "fontawesome/brands/discord", link = "https://discord.gg/litestar-919193495116337154", name = "Discord" },
+  { icon = "fontawesome/brands/discord", link = "https://discord.gg/litestar", name = "Discord" },
   { icon = "fontawesome/brands/python", link = "https://pypi.org/project/litestar-queues/", name = "PyPI" },
 ]
 

@@ -41,6 +41,13 @@ def test_claim_loss_cancellation_defaults_on_and_is_opt_out() -> None:
     assert Worker(service, WorkerConfig(cancel_on_claim_loss=False))._heartbeat_manager._on_claim_lost is None
 
 
+def test_worker_stale_after_defaults_and_scales_with_heartbeat_budget() -> None:
+    assert WorkerConfig().stale_after == 300.0
+    assert WorkerConfig(stale_after=None).stale_after is None
+    assert WorkerConfig(heartbeat_interval=120.0, heartbeat_miss_threshold=2).stale_after == 360.0
+    assert WorkerConfig(stale_after=30.0, heartbeat_interval=120.0).stale_after == 30.0
+
+
 def test_worker_startup_timeout_must_be_positive() -> None:
     assert WorkerConfig(startup_timeout=0.25).startup_timeout == 0.25
 
@@ -100,7 +107,7 @@ def test_cgroup_v2_cpu_quota_is_rounded_up(tmp_path: Path) -> None:
     cpu_max = tmp_path / "cpu.max"
     cpu_max.write_text("150000 100000\n")
 
-    assert config_module._cgroup_cpu_limit(cpu_max=cpu_max) == 2  # pyright: ignore[reportPrivateUsage]
+    assert config_module._cgroup_cpu_limit(cpu_max=cpu_max) == 2
 
 
 def test_effective_cpu_count_honors_cgroup_quota(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -109,7 +116,7 @@ def test_effective_cpu_count_honors_cgroup_quota(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: set(range(8)), raising=False)
     monkeypatch.setattr(os, "process_cpu_count", lambda: 8, raising=False)
 
-    assert config_module._effective_cpu_count() == 2  # pyright: ignore[reportPrivateUsage]
+    assert config_module._effective_cpu_count() == 2
 
 
 @pytest.mark.parametrize("size", [0, -1])
@@ -151,7 +158,7 @@ def test_cgroup_v2_max_skips_v1_quota_fallback(tmp_path: Path) -> None:
     cpu_quota.write_text("200000\n")
     cpu_period.write_text("100000\n")
 
-    assert config_module._cgroup_cpu_limit(cpu_max=cpu_max, cpu_quota=cpu_quota, cpu_period=cpu_period) is None  # pyright: ignore[reportPrivateUsage]
+    assert config_module._cgroup_cpu_limit(cpu_max=cpu_max, cpu_quota=cpu_quota, cpu_period=cpu_period) is None
 
 
 @pytest.mark.parametrize(

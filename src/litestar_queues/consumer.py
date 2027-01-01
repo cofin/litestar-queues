@@ -23,7 +23,7 @@ from uuid import UUID
 
 from litestar_queues._environment import CONFIG_FACTORY_ENV, TASK_ID_ENV
 from litestar_queues.backends.base import is_dispatch_reservation_stale, is_external_dispatch_reservation
-from litestar_queues.config import QueueConfig
+from litestar_queues.config import DEFAULT_STALE_AFTER, QueueConfig
 from litestar_queues.events import bind_beat_sink
 from litestar_queues.exceptions import QueueConfigurationError
 from litestar_queues.models import HeartbeatTouch, _ensure_utc_datetime
@@ -36,7 +36,7 @@ if TYPE_CHECKING:
     from contextlib import AbstractAsyncContextManager
 
     from litestar_queues.backends.base import ThreadedHeartbeater
-    from litestar_queues.models import QueuedTaskRecord
+    from litestar_queues.models import HeartbeatTouchResult, QueuedTaskRecord
 
     ServiceFactory = Callable[[], QueueConfig | QueueService | AbstractAsyncContextManager[QueueService]]
 
@@ -102,17 +102,11 @@ async def consume_one(
         expected_execution_ref=expected_execution_ref,
         now=initial_now,
     )
-    claimed, expired, unseal_failed = await queue._claim_task_with_outcome(  # noqa: SLF001
-        record.id,
-        expected_retry_count=expected_retry_count,
-        expected_execution_ref=expected_execution_ref,
-        propagate_dispatch_error=True,
-        include_resident_only=False,
+    claimed, claim_exit = await _claim_for_consumer(
+        queue, record.id, expected_retry_count=expected_retry_count, expected_execution_ref=expected_execution_ref
     )
-    if unseal_failed:
-        return TaskExitCode.FAILURE
-    if expired is not None:
-        return TaskExitCode.CLAIM_LOST
+    if claim_exit is not None:
+        return claim_exit
     if claimed is None:
         outcome = await _handle_unclaimed_record(
             queue,
@@ -179,15 +173,32 @@ async def _recover_and_claim_stale_record(
     ):
         await queue.schedule_persisted(refreshed)
         return None, TaskExitCode.SUCCESS
+    claimed, claim_exit = await _claim_for_consumer(queue, refreshed.id)
+    if claim_exit is not None:
+        return None, claim_exit
+    if claimed is not None and previous_ref is not None:
+        await _restore_execution_ref(queue, claimed, previous_ref)
+    return claimed, None
+
+
+async def _claim_for_consumer(
+    queue: "QueueService",
+    task_id: "UUID",
+    *,
+    expected_retry_count: "int | None" = None,
+    expected_execution_ref: "str | None" = None,
+) -> "tuple[QueuedTaskRecord | None, TaskExitCode | None]":
     claimed, expired, unseal_failed = await queue._claim_task_with_outcome(  # noqa: SLF001
-        refreshed.id, propagate_dispatch_error=True, include_resident_only=False
+        task_id,
+        expected_retry_count=expected_retry_count,
+        expected_execution_ref=expected_execution_ref,
+        propagate_dispatch_error=True,
+        include_resident_only=False,
     )
     if unseal_failed:
         return None, TaskExitCode.FAILURE
     if expired is not None:
         return None, TaskExitCode.CLAIM_LOST
-    if claimed is not None and previous_ref is not None:
-        await _restore_execution_ref(queue, claimed, previous_ref)
     return claimed, None
 
 
@@ -303,35 +314,50 @@ async def _run_task(
     force_reload_task_modules: "bool" = True,
 ) -> "TaskExitCode":
     environ = os.environ if env is None else env
-    if config_factory is not None:
-        service_factory = _import_factory(config_factory)
     has_task_id_override = task_id is not None
+    requires_factory = _requires_config_factory(config=config, service=service, service_factory=service_factory)
+    uses_config_factory = config_factory is not None or (requires_factory and bool(environ.get(CONFIG_FACTORY_ENV)))
 
-    if _requires_config_factory(config=config, service=service, service_factory=service_factory) and not environ.get(
-        CONFIG_FACTORY_ENV
-    ):
+    if config_factory is None and requires_factory and not environ.get(CONFIG_FACTORY_ENV):
         if not has_task_id_override and not environ.get(TASK_ID_ENV):
             return TaskExitCode.MISSING_TASK_ID
         _runtime_logger(config=config, service=service).error("External consumer process missing CONFIG_FACTORY")
         return TaskExitCode.MISSING_CONFIG_FACTORY
 
     async with contextlib.AsyncExitStack() as stack:
+        provided_context: "Any" = None
         try:
-            queue = await stack.enter_async_context(
-                _provide_service(config=config, service=service, service_factory=service_factory, env=environ)
-            )
+            if service is None:
+                if config_factory is not None:
+                    resolved_factory: "ServiceFactory | None" = _import_factory(config_factory)
+                elif service_factory is not None:
+                    resolved_factory = service_factory
+                else:
+                    import_path = environ.get(CONFIG_FACTORY_ENV)
+                    resolved_factory = _import_factory(import_path) if import_path else None
+                provided_context = _call_config_factory(resolved_factory) if resolved_factory is not None else None
         except QueueConfigurationError:
             _runtime_logger(config=config, service=service).exception(
                 "External consumer process cannot attach to the configured queue backend"
             )
             return TaskExitCode.MISSING_CONFIG_FACTORY
         except Exception:
-            if _requires_config_factory(config=config, service=service, service_factory=service_factory):
+            if uses_config_factory:
                 _runtime_logger(config=config, service=service).exception(
                     "External consumer process could not load CONFIG_FACTORY"
                 )
                 return TaskExitCode.MISSING_CONFIG_FACTORY
             raise
+
+        try:
+            queue = await stack.enter_async_context(
+                _open_provided_service(config=config, service=service, provided=provided_context)
+            )
+        except QueueConfigurationError:
+            _runtime_logger(config=config, service=service).exception(
+                "External consumer process cannot attach to the configured queue backend"
+            )
+            return TaskExitCode.MISSING_CONFIG_FACTORY
 
         _load_configured_task_modules(
             queue.config, environ, override=task_modules, force_reload=force_reload_task_modules
@@ -492,6 +518,32 @@ async def _null_heartbeats_quietly(queue: "QueueService", task_id: "UUID", *, ex
         )
 
 
+def _build_heartbeat_touch(task_id: "UUID", expected_retry_count: "int", detail: "str | None") -> "HeartbeatTouch":
+    return HeartbeatTouch(
+        task_id=task_id,
+        expected_retry_count=expected_retry_count,
+        metadata_patch={"progress_detail": detail} if detail else None,
+    )
+
+
+def _advance_heartbeat_misses(
+    task_id: "UUID",
+    result: "HeartbeatTouchResult",
+    *,
+    detail: "str | None",
+    beat_sink: "SingleTaskBeatSink",
+    consecutive_misses: "int",
+    threshold: "int",
+) -> "tuple[int, bool]":
+    if task_id in result.touched_task_ids:
+        beat_sink.clear_detail(detail)
+        return 0, False
+    if task_id in result.missed_task_ids:
+        next_misses = consecutive_misses + 1
+        return next_misses, next_misses >= threshold
+    return consecutive_misses, False
+
+
 def _run_consumer_heartbeat_thread(
     heartbeater: "ThreadedHeartbeater",
     *,
@@ -510,27 +562,23 @@ def _run_consumer_heartbeat_thread(
         while not stop_event.wait(timeout=interval):
             detail = beat_sink.peek_detail()
             try:
-                result = heartbeater.touch_heartbeats([
-                    HeartbeatTouch(
-                        task_id=task_id,
-                        expected_retry_count=expected_retry_count,
-                        metadata_patch={"progress_detail": detail} if detail else None,
-                    )
-                ])
+                result = heartbeater.touch_heartbeats([_build_heartbeat_touch(task_id, expected_retry_count, detail)])
             except Exception:
                 logger.warning("Consumer threaded heartbeat touch failed", exc_info=True)
                 continue
-            if task_id in result.touched_task_ids:
-                consecutive_misses = 0
-                beat_sink.clear_detail()
-                continue
-            if task_id in result.missed_task_ids:
-                consecutive_misses += 1
-                if consecutive_misses >= threshold:
-                    with contextlib.suppress(RuntimeError):
-                        if not loop.is_closed():
-                            loop.call_soon_threadsafe(claim_lost_event.set)
-                    return
+            consecutive_misses, lost = _advance_heartbeat_misses(
+                task_id,
+                result,
+                detail=detail,
+                beat_sink=beat_sink,
+                consecutive_misses=consecutive_misses,
+                threshold=threshold,
+            )
+            if lost:
+                with contextlib.suppress(RuntimeError):
+                    if not loop.is_closed():
+                        loop.call_soon_threadsafe(claim_lost_event.set)
+                return
     finally:
         with contextlib.suppress(Exception):
             heartbeater.close()
@@ -547,60 +595,49 @@ async def _heartbeat_loop(
         detail = beat_sink.peek_detail()
         try:
             result = await queue.get_queue_backend().touch_heartbeats([
-                HeartbeatTouch(
-                    task_id=task_id,
-                    expected_retry_count=expected_retry_count,
-                    metadata_patch={"progress_detail": detail} if detail else None,
-                )
+                _build_heartbeat_touch(task_id, expected_retry_count, detail)
             ])
         except Exception:
             logger.warning("Consumer heartbeat touch failed", exc_info=True)
             continue
-        if task_id in result.touched_task_ids:
-            consecutive_misses = 0
-            beat_sink.clear_detail()
-            continue
-        if task_id in result.missed_task_ids:
-            consecutive_misses += 1
-            if consecutive_misses >= threshold:
-                return False
+        consecutive_misses, lost = _advance_heartbeat_misses(
+            task_id,
+            result,
+            detail=detail,
+            beat_sink=beat_sink,
+            consecutive_misses=consecutive_misses,
+            threshold=threshold,
+        )
+        if lost:
+            return False
+
+
+def _call_config_factory(factory: "ServiceFactory") -> "Any":
+    provided = factory()
+    if not isinstance(provided, QueueConfig) and not hasattr(provided, "__aenter__"):
+        msg = "Consumer config factory must return a QueueConfig, QueueService, or async context manager."
+        raise TypeError(msg)
+    return provided
 
 
 @contextlib.asynccontextmanager
-async def _provide_service(
-    *,
-    config: "QueueConfig | None",
-    service: "QueueService | None",
-    service_factory: "ServiceFactory | None",
-    env: "Mapping[str, str]",
+async def _open_provided_service(
+    *, config: "QueueConfig | None", service: "QueueService | None", provided: "Any"
 ) -> "AsyncIterator[QueueService]":
     if service is not None:
         yield service
         return
-
-    if service_factory is not None:
-        factory: "ServiceFactory | None" = service_factory
-    else:
-        import_path = env.get(CONFIG_FACTORY_ENV)
-        factory = _import_factory(import_path) if import_path else None
-    if factory is not None:
-        provided = factory()
+    if provided is not None:
         if isinstance(provided, QueueConfig):
             async with QueueService(provided) as queue:
-                yield queue
-            return
-        if isinstance(provided, QueueService):
-            async with provided as queue:
                 yield queue
             return
         async with provided as queue:
             yield queue
         return
-
     if config is None:
         msg = "External consumer process requires CONFIG_FACTORY when no QueueConfig or QueueService is provided."
         raise QueueConfigurationError(msg)
-
     async with QueueService(config) as queue:
         yield queue
 
@@ -774,17 +811,11 @@ async def _wait_for_dispatch_reservation(
     ):
         return None, None, current
 
-    claimed, expired, unseal_failed = await queue._claim_task_with_outcome(  # noqa: SLF001
-        record.id,
-        expected_retry_count=expected_retry_count,
-        expected_execution_ref=expected_execution_ref,
-        propagate_dispatch_error=True,
-        include_resident_only=False,
+    claimed, claim_exit = await _claim_for_consumer(
+        queue, record.id, expected_retry_count=expected_retry_count, expected_execution_ref=expected_execution_ref
     )
-    if unseal_failed:
-        return None, TaskExitCode.FAILURE, current
-    if expired is not None:
-        return None, TaskExitCode.CLAIM_LOST, current
+    if claim_exit is not None:
+        return None, claim_exit, current
     if claimed is not None:
         return claimed, None, current
     return None, None, await queue.get_task(record.id)
@@ -836,7 +867,7 @@ def _stale_after_delta(config: "QueueConfig") -> "timedelta":
         return timedelta(seconds=config.maintenance.stale_after)
     if config.worker.stale_after is not None:
         return timedelta(seconds=config.worker.stale_after)
-    return timedelta(seconds=300.0)
+    return timedelta(seconds=DEFAULT_STALE_AFTER)
 
 
 def _runtime_logger(*, config: "QueueConfig | None" = None, service: "QueueService | None" = None) -> "logging.Logger":

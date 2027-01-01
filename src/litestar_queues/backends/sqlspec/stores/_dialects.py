@@ -4,25 +4,16 @@ import math
 import re
 from collections.abc import Mapping
 from hashlib import sha256
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import Any, ClassVar, Literal
 
 import sqlglot
 from sqlglot import exp
 from sqlglot.errors import ParseError
 from sqlspec import sql
+from sqlspec.utils.serializers import from_json, to_json
 from sqlspec.utils.text import split_qualified_identifier
 
-from litestar_queues.backends.sqlspec.stores.base import (
-    _MAX_BULK_HEARTBEAT_CACHE_BATCH_SIZE,
-    _MAX_CACHED_SQL_ENTRIES,
-    BulkHeartbeatStatement,
-    SQLSpecQueueStore,
-)
-
-if TYPE_CHECKING:
-    from collections.abc import Sequence
-
-    from litestar_queues.backends.sqlspec._typing import DatetimeParam
+from litestar_queues.backends.sqlspec.stores.base import SQLSpecQueueStore
 
 __all__ = ("CockroachQueueStore", "MssqlQueueStore", "MySQLQueueStore", "PostgresQueueStore")
 
@@ -108,6 +99,7 @@ class MssqlQueueStore(SQLSpecQueueStore):
             self._drop_mssql_index_statement("task_key"),
             self._drop_mssql_index_statement("list"),
             self._drop_mssql_index_statement("created"),
+            self._drop_mssql_index_statement("dispatch_repair"),
             self._drop_mssql_index_statement("heartbeat"),
             self._drop_mssql_index_statement("pending"),
             f"IF OBJECT_ID(N'{self.table_name}', N'U') IS NOT NULL DROP TABLE {self._quoted_table_name()};",
@@ -145,35 +137,12 @@ class MssqlQueueStore(SQLSpecQueueStore):
         return "INT"
 
     def _create_mssql_table_statement(self) -> "str":
+        column_sql = ",\n                ".join(self._render_task_columns(inline_unique_task_key=False))
         return f"""
         IF OBJECT_ID(N'{self.table_name}', N'U') IS NULL
         BEGIN
             CREATE TABLE {self._quoted_table_name()} (
-                {self._quoted_col("id")} {self._id_type()} PRIMARY KEY,
-                {self._quoted_col("task_name")} {self._indexed_text_type()} NOT NULL,
-                {self._quoted_col("args_json")} {self._payload_json_type("args_json")} NOT NULL,
-                {self._quoted_col("kwargs_json")} {self._payload_json_type("kwargs_json")} NOT NULL,
-                {self._quoted_col("queue")} {self._indexed_text_type()} NOT NULL,
-                {self._quoted_col("execution_backend")} {self._indexed_text_type()} NOT NULL,
-                {self._quoted_col("execution_profile")} {self._indexed_text_type()},
-                {self._quoted_col("execution_ref")} {self._indexed_text_type()},
-                {self._quoted_col("worker_id")} {self._indexed_text_type()},
-                {self._quoted_col("status")} {self._indexed_text_type()} NOT NULL,
-                {self._quoted_col("priority")} {self._integer_type()} NOT NULL,
-                {self._quoted_col("max_retries")} {self._integer_type()} NOT NULL,
-                {self._quoted_col("retry_count")} {self._integer_type()} NOT NULL,
-                {self._quoted_col("scheduled_at")} {self._timestamp_type()},
-                {self._quoted_col("expires_at")} {self._timestamp_type()},
-                {self._quoted_col("created_at")} {self._timestamp_type()} NOT NULL,
-                {self._quoted_col("queued_at")} {self._timestamp_type()} NOT NULL,
-                {self._quoted_col("started_at")} {self._timestamp_type()},
-                {self._quoted_col("completed_at")} {self._timestamp_type()},
-                {self._quoted_col("heartbeat_at")} {self._timestamp_type()},
-                {self._quoted_col("dispatch_checked_at")} {self._dispatch_checked_type()},
-                {self._quoted_col("result_json")} {self._result_json_type("result_json")} NOT NULL,
-                {self._quoted_col("error")} {self._error_type()},
-                {self._quoted_col("task_key")} {self._indexed_text_type()},
-                {self._quoted_col("metadata_json")} {self._metadata_json_type("metadata_json")} NOT NULL
+                {column_sql}
             );
         END;
         """
@@ -213,10 +182,7 @@ class MssqlQueueStore(SQLSpecQueueStore):
         )
 
     def _quote_identifier(self, identifier: "str") -> "str":
-        parts = split_qualified_identifier(identifier)
-        if not parts:
-            return _quote_tsql_identifier(identifier)
-        return ".".join(_quote_tsql_identifier(part) for part in parts)
+        return _quote_tsql_identifier(identifier)
 
 
 class PostgresQueueStore(SQLSpecQueueStore):
@@ -253,40 +219,14 @@ class PostgresQueueStore(SQLSpecQueueStore):
             table = self._quoted_table_name()
             id_col = self._quoted_col("id")
             status_col = self._quoted_col("status")
-            scheduled_col = self._quoted_col("scheduled_at")
             expires_col = self._quoted_col("expires_at")
             execution_ref_col = self._quoted_col("execution_ref")
-            queue_col = self._quoted_col("queue")
-            eb_col = self._quoted_col("execution_backend")
-            priority_col = self._quoted_col("priority")
-            queued_col = self._quoted_col("queued_at")
             created_col = self._quoted_col("created_at")
-            claim_conditions = [
-                f"{status_col} IN ('pending', 'scheduled')",
-                f"({scheduled_col} IS NULL OR {scheduled_col} <= :now)",
-                f"({expires_col} IS NULL OR {expires_col} > :expires_now)",
-                self._not_reserved_sql(execution_ref_col),
-            ]
-            if queue_count:
-                placeholders = ", ".join(f":queue_{index}" for index in range(queue_count))
-                claim_conditions.append(f"{queue_col} IN ({placeholders})")
-            if filter_execution_backend:
-                claim_conditions.append(f"{eb_col} = :execution_backend")
-            claim_where = " AND ".join(claim_conditions)
+            claim_where = self._claim_where_sql(
+                queue_count=queue_count, filter_execution_backend=filter_execution_backend
+            )
             returned = self._prefixed_returning_columns_sql("t")
-            if cap_count:
-                candidates_sql = (
-                    f"{self._capped_candidate_ctes_sql(cap_count=cap_count, where=claim_where)}"  # noqa: S608
-                    f"claim_candidates AS (SELECT {id_col} FROM {table} "
-                    f"WHERE {id_col} IN (SELECT {id_col} FROM picked) AND {claim_where} "
-                    f"FOR UPDATE SKIP LOCKED), "
-                )
-            else:
-                candidates_sql = (
-                    f"claim_candidates AS (SELECT {id_col} FROM {table} WHERE {claim_where} "  # noqa: S608
-                    f"ORDER BY {priority_col} DESC, {queued_col} ASC, {created_col} ASC, {id_col} ASC "
-                    f"FOR UPDATE SKIP LOCKED LIMIT :limit), "
-                )
+            candidates_sql = f"{self._claim_candidates_cte_sql(cap_count=cap_count, where=claim_where)}, "
             return (
                 f"WITH expired_candidates AS (SELECT {id_col} FROM {table} "  # noqa: S608
                 f"WHERE {status_col} IN ('pending', 'scheduled') AND {execution_ref_col} IS NULL "
@@ -348,6 +288,7 @@ class PostgresQueueStore(SQLSpecQueueStore):
         return [
             self._to_sql(sql.drop_index(self._index_name("list")).if_exists()),
             self._to_sql(sql.drop_index(self._index_name("created")).if_exists()),
+            self._to_sql(sql.drop_index(self._index_name("dispatch_repair")).if_exists()),
             self._to_sql(sql.drop_index(self._index_name("heartbeat")).if_exists()),
             self._to_sql(sql.drop_index(self._index_name("scheduled")).if_exists()),
             self._to_sql(sql.drop_index(self._index_name("pending")).if_exists()),
@@ -447,81 +388,52 @@ class PostgresQueueStore(SQLSpecQueueStore):
     def _timestamp_type(self) -> "str":
         return "TIMESTAMPTZ"
 
-    def bulk_touch_heartbeats(
-        self, *, touches: "Sequence[Mapping[str, Any]]", heartbeat_at: "DatetimeParam"
-    ) -> "BulkHeartbeatStatement | None":
-        """Return one PostgreSQL bulk heartbeat UPDATE skipping locked rows in ID order."""
-        if not type(self).supports_bulk_touch_heartbeats or not touches:
-            return None
-        if not type(self).supports_bulk_touch_skip_locked:
-            return super().bulk_touch_heartbeats(touches=touches, heartbeat_at=heartbeat_at)
-
-        batch_size = len(touches)
-        parameters: "dict[str, Any]" = {"heartbeat_at": heartbeat_at}
-        for index, touch in enumerate(touches):
-            parameters[f"task_id_{index}"] = self.serialize_id(touch["task_id"])
-            parameters[f"expected_retry_count_{index}"] = touch["expected_retry_count"]
-            parameters[f"metadata_json_{index}"] = touch["metadata_json"]
-
-        def build() -> "str":
-            id_type = self._id_type()
-            integer_type = self._integer_type()
-            metadata_type = self._metadata_json_type("metadata_json")
-            timestamp_type = self._timestamp_type()
-            value_rows = [
-                (
-                    f"(CAST(:task_id_{index} AS {id_type}), "
-                    f"CAST(:expected_retry_count_{index} AS {integer_type}), "
-                    f"CAST(:metadata_json_{index} AS {metadata_type}))"
-                )
-                for index in range(batch_size)
-            ]
-            table_name = self._quoted_table_name()
-            target = "target"
-            source = "heartbeat_updates"
-            locked = "locked_targets"
-            id_col = self._quoted_col("id")
-            status_col = self._quoted_col("status")
-            retry_count_col = self._quoted_col("retry_count")
-            heartbeat_col = self._quoted_col("heartbeat_at")
-            metadata_col = self._quoted_col("metadata_json")
-            target_metadata = f"{target}.{metadata_col}"
-            locked_metadata = f"{locked}.metadata_json"
-            values_sql = ", ".join(value_rows)
-            return f"""
-WITH {source}(task_id, expected_retry_count, metadata_json) AS (
-    VALUES {values_sql}
-),
-{locked} AS (
-    SELECT {target}.{id_col} AS task_id,
-           {source}.metadata_json AS metadata_json
-    FROM {table_name} AS {target}
-    JOIN {source}
-      ON {target}.{id_col} = {source}.task_id
-    WHERE {target}.{status_col} = 'running'
-      AND ({source}.expected_retry_count IS NULL OR {target}.{retry_count_col} = {source}.expected_retry_count)
-    ORDER BY {target}.{id_col} ASC
-    FOR NO KEY UPDATE OF {target} SKIP LOCKED
-)
-UPDATE {table_name} AS {target}
-SET {heartbeat_col} = CAST(:heartbeat_at AS {timestamp_type}),
-    {metadata_col} = {
-                self._bulk_metadata_merge_expression(target_metadata=target_metadata, source_metadata=locked_metadata)
-            }
-FROM {locked}
-WHERE {target}.{id_col} = {locked}.task_id
-RETURNING {target}.{id_col} AS id
-""".strip()  # noqa: S608
-
-        sql_text = (
-            build()
-            if batch_size > _MAX_BULK_HEARTBEAT_CACHE_BATCH_SIZE or len(self._cached_sql) >= _MAX_CACHED_SQL_ENTRIES
-            else self._cached(f"bulk_touch_heartbeats:{batch_size}", build)
-        )
-        return BulkHeartbeatStatement(sql=sql_text, parameters=parameters)
-
     def _bulk_metadata_merge_expression(self, *, target_metadata: "str", source_metadata: "str") -> "str":
         return f"CASE WHEN {source_metadata} IS NULL THEN {target_metadata} ELSE {target_metadata} || {source_metadata} END"
+
+
+class _AsyncpgJsonCodecMixin(SQLSpecQueueStore):
+    """Shared asyncpg UTF-8 JSONB bytes codec handling."""
+
+    __slots__ = ()
+
+    def serialize_json(self, canonical: "str", value: "Any") -> "Any":
+        """Serialize JSON column values as UTF-8 bytes for SQLSpec's asyncpg JSONB codec.
+
+        SQLSpec's asyncpg JSON/JSONB codecs JSON-encode ``str`` inputs while passing
+        ``bytes`` payloads through verbatim as UTF-8 JSON. Returning UTF-8 JSON bytes
+        prevents double-encoding of arrays and scalar strings while encoding ``None``
+        as ``b"null"`` rather than SQL ``NULL`` on ``NOT NULL`` JSONB columns.
+
+        Returns:
+            UTF-8 JSON ``bytes`` when asyncpg JSON codecs are active on a native JSON
+            column, or a JSON ``str`` otherwise.
+        """
+        normalized = list(value) if isinstance(value, tuple) else value
+        if canonical in self._native_json_columns and self._json_codecs_enabled():
+            return to_json(normalized, as_bytes=True)
+        return self._serialize_json(normalized)
+
+    def deserialize_json(self, canonical: "str", value: "Any") -> "Any":
+        """Deserialize JSON column values returned by asyncpg.
+
+        Returns:
+            The decoded Python JSON value.
+        """
+        if value is None:
+            return None
+        if canonical in self._native_json_columns and not self._json_codecs_enabled():
+            if isinstance(value, (bytearray, memoryview)):
+                return from_json(bytes(value))
+            if isinstance(value, (str, bytes)):
+                return from_json(value)
+        return super().deserialize_json(canonical, value)
+
+    def _json_codecs_enabled(self) -> "bool":
+        features = getattr(self._config, "driver_features", None)
+        if isinstance(features, Mapping):
+            return bool(features.get("enable_json_codecs", True))
+        return True
 
 
 class CockroachQueueStore(PostgresQueueStore):
@@ -677,8 +589,8 @@ class CockroachQueueStore(PostgresQueueStore):
             return False
         name = identifier.name
         if identifier.quoted:
-            return name == expected
-        return name.lower() == expected if expected.islower() else name == expected
+            return bool(name == expected)
+        return bool(name.lower() == expected if expected.islower() else name == expected)
 
     @staticmethod
     def _is_not_null_check(node: "exp.Expr | None", expected_col: "str") -> "bool":
@@ -840,40 +752,16 @@ class MySQLQueueStore(SQLSpecQueueStore):
         )
 
     def _create_mysql_table_statement(self, *, include_indexes: "bool" = True) -> "str":
-        inline_indexes = ""
+        entries = self._render_task_columns(inline_unique_task_key=True)
         if include_indexes:
-            index_clauses = ",\n            ".join(
+            entries.extend(
                 f"INDEX {self._quoted_index_name(suffix)} ({columns})"
                 for suffix, columns in self._mysql_index_definitions()
             )
-            inline_indexes = f",\n            {index_clauses}"
+        body = ",\n            ".join(entries)
         return f"""
         CREATE TABLE IF NOT EXISTS {self._quoted_table_name()} (
-            {self._quoted_col("id")} {self._id_type()} PRIMARY KEY,
-            {self._quoted_col("task_name")} {self._indexed_text_type()} NOT NULL,
-            {self._quoted_col("args_json")} {self._payload_json_type("args_json")} NOT NULL,
-            {self._quoted_col("kwargs_json")} {self._payload_json_type("kwargs_json")} NOT NULL,
-            {self._quoted_col("queue")} {self._indexed_text_type()} NOT NULL,
-            {self._quoted_col("execution_backend")} {self._indexed_text_type()} NOT NULL,
-            {self._quoted_col("execution_profile")} {self._indexed_text_type()},
-            {self._quoted_col("execution_ref")} {self._indexed_text_type()},
-            {self._quoted_col("worker_id")} {self._indexed_text_type()},
-            {self._quoted_col("status")} {self._indexed_text_type()} NOT NULL,
-            {self._quoted_col("priority")} {self._integer_type()} NOT NULL,
-            {self._quoted_col("max_retries")} {self._integer_type()} NOT NULL,
-            {self._quoted_col("retry_count")} {self._integer_type()} NOT NULL,
-            {self._quoted_col("scheduled_at")} {self._timestamp_type()},
-            {self._quoted_col("expires_at")} {self._timestamp_type()},
-            {self._quoted_col("created_at")} {self._timestamp_type()} NOT NULL,
-            {self._quoted_col("queued_at")} {self._timestamp_type()} NOT NULL,
-            {self._quoted_col("started_at")} {self._timestamp_type()},
-            {self._quoted_col("completed_at")} {self._timestamp_type()},
-            {self._quoted_col("heartbeat_at")} {self._timestamp_type()},
-            {self._quoted_col("dispatch_checked_at")} {self._dispatch_checked_type()},
-            {self._quoted_col("result_json")} {self._result_json_type("result_json")} NOT NULL,
-            {self._quoted_col("error")} {self._error_type()},
-            {self._quoted_col("task_key")} {self._indexed_text_type()} UNIQUE,
-            {self._quoted_col("metadata_json")} {self._metadata_json_type("metadata_json")} NOT NULL{inline_indexes}
+            {body}
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
         """
 
@@ -885,4 +773,7 @@ class MySQLQueueStore(SQLSpecQueueStore):
 
 
 def _quote_tsql_identifier(identifier: "str") -> "str":
-    return f"[{identifier.replace(']', ']]')}]"
+    parts = split_qualified_identifier(identifier)
+    if not parts:
+        return f"[{identifier.replace(']', ']]')}]"
+    return ".".join(f"[{part.replace(']', ']]')}]" for part in parts)

@@ -588,7 +588,7 @@ def test_watchdog_creation_failure_stops_child_and_closes_handles() -> None:
         message = "could not create watchdog"
         raise RuntimeError(message)
 
-    supervisor._thread_factory = fail_thread  # type: ignore[assignment]  # pyright: ignore[reportPrivateUsage]
+    supervisor._thread_factory = fail_thread  # type: ignore[assignment]
 
     with pytest.raises(RuntimeError, match="could not create watchdog"):
         supervisor.start()
@@ -620,8 +620,8 @@ def test_ready_starts_watchdog_and_crosses_only_launch_spec_event_and_pipe() -> 
     assert process.started is True
     assert observed_timeouts == [0.1]
     assert context.send.closed is True
-    assert supervisor._watchdog is not None  # pyright: ignore[reportPrivateUsage]
-    assert supervisor._watchdog.started is True  # type: ignore[attr-defined]  # pyright: ignore[reportPrivateUsage]
+    assert supervisor._watchdog is not None
+    assert supervisor._watchdog.started is True  # type: ignore[attr-defined]
 
 
 def test_first_close_sets_expected_stop_before_event_and_joins_then_repeated_close_is_noop() -> None:
@@ -632,7 +632,7 @@ def test_first_close_sets_expected_stop_before_event_and_joins_then_repeated_clo
     original_set = context.stop_event.set
 
     def set_stop() -> None:
-        assert supervisor._expected_stop.is_set()  # pyright: ignore[reportPrivateUsage]
+        assert supervisor._expected_stop.is_set()
         order.append("set")
         original_set()
 
@@ -819,8 +819,8 @@ def test_unexpected_post_ready_exit_requests_shutdown_once(caplog: pytest.LogCap
     )
     supervisor.start()
 
-    supervisor._watch_child()  # pyright: ignore[reportPrivateUsage]
-    supervisor._watch_child()  # pyright: ignore[reportPrivateUsage]
+    supervisor._watch_child()
+    supervisor._watch_child()
 
     assert requests == ["shutdown"]
     assert "7" in caplog.text
@@ -842,7 +842,7 @@ def test_watchdog_join_and_callback_failures_still_close_handles_without_unsafe_
     )
     supervisor.start()
 
-    supervisor._watch_child()  # pyright: ignore[reportPrivateUsage]
+    supervisor._watch_child()
     assert context.receive.close_calls == 1
     assert process.close_calls == 1
     assert "credential" not in caplog.text
@@ -857,7 +857,7 @@ def test_expected_exit_after_close_never_requests_shutdown() -> None:
     supervisor.start()
     supervisor.close()
 
-    supervisor._watch_child()  # pyright: ignore[reportPrivateUsage]
+    supervisor._watch_child()
 
     assert requests == []
 
@@ -878,7 +878,7 @@ def test_a_console_control_exit_never_escalates_to_a_parent_shutdown(caplog: pyt
     )
     supervisor.start()
 
-    supervisor._watch_child()  # pyright: ignore[reportPrivateUsage]
+    supervisor._watch_child()
 
     assert requests == []
     assert "unexpectedly" not in caplog.text
@@ -894,7 +894,7 @@ def test_a_crashed_child_still_escalates_to_a_parent_shutdown() -> None:
     )
     supervisor.start()
 
-    supervisor._watch_child()  # pyright: ignore[reportPrivateUsage]
+    supervisor._watch_child()
 
     assert requests == ["shutdown"]
 

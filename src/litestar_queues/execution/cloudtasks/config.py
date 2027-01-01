@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, cast
 from urllib.parse import urlsplit
 
 from litestar_queues.exceptions import QueueConfigurationError
+from litestar_queues.execution.base import resolve_execution_config
 from litestar_queues.models import _ensure_utc_datetime
 from litestar_queues.namespace import QueueNamespace
 
@@ -355,16 +356,14 @@ def _execution_config_from_queue_config(config: "QueueConfig | None") -> "CloudT
     Raises:
         QueueConfigurationError: If no typed Cloud Tasks config is available.
     """
-    if config is not None:
-        if isinstance(config.execution_backend, CloudTasksExecutionConfig):
-            return config.execution_backend.resolve(config.names)
-        resolved = config.resolved_execution_backends().get(CLOUD_TASKS_BACKEND_NAME)
-        if isinstance(resolved, CloudTasksExecutionConfig):
-            return resolved.resolve(config.names)
-
-    msg = (
-        "Cloud Tasks execution requires QueueConfig.execution_backend with a "
-        "CloudTasksExecutionConfig value; the project, queue, delivery target, and "
-        "audience have no defaults."
+    resolved = resolve_execution_config(
+        config,
+        CloudTasksExecutionConfig,
+        backend_name=CLOUD_TASKS_BACKEND_NAME,
+        error_message=(
+            "Cloud Tasks execution requires QueueConfig.execution_backend with a "
+            "CloudTasksExecutionConfig value; the project, queue, delivery target, and "
+            "audience have no defaults."
+        ),
     )
-    raise QueueConfigurationError(msg)
+    return resolved.resolve(config.names if config is not None else None)

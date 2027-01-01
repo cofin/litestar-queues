@@ -32,15 +32,7 @@ _LIFECYCLE_EVENT_TYPES = frozenset({
     "task.claim_lost",
     "task.stale_failed",
 })
-_TERMINAL_EVENT_TYPES = frozenset({
-    "task.completed",
-    "task.failed",
-    "task.cancelled",
-    "task.interrupted",
-    "task.expired",
-    "task.claim_lost",
-    "task.stale_failed",
-})
+_TERMINAL_EVENT_TYPES = _LIFECYCLE_EVENT_TYPES - {"task.started"}
 _VALID_OVERFLOW_POLICIES = frozenset({"drop_oldest", "drop_newest", "block", "error"})
 
 
@@ -247,7 +239,7 @@ class QueueEventPublisher:
             resolved.append(QueueChannels.global_channel(namespace=self._namespace))
         if channels:
             resolved.extend(channels)
-        return _dedupe(resolved or [QueueChannels.global_channel(namespace=self._namespace)])
+        return tuple(dict.fromkeys(resolved or [QueueChannels.global_channel(namespace=self._namespace)]))
 
     @staticmethod
     def _validate_event_log(event_log: "_QueueEventHistoryWriter | None") -> None:
@@ -311,17 +303,6 @@ class QueueEventPublisher:
             return
         self._live_failure_signature = signature
         self._logger.warning("Queue event batch publish failed", exc_info=exc, extra={"queue_event_count": count})
-
-
-def _dedupe(channels: "Sequence[str]") -> "tuple[str, ...]":
-    seen: "set[str]" = set()
-    resolved: "list[str]" = []
-    for channel in channels:
-        if channel in seen:
-            continue
-        seen.add(channel)
-        resolved.append(channel)
-    return tuple(resolved)
 
 
 def _event_transport(sink: "QueueEventSink") -> "str":

@@ -433,6 +433,18 @@ async def test_redis_time_until_next_due_uses_withscores_without_hgetall() -> "N
     assert client.pipeline_calls == 0
 
 
+async def test_redis_time_until_next_due_skips_stale_past_due_entries() -> "None":
+    client = _CountingRedisClient()
+    backend = RedisQueueBackend(backend_config=RedisBackendConfig(client=cast("Any", client)))
+    client.zsets[backend._scheduled_key] = {"stale": (datetime.now(UTC) - timedelta(seconds=5)).timestamp() * 1000.0}
+    assert await backend.time_until_next_due() is None
+
+    client.zsets[backend._scheduled_key]["just-due"] = (
+        datetime.now(UTC) - timedelta(milliseconds=200)
+    ).timestamp() * 1000.0
+    assert await backend.time_until_next_due() == 0.0
+
+
 async def test_redis_list_pending_pages_ready_without_unbounded_zrange() -> "None":
     client = _CountingRedisClient()
     backend = RedisQueueBackend(backend_config=RedisBackendConfig(client=cast("Any", client)))
@@ -1065,7 +1077,8 @@ class _CountingRedisClient:
         *,
         start: "int | None" = None,
         num: "int | None" = None,
-    ) -> "list[str]":
+        withscores: "bool" = False,
+    ) -> "list[Any]":
         zset = self.zsets.get(name, {})
         min_str = str(minimum)
         min_exclusive = min_str.startswith("(")
@@ -1073,15 +1086,17 @@ class _CountingRedisClient:
         max_str = str(maximum)
         exclusive = max_str.startswith("(")
         max_val = float("inf") if max_str in {"+inf", "inf"} else float(max_str[1:] if exclusive else max_str)
-        members = [
-            member
+        selected = [
+            (member, score)
             for member, score in sorted(zset.items(), key=lambda item: (item[1], item[0]))
             if (score > min_val if min_exclusive else score >= min_val)
             and (score < max_val if exclusive else score <= max_val)
         ]
         if start is not None and num is not None:
-            return members[start : start + num]
-        return members
+            selected = selected[start : start + num]
+        if withscores:
+            return selected
+        return [member for member, _ in selected]
 
     async def zrange(self, name: "str", start: "int", end: "int", *, withscores: "bool" = False) -> "list[Any]":
         self.zrange_calls.append((name, start, end, withscores))
@@ -1205,6 +1220,7 @@ class _CountingRedisClient:
             return [0]
         expected_status, expected_retry, new_status = args[2], args[3], args[4]
         expected_ref = args[13]
+        metadata_patch = args[14]
         if expected_status and mapping.get("status") != expected_status:
             return [0]
         if expected_retry and mapping.get("retry_count") != expected_retry:
@@ -1213,8 +1229,12 @@ class _CountingRedisClient:
             return [0]
         if new_status:
             mapping["status"] = new_status
-        for idx in range(14, len(args), 2):
+        for idx in range(15, len(args), 2):
             mapping[args[idx]] = args[idx + 1]
+        if metadata_patch:
+            metadata = json.loads(mapping.get("metadata") or "{}")
+            metadata.update(json.loads(metadata_patch))
+            mapping["metadata"] = json.dumps(metadata, separators=(",", ":"), sort_keys=True)
         return [1]
 
     def _exec_enqueue(self, keys: "tuple[str, ...]", args: "tuple[str, ...]") -> "list[int]":
@@ -1606,3 +1626,76 @@ async def test_redis_cancel_complete_and_fail_pass_execution_ref_and_status_fenc
     fail_call = client.evalsha_calls[-1]
     assert fail_call[0] == script_sha(redis_backend_module._FAIL_SCRIPT)
     assert fail_call[-3:] == ("executions/run-1", "unclaimed", "1")
+
+
+async def test_redis_interrupt_task_preserves_concurrent_heartbeat_metadata() -> "None":
+    client = _CountingRedisClient()
+    backend = RedisQueueBackend(backend_config=RedisBackendConfig(client=cast("Any", client)))
+    record = QueuedTaskRecord(task_name="tasks.interrupt_merge", status="running", worker_id="w-1", metadata={"a": 1})
+    task_key = backend._task_key(record.id)
+    client.hashes[task_key] = backend._record_to_mapping(record)
+
+    def inject_concurrent_heartbeat_patch() -> "None":
+        client.hashes[task_key]["metadata"] = json.dumps({"a": 1, "heartbeat_detail": "step-2"})
+
+    client.before_transition_eval = inject_concurrent_heartbeat_patch
+    interrupted = await backend.interrupt_task(
+        record.id, expected_retry_count=0, worker_id="w-1", queued_at=datetime.now(UTC)
+    )
+
+    assert interrupted is not None
+    assert interrupted.metadata == {"a": 1, "heartbeat_detail": "step-2", "interruptions": 1}
+
+
+async def test_redis_rebuild_maintenance_indexes_retries_noscript() -> "None":
+    client = _CountingRedisClient(preload_scripts=False)
+    backend = RedisQueueBackend(backend_config=RedisBackendConfig(client=cast("Any", client)))
+    record = QueuedTaskRecord(task_name="tasks.rebuild_noscript", status="pending")
+    task_key = backend._task_key(record.id)
+    client.hashes[task_key] = backend._record_to_mapping(record)
+    client.sets.setdefault(backend._status_key("pending"), set()).add(str(record.id))
+
+    rebuilt = await backend.rebuild_maintenance_indexes()
+
+    assert rebuilt == 1
+    assert client.strings[backend._maintenance_index_version_key] == "3"
+
+
+def test_redis_reserve_and_complete_scripts_preserve_expiry_events_and_terminal_guards() -> "None":
+    assert "mark_terminal" not in redis_backend_module._RESERVE_EXTERNAL_DISPATCH_SCRIPT
+    assert "expires > 0 and expires <= now" in redis_backend_module._RESERVE_EXTERNAL_DISPATCH_SCRIPT
+    assert (
+        "status ~= 'pending' and status ~= 'scheduled' and status ~= 'running'" in redis_backend_module._COMPLETE_SCRIPT
+    )
+    assert "mark_terminal(prefix, hkey, task_id, status, 'completed'" in redis_backend_module._COMPLETE_SCRIPT
+
+
+async def test_redis_bounded_scans_advance_past_non_matching_live_entries() -> "None":
+    client = _CountingRedisClient()
+    backend = RedisQueueBackend(backend_config=RedisBackendConfig(client=cast("Any", client)))
+    client.strings[backend._maintenance_index_version_key] = "3"
+    now = datetime.now(UTC)
+    old = now - timedelta(minutes=10)
+
+    non_matching = QueuedTaskRecord(task_name="tasks.fresh", status="pending", heartbeat_at=now)
+    stale_running = QueuedTaskRecord(task_name="tasks.stale", status="running", heartbeat_at=old)
+    for item in (non_matching, stale_running):
+        client.hashes[backend._task_key(item.id)] = backend._record_to_mapping(item)
+    client.zsets[backend._maintenance_running_key] = {
+        str(non_matching.id): old.timestamp() * 1000.0 - 10.0,
+        str(stale_running.id): old.timestamp() * 1000.0,
+    }
+    recovery = await backend.requeue_stale_running(stale_after=timedelta(minutes=1), limit=1)
+    assert recovery.failed == 1
+    assert recovery.failed_task_ids == [stale_running.id]
+
+    no_ref = QueuedTaskRecord(task_name="tasks.noref", status="pending", execution_ref=None)
+    with_ref = QueuedTaskRecord(task_name="tasks.withref", status="pending", execution_ref="jobs/1")
+    for item in (no_ref, with_ref):
+        client.hashes[backend._task_key(item.id)] = backend._record_to_mapping(item)
+    client.zsets[backend._maintenance_external_key] = {
+        str(no_ref.id): old.timestamp() * 1000.0 - 10.0,
+        str(with_ref.id): old.timestamp() * 1000.0,
+    }
+    listed = await backend.list_running_external(limit=1)
+    assert [item.id for item in listed] == [with_ref.id]

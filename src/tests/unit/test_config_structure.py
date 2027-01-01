@@ -18,12 +18,13 @@ if TYPE_CHECKING:
 
 PACKAGE_ROOT = Path("src/litestar_queues")
 _DIRECTIVE_COMMENT_RE = re.compile(
-    r"^#\s*(?:noqa(?:\b|:)|ruff:\s*noqa\b|type:\s*ignore\b|pyright:\s*ignore\b|pragma:\s*no\s*cover\b)", re.IGNORECASE
+    r"^#\s*(?:noqa(?:\b|:)|ruff:\s*noqa\b|type:\s*ignore\b|pragma:\s*no\s*cover\b)", re.IGNORECASE
 )
 
 _APPROVED_NESTED_IMPORTS = {
-    "_cli.py": {"litestar.cli._utils", "litestar_queues.worker.runtime"},
-    "worker/supervisor.py": {"litestar.cli._utils", "litestar_queues.plugin", "multiprocessing.connection"},
+    "_cli.py": {"litestar_queues.worker.runtime"},
+    "_compat.py": {"litestar.cli", "litestar.cli._utils", "litestar.di"},
+    "worker/supervisor.py": {"litestar_queues.plugin", "multiprocessing.connection"},
     "backends/redis/backend.py": {"redis"},
     "backends/sqlspec/backend.py": {"sqlspec.adapters.aiosqlite"},
     "backends/sqlspec/config.py": {"litestar_queues.backends.sqlspec.backend"},
@@ -34,7 +35,6 @@ _APPROVED_NESTED_IMPORTS = {
     "backends/valkey/backend.py": {"valkey"},
     "config.py": {
         "litestar.datastructures",
-        "litestar.di",
         "litestar_queues.backends",
         "litestar_queues.events",
         "litestar_queues.execution",

@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from litestar_queues.exceptions import QueueConfigurationError
+from litestar_queues.execution.base import resolve_execution_config
 
 if TYPE_CHECKING:
     from litestar_queues.config import QueueConfig
@@ -63,11 +64,9 @@ class KafkaExecutionConfig:
 
 
 def _execution_config_from_queue_config(config: "QueueConfig | None") -> "KafkaExecutionConfig":
-    if config is not None:
-        if isinstance(config.execution_backend, KafkaExecutionConfig):
-            return config.execution_backend
-        resolved = config.resolved_execution_backends().get("kafka")
-        if isinstance(resolved, KafkaExecutionConfig):
-            return resolved
-    msg = "Kafka execution requires QueueConfig.execution_backend=KafkaExecutionConfig(...)."
-    raise QueueConfigurationError(msg)
+    return resolve_execution_config(
+        config,
+        KafkaExecutionConfig,
+        backend_name="kafka",
+        error_message="Kafka execution requires QueueConfig.execution_backend=KafkaExecutionConfig(...).",
+    )

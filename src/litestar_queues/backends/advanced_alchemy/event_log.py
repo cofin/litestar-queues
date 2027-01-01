@@ -9,19 +9,23 @@ from typing import TYPE_CHECKING
 from advanced_alchemy.exceptions import DuplicateKeyError
 from sqlalchemy.exc import IntegrityError as SQLAlchemyIntegrityError
 
-from litestar_queues.events._history_buffer import _HistoryBuffer
-from litestar_queues.events._log_records import event_log_record_from_event
+from litestar_queues.events._history_buffer import _BufferedEventLogMixin, _HistoryBuffer
 from litestar_queues.events.history import validate_event_extra_filter
 from litestar_queues.events.query import QueueEventQuery
 from litestar_queues.events.typing import OffsetPagination
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
     from contextlib import AbstractAsyncContextManager
     from datetime import datetime
 
     from litestar_queues.backends.advanced_alchemy.service import QueueEventLogService
-    from litestar_queues.events import EventHistoryConfig, QueueEvent, QueueEventLogRecord, QueueEventStageSummary
+    from litestar_queues.events import (
+        EventHistoryConfig,
+        EventHistoryExtraColumn,
+        QueueEventLogRecord,
+        QueueEventStageSummary,
+    )
 
 __all__ = ("AdvancedAlchemyQueueEventLog",)
 
@@ -29,7 +33,7 @@ logger = logging.getLogger(__name__)
 _MYSQL_DUPLICATE_KEY = 1062
 
 
-class AdvancedAlchemyQueueEventLog:
+class AdvancedAlchemyQueueEventLog(_BufferedEventLogMixin):
     """Buffered Advanced Alchemy event-history writer and query interface."""
 
     __slots__ = ("_buffer", "_config", "_logger", "_service_factory", "_transaction_factory")
@@ -48,27 +52,8 @@ class AdvancedAlchemyQueueEventLog:
         self._logger = runtime_logger or logger
         self._buffer = _HistoryBuffer(config, self._write_history_batch)
 
-    async def publish_event(self, event: "QueueEvent") -> "None":
-        """Accept a bounded snapshot for size- or deadline-triggered persistence."""
-        await self._buffer.enqueue(event_log_record_from_event(event, extra_columns=self._config.extra_columns))
-
-    async def publish_event_after_commit(
-        self, event: "QueueEvent", *, release: "Callable[[], Awaitable[None]]", barrier: "bool" = False
-    ) -> "None":
-        """Release live delivery only after the history transaction commits."""
-        await self._buffer.enqueue(
-            event_log_record_from_event(event, extra_columns=self._config.extra_columns),
-            release=release,
-            barrier=barrier,
-        )
-
-    async def aclose(self) -> "None":
-        """Stop admission and finish the owned history coordinator."""
-        await self._buffer.stop()
-
-    async def flush_events(self) -> "None":
-        """Attempt persistence and live release of previously accepted events."""
-        await self._buffer.flush()
+    def _history_extra_columns(self) -> "Sequence[EventHistoryExtraColumn]":
+        return self._config.extra_columns
 
     async def _write_history_batch(self, records: "Sequence[QueueEventLogRecord]") -> "None":
         for attempt in range(2):
@@ -97,7 +82,6 @@ class AdvancedAlchemyQueueEventLog:
                     self._logger.warning("Advanced Alchemy history transaction cleanup also failed", exc_info=True)
                 raise primary from None
             raise
-
         if primary is not None:
             raise primary
 

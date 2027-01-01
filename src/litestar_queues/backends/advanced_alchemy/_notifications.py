@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 from sqlalchemy.engine import make_url
 
 from litestar_queues.backends._notification_wait import PendingNativeRead
-from litestar_queues.exceptions import QueueConfigurationError
+from litestar_queues.exceptions import MissingDependencyError, QueueConfigurationError
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -49,8 +49,12 @@ class NotificationListener(Protocol):
     ``close`` tears the connection and pending read down deterministically.
     """
 
-    async def start(self) -> "None":
-        """Ensure the dedicated connection is open and subscribed."""
+    async def start(self) -> "bool":
+        """Ensure the dedicated connection is open and subscribed.
+
+        Returns:
+            True when a connection was newly opened or reconnected.
+        """
         ...
 
     async def wait(self, timeout: "float | None") -> "bool":
@@ -121,31 +125,35 @@ class _AsyncpgNotificationListener:
         self._connection: "Any | None" = None
         self._pending_read = PendingNativeRead()
 
-    async def start(self) -> "None":
+    async def start(self) -> "bool":
         connection = self._connection
         if connection is not None and not connection.is_closed():
-            return
+            return False
         await self.close()
         connection = await self._connect()
         try:
             await connection.add_listener(self._channel, self._handle_notification)
+            add_termination_listener = getattr(connection, "add_termination_listener", None)
+            if callable(add_termination_listener):
+                add_termination_listener(self._handle_termination)
         except BaseException:
             with suppress(Exception):
                 await connection.close()
             raise
         self._connection = connection
+        return True
 
     async def wait(self, timeout: "float | None") -> "bool":
         await self.start()
         if not self._pending_read.has_pending and self._event.is_set():
             self._event.clear()
-            return True
+            return self._connection is not None and not self._connection.is_closed()
         task = await self._pending_read.race(self._event.wait, timeout)
-        if task is None:
+        if task is None or task.cancelled():
             return False
         task.result()
         self._event.clear()
-        return True
+        return self._connection is not None and not self._connection.is_closed()
 
     async def close(self) -> "None":
         await self._pending_read.aclose()
@@ -154,6 +162,10 @@ class _AsyncpgNotificationListener:
         if connection is None:
             return
         try:
+            remove_termination_listener = getattr(connection, "remove_termination_listener", None)
+            if callable(remove_termination_listener):
+                with suppress(Exception):
+                    remove_termination_listener(self._handle_termination)
             with suppress(Exception):
                 await connection.remove_listener(self._channel, self._handle_notification)
         finally:
@@ -163,9 +175,11 @@ class _AsyncpgNotificationListener:
     async def _connect(self) -> "Any":
         try:
             asyncpg = import_module("asyncpg")
-        except ImportError as exc:
-            msg = "SQLAlchemyBackendConfig.worker_wakeups=True for postgresql+asyncpg requires asyncpg."
-            raise QueueConfigurationError(msg) from exc
+        except ModuleNotFoundError as exc:
+            if (exc.name or "").split(".", 1)[0] == "asyncpg":
+                package = "asyncpg"
+                raise MissingDependencyError(package) from exc
+            raise
         kwargs = dict(self._connect_args)
         kwargs.pop("async_creator_fn", None)
         kwargs.pop("prepared_statement_cache_size", None)
@@ -174,6 +188,11 @@ class _AsyncpgNotificationListener:
         return await cast("Any", asyncpg).connect(dsn=self._dsn, **kwargs)
 
     def _handle_notification(self, _connection: "Any", _pid: "int", _channel: "str", _payload: "str") -> "None":
+        self._event.set()
+
+    def _handle_termination(self, connection: "Any") -> "None":
+        if self._connection is connection:
+            self._connection = None
         self._event.set()
 
 
@@ -196,10 +215,10 @@ class _PsycopgNotificationListener:
         self._connection: "Any | None" = None
         self._pending_read = PendingNativeRead()
 
-    async def start(self) -> "None":
+    async def start(self) -> "bool":
         connection = self._connection
         if connection is not None and not connection.closed:
-            return
+            return False
         await self.close()
         connection = await self._connect()
         try:
@@ -209,11 +228,12 @@ class _PsycopgNotificationListener:
                 await connection.close()
             raise
         self._connection = connection
+        return True
 
     async def wait(self, timeout: "float | None") -> "bool":
         await self.start()
         task = await self._pending_read.race(self._read_one, timeout)
-        if task is None:
+        if task is None or task.cancelled():
             return False
         if task.exception() is not None:
             await self.close()
@@ -236,9 +256,11 @@ class _PsycopgNotificationListener:
     async def _connect(self) -> "Any":
         try:
             psycopg = import_module("psycopg")
-        except ImportError as exc:
-            msg = "SQLAlchemyBackendConfig.worker_wakeups=True for postgresql+psycopg requires psycopg."
-            raise QueueConfigurationError(msg) from exc
+        except ModuleNotFoundError as exc:
+            if (exc.name or "").split(".", 1)[0] == "psycopg":
+                package = "psycopg"
+                raise MissingDependencyError(package) from exc
+            raise
         kwargs = dict(self._connect_args)
         kwargs.pop("async_creator_fn", None)
         kwargs.pop("conninfo", None)

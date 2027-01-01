@@ -16,6 +16,7 @@ if TYPE_CHECKING:
 
 _DATABASE_PLUGINS: "tuple[str, ...]" = (
     "cockroachdb",
+    "floci",
     "localstack",
     "mssql",
     "mysql",

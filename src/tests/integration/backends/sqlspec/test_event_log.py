@@ -2,7 +2,6 @@
 
 import asyncio
 import contextlib
-import importlib
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -338,16 +337,15 @@ async def test_sqlspec_event_history_table_name_follows_queue_table_name(
     assert "explicit_queue_task_event_history" not in explicit_tables
 
 
-async def test_sqlspec_event_log_migration_down_drops_event_table() -> "None":
-    """The packaged migration can remove the managed history table."""
+async def test_sqlspec_event_log_reconcile_downgrade_drops_event_table() -> "None":
+    """Schema reconciliation downgrade removes the managed history table."""
     from sqlspec.adapters.aiosqlite import AiosqliteConfig
 
-    migration = importlib.import_module("litestar_queues.backends.sqlspec.migrations.0001_create_queue_tasks")
-    context = SimpleNamespace(
-        config=AiosqliteConfig(extension_config={QUEUE_EXTENSION_NAME: {"event_history_enabled": True}})
-    )
+    from litestar_queues.backends.sqlspec.migrations.reconcile import _resolve_stores
 
-    down_statements = await migration.down(context)
+    config = AiosqliteConfig(extension_config={QUEUE_EXTENSION_NAME: {"event_history_enabled": True}})
+    stores = _resolve_stores(cast("Any", SimpleNamespace(config=config, extension_config={})), config)
+    down_statements = [stmt for store in reversed(stores) for stmt in store.drop_statements()]
 
     assert any("DROP TABLE" in statement and "queue_task_event_history" in statement for statement in down_statements)
 

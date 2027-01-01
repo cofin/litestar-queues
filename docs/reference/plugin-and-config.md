@@ -4,7 +4,7 @@ API reference for the Litestar plugin, root configuration dataclasses, queue ser
 
 ## Plugin
 
-`QueuePlugin` automatically binds `app.state.dishka_container` onto `DishkaTaskDependencyProvider` via `bind_app_state` on startup and releases it via `unbind_app_state` on shutdown when no container was explicitly bound.
+When `QueueConfig.task_dependency_provider` implements `bind_app_state` and `unbind_app_state`, `QueuePlugin` calls `bind_app_state(app.state)` on startup and `unbind_app_state()` on shutdown.
 
 ::: litestar_queues.plugin.QueuePlugin
     options:

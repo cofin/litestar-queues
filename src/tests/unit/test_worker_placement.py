@@ -676,6 +676,19 @@ async def test_server_placement_opens_the_service_but_owns_no_asgi_worker(monkey
             assert "queue_worker" not in app.state
 
 
+def _iter_leaf_exceptions(exc: "BaseException") -> "list[BaseException]":
+    leaves: "list[BaseException]" = []
+    pending: "list[BaseException]" = [exc]
+    while pending:
+        current = pending.pop()
+        nested = getattr(current, "exceptions", None)
+        if nested:
+            pending.extend(nested)
+        else:
+            leaves.append(current)
+    return leaves
+
+
 @pytest.mark.usefixtures("clean_proof_environment")
 async def test_server_placement_without_a_marker_fails_before_serving() -> "None":
     from litestar.testing import AsyncTestClient
@@ -687,9 +700,7 @@ async def test_server_placement_without_a_marker_fails_before_serving() -> "None
         async with AsyncTestClient(app=app):
             pytest.fail("a raw ASGI launch must not accept traffic under server placement")
 
-    assert "litestar run" in str(failure.value) or any(
-        "litestar run" in str(inner) for inner in getattr(failure.value, "exceptions", ())
-    )
+    assert any("litestar run" in str(leaf) for leaf in _iter_leaf_exceptions(failure.value))
 
 
 @pytest.mark.usefixtures("clean_proof_environment")

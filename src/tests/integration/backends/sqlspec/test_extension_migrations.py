@@ -2,7 +2,6 @@
 
 import asyncio
 import contextlib
-import importlib
 import sqlite3
 from datetime import UTC, datetime
 from inspect import isawaitable
@@ -27,6 +26,7 @@ from litestar_queues.backends.sqlspec import SQLSpecBackendConfig, SQLSpecQueueB
 from litestar_queues.backends.sqlspec.event_log import create_event_log_store
 from litestar_queues.backends.sqlspec.extension import QUEUE_EXTENSION_NAME, configure_queue_migration_extension
 from litestar_queues.backends.sqlspec.migrations.reconcile import (
+    _resolve_stores,
     down,
     downgrade,
     reconcile,
@@ -100,7 +100,6 @@ if TYPE_CHECKING:
 
     from pytest import FixtureRequest
 
-    from litestar_queues.backends.sqlspec.typing import ExtensionMigrationMode
     from tests.integration._backends import PostgresService
 
 pytestmark = pytest.mark.anyio
@@ -139,11 +138,18 @@ def _fake_adapter_config(
     return config
 
 
-async def test_sqlspec_backend_migration_uses_adapter_specific_queue_store() -> "None":
-    migration = importlib.import_module("litestar_queues.backends.sqlspec.migrations.0001_create_queue_tasks")
-    context = SimpleNamespace(config=_fake_adapter_config("duckdb", dialect="duckdb"))
+def _resolved_create_statements(config: "Any") -> "list[str]":
+    stores = _resolve_stores(cast("Any", SimpleNamespace(config=config, extension_config={})), config)
+    return [statement for store in stores for statement in store.create_statements()]
 
-    statements = await migration.up(context)
+
+def _resolved_drop_statements(config: "Any") -> "list[str]":
+    stores = _resolve_stores(cast("Any", SimpleNamespace(config=config, extension_config={})), config)
+    return [statement for store in reversed(stores) for statement in store.drop_statements()]
+
+
+async def test_sqlspec_backend_reconciler_uses_adapter_specific_queue_store() -> "None":
+    statements = _resolved_create_statements(_fake_adapter_config("duckdb", dialect="duckdb"))
 
     assert "CREATE TABLE IF NOT EXISTS" in statements[0]
     assert "JSON" in statements[0]
@@ -151,11 +157,10 @@ async def test_sqlspec_backend_migration_uses_adapter_specific_queue_store() -> 
     assert any("queue_task_reservation" in statement for statement in statements)
 
 
-async def test_sqlspec_backend_migration_creates_coordination_and_reservation_tables() -> "None":
-    migration = importlib.import_module("litestar_queues.backends.sqlspec.migrations.0001_create_queue_tasks")
-    context = SimpleNamespace(config=_fake_adapter_config("duckdb", dialect="duckdb"))
+async def test_sqlspec_backend_reconciler_creates_coordination_and_reservation_tables() -> "None":
+    config = _fake_adapter_config("duckdb", dialect="duckdb")
 
-    statements = await migration.up(context)
+    statements = _resolved_create_statements(config)
     assert any("queue_maintenance" in statement for statement in statements)
     assert any(
         "CREATE TABLE IF NOT EXISTS" in statement
@@ -164,43 +169,39 @@ async def test_sqlspec_backend_migration_creates_coordination_and_reservation_ta
         for statement in statements
     )
 
-    down_statements = await migration.down(context)
+    down_statements = _resolved_drop_statements(config)
     assert any("queue_maintenance" in statement for statement in down_statements)
     assert any("queue_task_reservation" in statement for statement in down_statements)
 
 
-async def test_sqlspec_backend_migration_orders_coordination_tables_safely() -> "None":
-    migration = importlib.import_module("litestar_queues.backends.sqlspec.migrations.0001_create_queue_tasks")
-    context = SimpleNamespace(config=_fake_adapter_config("duckdb", dialect="duckdb"))
+async def test_sqlspec_backend_reconciler_orders_coordination_tables_safely() -> "None":
+    config = _fake_adapter_config("duckdb", dialect="duckdb")
 
-    statements = await migration.up(context)
+    statements = _resolved_create_statements(config)
     maintenance_create = next(index for index, statement in enumerate(statements) if "_maintenance" in statement)
     reservation_create = next(index for index, statement in enumerate(statements) if "_reservation" in statement)
     assert maintenance_create < reservation_create
 
-    down_statements = await migration.down(context)
+    down_statements = _resolved_drop_statements(config)
     reservation_drop = next(index for index, statement in enumerate(down_statements) if "_reservation" in statement)
     maintenance_drop = next(index for index, statement in enumerate(down_statements) if "_maintenance" in statement)
     assert reservation_drop < maintenance_drop
 
 
-async def test_sqlspec_backend_migration_uses_configured_table_names() -> "None":
-    migration = importlib.import_module("litestar_queues.backends.sqlspec.migrations.0001_create_queue_tasks")
-    context = SimpleNamespace(
-        config=_fake_adapter_config(
-            "duckdb",
-            dialect="duckdb",
-            extension_config={
-                QUEUE_EXTENSION_NAME: {
-                    "queue_table_name": "custom_queue",
-                    "maintenance_table_name": "custom_maintenance",
-                    "task_reservation_table_name": "custom_reservation",
-                }
-            },
-        )
+async def test_sqlspec_backend_reconciler_uses_configured_table_names() -> "None":
+    config = _fake_adapter_config(
+        "duckdb",
+        dialect="duckdb",
+        extension_config={
+            QUEUE_EXTENSION_NAME: {
+                "queue_table_name": "custom_queue",
+                "maintenance_table_name": "custom_maintenance",
+                "task_reservation_table_name": "custom_reservation",
+            }
+        },
     )
 
-    statements = await migration.up(context)
+    statements = _resolved_create_statements(config)
     assert any("custom_maintenance" in statement for statement in statements)
     assert any("custom_reservation" in statement for statement in statements)
 
@@ -233,11 +234,10 @@ async def test_queue_plugin_keeps_runtime_and_migration_table_overrides_aligned(
         "migration_mode": "reconcile",
     }
 
-    migration = importlib.import_module("litestar_queues.backends.sqlspec.migrations.0001_create_queue_tasks")
     migration_config = _fake_adapter_config(
         "aiosqlite", dialect="sqlite", extension_config={QUEUE_EXTENSION_NAME: queue_settings}
     )
-    statements = await migration.up(SimpleNamespace(config=migration_config))
+    statements = _resolved_create_statements(migration_config)
     assert any("custom_maintenance" in statement for statement in statements)
     assert any("custom_reservation" in statement for statement in statements)
 
@@ -246,37 +246,33 @@ async def test_queue_plugin_keeps_runtime_and_migration_table_overrides_aligned(
     assert backend._task_reservation_table_name == queue_settings["task_reservation_table_name"]
 
 
-async def test_sqlspec_backend_migration_derives_names_from_custom_queue_table() -> "None":
-    migration = importlib.import_module("litestar_queues.backends.sqlspec.migrations.0001_create_queue_tasks")
-    context = SimpleNamespace(
-        config=_fake_adapter_config(
-            "duckdb", dialect="duckdb", extension_config={QUEUE_EXTENSION_NAME: {"queue_table_name": "custom_queue"}}
-        )
+async def test_sqlspec_backend_reconciler_derives_names_from_custom_queue_table() -> "None":
+    config = _fake_adapter_config(
+        "duckdb", dialect="duckdb", extension_config={QUEUE_EXTENSION_NAME: {"queue_table_name": "custom_queue"}}
     )
 
-    statements = await migration.up(context)
+    statements = _resolved_create_statements(config)
     assert any("custom_queue_maintenance" in statement for statement in statements)
     assert any("custom_queue_reservation" in statement for statement in statements)
 
 
 async def test_sqlspec_backend_exposes_packaged_migration_assets() -> "None":
-    paths = sorted(migration_directory().glob("[0-9]*.py"))
+    versioned_paths = sorted(migration_directory().glob("[0-9]*.py"))
+    reconcile_path = migration_directory() / "reconcile.py"
 
-    assert [path.name for path in paths] == ["0001_create_queue_tasks.py"]
-    migration_content = paths[0].read_text()
-    assert "create_queue_store" in migration_content
-    assert "create_maintenance_store" in migration_content
-    assert "create_task_reservation_store" in migration_content
-    assert "return SQLSpecQueueStore(" not in migration_content
-    assert "CREATE TABLE IF NOT EXISTS queue_task" not in migration_content
+    assert versioned_paths == []
+    assert reconcile_path.is_file()
+    reconcile_content = reconcile_path.read_text()
+    assert "create_queue_store" in reconcile_content
+    assert "create_maintenance_store" in reconcile_content
+    assert "create_task_reservation_store" in reconcile_content
 
 
-async def test_sqlspec_backend_initial_migration_includes_expiration() -> "None":
-    """The initial migration creates the expiration column on a fresh database."""
-    migration = importlib.import_module("litestar_queues.backends.sqlspec.migrations.0001_create_queue_tasks")
-    context = SimpleNamespace(config=_fake_adapter_config("aiosqlite", dialect="sqlite"))
+async def test_sqlspec_backend_initial_reconcile_includes_expiration() -> "None":
+    """Schema reconciliation creates the expiration column on a fresh database."""
+    config = _fake_adapter_config("aiosqlite", dialect="sqlite")
 
-    statements = await migration.up(context)
+    statements = _resolved_create_statements(config)
 
     assert "expires_at" in statements[0]
 
@@ -288,7 +284,7 @@ async def test_sqlspec_backend_initial_migration_includes_expiration() -> "None"
     assert [column[1] for column in columns].count("expires_at") == 1
 
 
-async def test_sqlspec_backend_packaged_migration_down_drops_migrated_postgres_table(
+async def test_sqlspec_backend_reconcile_downgrade_drops_migrated_postgres_table(
     postgres_service: "PostgresService", request: "FixtureRequest"
 ) -> "None":
     pytest.importorskip("asyncpg")
@@ -298,7 +294,6 @@ async def test_sqlspec_backend_packaged_migration_down_drops_migrated_postgres_t
 
     from litestar_queues.backends.sqlspec.backend import _bridge_session
 
-    migration = importlib.import_module("litestar_queues.backends.sqlspec.migrations.0001_create_queue_tasks")
     table_name = table_name_for_test("lq_migration_down", "asyncpg", request.node.nodeid)
     config = AsyncpgConfig(
         connection_config={
@@ -310,18 +305,20 @@ async def test_sqlspec_backend_packaged_migration_down_drops_migrated_postgres_t
         },
         extension_config={QUEUE_EXTENSION_NAME: {"queue_table_name": table_name}},
     )
-    context = SimpleNamespace(config=config)
     sqlspec_manager = SQLSpec()
 
     try:
         async with _bridge_session(sqlspec_manager, config) as driver:
+            context = MigrationContext(config=config, driver=cast("Any", driver))
             try:
-                for statement in await migration.up(context):
-                    await driver.execute_script(statement)
+                up_result = reconcile(context)
+                if isawaitable(up_result):
+                    await up_result
                 assert await _postgres_table_exists(driver, table_name)
 
-                for statement in await migration.down(context):
-                    await driver.execute_script(statement)
+                down_result = downgrade(context)
+                if isawaitable(down_result):
+                    await down_result
                 assert not await _postgres_table_exists(driver, table_name)
             finally:
                 await driver.execute_script(f'DROP TABLE IF EXISTS "{table_name}"')
@@ -361,23 +358,13 @@ async def test_sqlspec_psycopg_fresh_migration_serves_query(request: "FixtureReq
 
     configure_queue_migration_extension(config, queue_table_name=table, event_history_enabled=True)
 
-    settings = config.get_migration_commands().extension_configs[QUEUE_EXTENSION_NAME]
-    config.extension_config = {QUEUE_EXTENSION_NAME: settings}
-
-    migration = importlib.import_module("litestar_queues.backends.sqlspec.migrations.0001_create_queue_tasks")
-    statements = await migration.up(SimpleNamespace(config=config))
-
     from sqlspec import SQLSpec
 
     from litestar_queues.backends.sqlspec import SQLSpecBackendConfig, SQLSpecQueueBackend
-    from litestar_queues.backends.sqlspec.backend import _bridge_session
 
     sqlspec_manager = SQLSpec()
     try:
-        async with _bridge_session(sqlspec_manager, config) as driver:
-            for statement in statements:
-                await driver.execute_script(statement)
-            await driver.commit()
+        await config.migrate_up(echo=False)
 
         backend = SQLSpecQueueBackend(
             backend_config=SQLSpecBackendConfig(sqlspec_config=config, queue_table_name=table)
@@ -454,8 +441,8 @@ async def test_sqlserver_native_migration_schema_and_queue_cycle(
         with manager.provide_session(admin_config) as driver:
             driver.execute_script(f"CREATE SCHEMA [{schema}]")
             driver.commit()
-        await run_queue_migrations(config, queue_table_name=table, migration_mode="versioned")
-        await run_queue_migrations(config, queue_table_name=table, migration_mode="versioned")
+        await run_queue_migrations(config, queue_table_name=table)
+        await run_queue_migrations(config, queue_table_name=table)
         await backend.open()
         record = await backend.enqueue("tasks.native_sqlserver")
         claimed = await backend.claim_task(record.id)
@@ -466,7 +453,7 @@ async def test_sqlserver_native_migration_schema_and_queue_cycle(
         if adapter == "pymssql":
             await _assert_sqlserver_failed_batch_is_atomic(backend, manager, config, schema)
         with manager.provide_session(config) as driver:
-            assert driver.select_value(f"SELECT COUNT(*) FROM [{schema}].[ddl_migrations]") == 1
+            assert driver.select_value(f"SELECT COUNT(*) FROM [{schema}].[ddl_migrations]") == 0
             driver.rollback()
     finally:
         await backend.close()
@@ -542,8 +529,6 @@ async def test_sqlspec_packaged_migration_long_postgres_name_is_idempotent(
         migration_config={"version_table_name": tracking},
         extension_config={QUEUE_EXTENSION_NAME: {"queue_table_name": table_name}},
     )
-    migration = importlib.import_module("litestar_queues.backends.sqlspec.migrations.0001_create_queue_tasks")
-    context = SimpleNamespace(config=config)
     manager = SQLSpec()
     backend = SQLSpecQueueBackend(
         backend_config=SQLSpecBackendConfig(sqlspec_config=config, queue_table_name=table_name, worker_wakeups=None)
@@ -560,19 +545,16 @@ async def test_sqlspec_packaged_migration_long_postgres_name_is_idempotent(
         for suffix in expected_columns
         for raw in (f"ix_{table_name}_{suffix}",)
     }
-    discovered = {
-        f"ext_{QUEUE_EXTENSION_NAME}_{path.name.split('_', maxsplit=1)[0]}"
-        for path in migration_directory().glob("[0-9]*.py")
-    }
     try:
         async with manager.provide_session(config) as driver:
-            await driver.execute_script((await migration.up(context))[0])
+            await driver.execute_script(_resolved_create_statements(config)[0])
             await driver.execute_script(f'CREATE INDEX "{legacy_name}" ON "{table_name}" (id)')
+            await driver.commit()
         for _ in range(2):
-            await run_queue_migrations(config, queue_table_name=table_name, migration_mode="versioned")
+            await run_queue_migrations(config, queue_table_name=table_name)
             async with manager.provide_session(config) as driver:
                 versions = await driver.select(f'SELECT version_num FROM "{tracking}"')
-                assert {row["version_num"] for row in versions} == discovered
+                assert versions == []
                 for name in (
                     table_name,
                     maintenance_table_name_for(table_name),
@@ -600,9 +582,10 @@ async def test_sqlspec_packaged_migration_long_postgres_name_is_idempotent(
     finally:
         await backend.close()
         async with manager.provide_session(config) as driver:
-            for statement in await migration.down(context):
+            for statement in _resolved_drop_statements(config):
                 await driver.execute_script(statement)
             await driver.execute_script(f'DROP TABLE IF EXISTS "{tracking}"')
+            await driver.commit()
         await manager.close_all_pools()
 
 
@@ -708,7 +691,7 @@ async def test_reconcile_aiosqlite_runner_migrate_up_and_down(tmp_path: "Path") 
 
     db_path = tmp_path / "async_reconcile.db"
     config = _AiosqliteConfig(connection_config={"database": str(db_path)})
-    configure_queue_migration_extension(config, event_history_enabled=True, migration_mode="reconcile")
+    configure_queue_migration_extension(config, event_history_enabled=True)
 
     commands = config.get_migration_commands()
     assert QUEUE_EXTENSION_NAME in {descriptor.name for descriptor in commands.extension_reconcilers}
@@ -1065,9 +1048,7 @@ async def test_backend_create_schema_reconcile_converges_sync_and_async(tmp_path
     _seed_legacy_queue_task(db_path, sqlspec_config, existing_id, "tasks.legacy")
 
     backend = SQLSpecQueueBackend(
-        backend_config=SQLSpecBackendConfig(
-            sqlspec_config=sqlspec_config, migration_mode="reconcile", worker_wakeups=None
-        )
+        backend_config=SQLSpecBackendConfig(sqlspec_config=sqlspec_config, worker_wakeups=None)
     )
     await backend.open()
     try:
@@ -1092,30 +1073,6 @@ async def test_backend_create_schema_reconcile_converges_sync_and_async(tmp_path
     assert {"queue_task", "queue_maintenance", "queue_task_reservation"}.issubset(tables)
 
 
-async def test_backend_create_schema_versioned_keeps_direct_ddl(tmp_path: "Path") -> "None":
-    db_path = tmp_path / "backend_versioned.db"
-    sqlspec_config = SqliteConfig(connection_config={"database": str(db_path)})
-    existing_id = UUID("00000000-0000-0000-0000-000000000043")
-    _seed_legacy_queue_task(db_path, sqlspec_config, existing_id, "tasks.versioned")
-
-    backend = SQLSpecQueueBackend(
-        backend_config=SQLSpecBackendConfig(
-            sqlspec_config=sqlspec_config, migration_mode="versioned", worker_wakeups=None
-        )
-    )
-    await backend.open()
-    try:
-        await backend.create_schema()
-    finally:
-        await backend.close()
-
-    with contextlib.closing(sqlite3.connect(db_path)) as connection:
-        columns = {row[1] for row in connection.execute("PRAGMA table_info(queue_task)").fetchall()}
-        row = connection.execute("SELECT task_name FROM queue_task WHERE id = ?", (str(existing_id),)).fetchone()
-    assert "expires_at" not in columns
-    assert row == ("tasks.versioned",)
-
-
 @pytest.mark.parametrize("is_async", [False, True])
 @pytest.mark.parametrize("precreate_legacy_events", [False, True])
 async def test_backend_create_schema_reconciles_events_queue_when_enabled(
@@ -1131,9 +1088,7 @@ async def test_backend_create_schema_reconciles_events_queue_when_enabled(
     sqlspec_config = config_cls(connection_config={"database": str(db_path)})
     backend = SQLSpecQueueBackend(
         backend_config=SQLSpecBackendConfig(
-            sqlspec_config=sqlspec_config,
-            migration_mode="reconcile",
-            worker_wakeups=SQLSpecWorkerWakeupConfig(transport="poll_queue"),
+            sqlspec_config=sqlspec_config, worker_wakeups=SQLSpecWorkerWakeupConfig(transport="poll_queue")
         )
     )
     await backend.open()
@@ -1264,9 +1219,7 @@ async def test_backend_create_schema_spanner_preserves_create_schema_for_config(
     spanner_config.get_database = lambda: SimpleNamespace(update_ddl=_update_ddl)
 
     backend = SQLSpecQueueBackend(
-        backend_config=SQLSpecBackendConfig(
-            sqlspec_config=cast("Any", spanner_config), migration_mode="reconcile", worker_wakeups=None
-        )
+        backend_config=SQLSpecBackendConfig(sqlspec_config=cast("Any", spanner_config), worker_wakeups=None)
     )
     await backend.open()
     try:
@@ -1288,7 +1241,6 @@ async def _run_configured_migrations(
     *,
     direction: "Literal['up', 'down']" = "up",
     revision: "str" = "head",
-    migration_mode: "ExtensionMigrationMode" = "reconcile",
     queue_table_name: "str" = "queue_task",
     event_history_enabled: "bool" = False,
     event_history_extra_columns: "tuple[EventHistoryExtraColumn, ...]" = (),
@@ -1300,7 +1252,6 @@ async def _run_configured_migrations(
         event_history_enabled=event_history_enabled,
         event_history_extra_columns=event_history_extra_columns,
         terminal_ttl=terminal_ttl,
-        migration_mode=migration_mode,
     )
     if direction == "down":
         result = sqlspec_config.migrate_down(revision="base", echo=False)
@@ -1356,9 +1307,7 @@ async def test_reconcile_default_and_repeat_migrates_and_preserves_rows(tmp_path
 
     await _run_configured_migrations(config, event_history_enabled=True)
 
-    backend = SQLSpecQueueBackend(
-        backend_config=SQLSpecBackendConfig(sqlspec_config=config, migration_mode="reconcile", worker_wakeups=None)
-    )
+    backend = SQLSpecQueueBackend(backend_config=SQLSpecBackendConfig(sqlspec_config=config, worker_wakeups=None))
     await backend.open()
     try:
         task_record = await backend.enqueue("tasks.reconcile.repeat", kwargs={"step": 1})
@@ -1453,7 +1402,7 @@ async def test_reconcile_default_and_repeat_postgres_preserves_rows(request: "Fi
 
         backend = SQLSpecQueueBackend(
             backend_config=SQLSpecBackendConfig(
-                sqlspec_config=config, queue_table_name=queue_table, migration_mode="reconcile", worker_wakeups=None
+                sqlspec_config=config, queue_table_name=queue_table, worker_wakeups=None
             )
         )
         await backend.open()
@@ -1497,32 +1446,6 @@ async def test_reconcile_default_and_repeat_postgres_preserves_rows(request: "Fi
             await driver.commit()
         await config.close_pool()
         await manager.close_all_pools()
-
-
-async def test_versioned_opt_out_records_extension_migration_revision(tmp_path: "Path") -> "None":
-    if _AiosqliteConfig is None:
-        pytest.skip("aiosqlite adapter is not installed")
-
-    db_path = tmp_path / "versioned_opt_out.db"
-    config = _AiosqliteConfig(connection_config={"database": str(db_path)})
-    try:
-        await _run_configured_migrations(config, migration_mode="versioned", event_history_enabled=True)
-        with contextlib.closing(sqlite3.connect(db_path)) as connection:
-            versions = [
-                row[0]
-                for row in connection.execute(
-                    "SELECT version_num FROM ddl_migrations WHERE version_num LIKE 'ext_litestar_queues_%'"
-                ).fetchall()
-            ]
-            tables = {
-                row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
-            }
-        assert versions == ["ext_litestar_queues_0001"]
-        assert {"queue_task", "queue_task_event_history", "queue_maintenance", "queue_task_reservation"}.issubset(
-            tables
-        )
-    finally:
-        await config.close_pool()
 
 
 async def test_reconcile_converges_nullable_extra_event_column_and_index(tmp_path: "Path") -> "None":
@@ -2029,3 +1952,73 @@ async def test_reconcile_and_downgrade_refuse_unsupported_adapters(action: "str"
             reconcile_stores_sync(driver, (), config=config, validate_adapter=True)
         else:
             await reconcile_stores_async(driver, (), config=config, validate_adapter=True)
+
+
+@pytest.mark.xdist_group("oracle_service")
+async def test_sqlspec_oracle_reconcile_accepts_equivalent_index_with_different_name(
+    request: "FixtureRequest",
+) -> "None":
+    """Oracle reconciliation accepts an existing index covering the same columns under another name."""
+    try:
+        oracle_service = request.getfixturevalue("oracle_service")
+    except Exception as exc:  # noqa: BLE001
+        pytest.skip(f"Oracle Docker service unavailable: {exc}")
+
+    pytest.importorskip("oracledb")
+    from sqlspec.adapters.oracledb import OracleAsyncConfig
+
+    from litestar_queues.backends.sqlspec.backend import _bridge_session
+
+    suffix = uuid4().hex[:8]
+    table_name = f"lq_ora_eq_{suffix}"
+    custom_index_name = f"ix_custom_eq_{suffix}"
+    config = OracleAsyncConfig(
+        connection_config={
+            "host": oracle_service.host,
+            "port": oracle_service.port,
+            "service_name": oracle_service.service_name,
+            "user": oracle_service.user,
+            "password": oracle_service.password,
+        },
+        extension_config={QUEUE_EXTENSION_NAME: {"queue_table_name": table_name}},
+    )
+    store = create_queue_store(config, table_name=table_name)
+    sqlspec_manager = SQLSpec()
+    try:
+        async with _bridge_session(sqlspec_manager, config) as driver:
+            context = MigrationContext(config=config, driver=cast("Any", driver))
+            try:
+                await store.prepare_schema_async(driver)
+                await driver.execute_script(store.create_table_statement())
+                await driver.execute_script(f"CREATE INDEX {custom_index_name} ON {table_name}(created_at, id)")
+
+                up_result = reconcile(context)
+                if isawaitable(up_result):
+                    await up_result
+
+                rows = await driver.select(
+                    "SELECT index_name, column_name "
+                    "FROM user_ind_columns "
+                    "WHERE table_name = UPPER(:table_name) "
+                    "ORDER BY index_name, column_position",
+                    {"table_name": table_name},
+                )
+                cols_by_index: "dict[str, list[str]]" = {}
+                for row in rows:
+                    idx_name = str(row["index_name"]).lower()
+                    col_name = str(row["column_name"]).lower()
+                    cols_by_index.setdefault(idx_name, []).append(col_name)
+
+                assert cols_by_index.get(custom_index_name) == ["created_at", "id"]
+                created_indexes = [name for name, cols in cols_by_index.items() if cols == ["created_at", "id"]]
+                assert created_indexes == [custom_index_name]
+                assert len(cols_by_index) >= 5
+            finally:
+                with contextlib.suppress(Exception):
+                    down_result = downgrade(context)
+                    if isawaitable(down_result):
+                        await down_result
+                with contextlib.suppress(Exception):
+                    await driver.execute_script(f"DROP TABLE {table_name}")
+    finally:
+        await sqlspec_manager.close_all_pools()

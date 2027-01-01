@@ -3,6 +3,7 @@
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from enum import StrEnum
+from functools import partial
 from hashlib import sha256
 from inspect import isawaitable
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
@@ -13,7 +14,7 @@ from sqlspec.utils.sync_tools import async_
 from sqlspec.utils.text import split_qualified_identifier
 
 from litestar_queues.backends.sqlspec.extension import QUEUE_EXTENSION_NAME
-from litestar_queues.backends.sqlspec.stores.base import SQLSpecQueueStore
+from litestar_queues.backends.sqlspec.stores.base import SQLSpecQueueStore, _oracle_ddl_block
 from litestar_queues.exceptions import QueueConfigurationError
 
 if TYPE_CHECKING:
@@ -34,13 +35,22 @@ _ORACLE_CONTAINER_JSON_COLUMNS = frozenset({"args_json", "kwargs_json", "metadat
 class _OracledbQueueStore(SQLSpecQueueStore):
     """Shared Oracle DDL type hooks."""
 
-    __slots__ = ("_json_storage",)
+    __slots__ = ("_in_memory", "_json_storage")
 
+    _in_memory: "bool"
     _json_storage: "_OracleJSONStorageType | None"
 
     data_dictionary_dialect: "ClassVar[str | None]" = "oracle"
     identifier_quote_style: 'ClassVar[Literal["double", "backtick", "none"]]' = "none"
     supports_native_uuid_id: "ClassVar[bool]" = False
+
+    def __init__(self, config: "Any", *, table_name: "str | None" = None, **kwargs: "Any") -> "None":
+        super().__init__(config, table_name=table_name, **kwargs)
+        queue_settings = _queue_settings(config)
+        self._in_memory = bool(queue_settings.get("in_memory", False))
+        self._json_storage = _json_storage_from_settings(queue_settings)
+        if self._json_storage is not None:
+            self._apply_json_storage(self._json_storage)
 
     def mark_dispatch_checked(
         self, *, task_id: "UUID | str", execution_backend: "str", now: "DatetimeParam"
@@ -95,47 +105,38 @@ class _OracledbQueueStore(SQLSpecQueueStore):
         storage_type = self._configured_json_storage()
         return _create_table_block(self, storage_type, bool(getattr(self, "_in_memory", False)))
 
+    def _index_definitions(self) -> "tuple[tuple[str, tuple[str, ...]], ...]":
+        return (
+            (
+                "pending",
+                tuple(
+                    self._col(c)
+                    for c in ("status", "queue", "execution_backend", "scheduled_at", "priority", "created_at")
+                ),
+            ),
+            ("heartbeat", (self._col("status"), self._col("heartbeat_at"))),
+            (
+                "dispatch_repair",
+                tuple(self._col(c) for c in ("execution_backend", "status", "dispatch_checked_at", "created_at", "id")),
+            ),
+            ("created", (self._col("created_at"), self._col("id"))),
+            ("list", tuple(self._col(c) for c in ("status", "queue", "created_at", "id"))),
+        )
+
     def companion_indexes(self) -> "tuple[tuple[str, str], ...]":
         """Return 30-char-capped Oracle index ``(index_name, plsql_block)`` tuples."""
         if not self._manage_schema:
             return ()
-        return (
-            (
-                self._index_name("pending"),
-                _create_index_block(
-                    self,
-                    "pending",
-                    (
-                        f"{self._col('status')}, {self._col('queue')}, {self._col('execution_backend')}, "
-                        f"{self._col('scheduled_at')}, {self._col('priority')}, {self._col('created_at')}"
-                    ),
-                ),
-            ),
-            (
-                self._index_name("heartbeat"),
-                _create_index_block(self, "heartbeat", f"{self._col('status')}, {self._col('heartbeat_at')}"),
-            ),
-            (
-                self._index_name("dispatch_repair"),
-                _create_index_block(
-                    self,
-                    "dispatch_repair",
-                    ", ".join(
-                        self._col(c) for c in ("execution_backend", "status", "dispatch_checked_at", "created_at", "id")
-                    ),
-                ),
-            ),
-            (
-                self._index_name("created"),
-                _create_index_block(self, "created", f"{self._col('created_at')}, {self._col('id')}"),
-            ),
-            (
-                self._index_name("list"),
-                _create_index_block(
-                    self, "list", ", ".join(self._col(c) for c in ("status", "queue", "created_at", "id"))
-                ),
-            ),
+        return tuple(
+            (self._index_name(suffix), _create_index_block(self, suffix, ", ".join(columns)))
+            for suffix, columns in self._index_definitions()
         )
+
+    def companion_index_columns(self) -> "Mapping[str, tuple[str, ...]]":
+        """Return canonical Oracle index column-order tuples keyed by index name."""
+        if not self._manage_schema:
+            return {}
+        return {self._index_name(suffix): columns for suffix, columns in self._index_definitions()}
 
     def create_statements(self) -> "list[str]":
         """Return statements that create Oracle queue artifacts."""
@@ -245,17 +246,7 @@ class _OracledbQueueStore(SQLSpecQueueStore):
 class OracledbSyncQueueStore(_OracledbQueueStore):
     """oracledb sync SQLSpec queue statement store."""
 
-    __slots__ = ("_in_memory",)
-
-    _in_memory: "bool"
-
-    def __init__(self, config: "Any", *, table_name: "str | None" = None, **kwargs: "Any") -> "None":
-        super().__init__(config, table_name=table_name, **kwargs)
-        queue_settings = _queue_settings(config)
-        self._in_memory = bool(queue_settings.get("in_memory", False))
-        self._json_storage = _json_storage_from_settings(queue_settings)
-        if self._json_storage is not None:
-            self._apply_json_storage(self._json_storage)
+    __slots__ = ()
 
     @property
     def supports_skip_locked(self) -> "bool":
@@ -266,21 +257,15 @@ class OracledbSyncQueueStore(_OracledbQueueStore):
 class OracledbAsyncQueueStore(_OracledbQueueStore):
     """oracledb async SQLSpec queue statement store."""
 
-    __slots__ = ("_in_memory",)
+    __slots__ = ()
 
     claim_select_stream_chunk_size: "ClassVar[int | None]" = 1
-    _in_memory: "bool"
 
     def __init__(self, config: "Any", *, table_name: "str | None" = None, **kwargs: "Any") -> "None":
         super().__init__(config, table_name=table_name, **kwargs)
         driver_features = getattr(config, "driver_features", None)
         if isinstance(driver_features, dict):
             driver_features["fetch_lobs"] = False
-        queue_settings = _queue_settings(config)
-        self._in_memory = bool(queue_settings.get("in_memory", False))
-        self._json_storage = _json_storage_from_settings(queue_settings)
-        if self._json_storage is not None:
-            self._apply_json_storage(self._json_storage)
 
     def select_claimable(
         self, *, now: "Any", limit: "int", queue: "str | None" = None, execution_backend: "str | None" = None
@@ -304,12 +289,11 @@ def _json_storage_from_settings(settings: "dict[str, Any]") -> "_OracleJSONStora
     configured = settings.get("json_storage")
     if configured is None:
         return None
-    if configured == _OracleJSONStorageType.JSON_NATIVE.value:
-        return _OracleJSONStorageType.JSON_NATIVE
-    if configured == _OracleJSONStorageType.BLOB_JSON.value:
-        return _OracleJSONStorageType.BLOB_JSON
-    if configured == _OracleJSONStorageType.BLOB_PLAIN.value:
-        return _OracleJSONStorageType.BLOB_PLAIN
+    if isinstance(configured, str):
+        try:
+            return _OracleJSONStorageType(configured)
+        except ValueError:
+            pass
     valid = ", ".join(storage_type.value for storage_type in _OracleJSONStorageType)
     msg = f"Invalid Oracle json_storage {configured!r}; expected one of: {valid}."
     raise QueueConfigurationError(msg)
@@ -368,6 +352,12 @@ def _sync_oracle_column_json_storage(store: "SQLSpecQueueStore", driver: "Any") 
 
 
 async def _oracle_column_json_storage(store: "SQLSpecQueueStore", driver: "Any") -> "_OracleJSONStorageType | None":
+    run_sync = getattr(driver, "run_sync", None)
+    if callable(run_sync):
+        return cast(
+            "_OracleJSONStorageType | None",
+            await cast("Any", run_sync)(partial(_sync_oracle_column_json_storage, store)),
+        )
     sync_driver = getattr(driver, "_driver", None)
     if sync_driver is not None:
         return await async_(_sync_oracle_column_json_storage)(store, sync_driver)
@@ -383,6 +373,9 @@ async def _oracle_column_json_storage(store: "SQLSpecQueueStore", driver: "Any")
 
 
 async def _oracle_version_info(driver: "Any") -> "Any":
+    run_sync = getattr(driver, "run_sync", None)
+    if callable(run_sync):
+        return await cast("Any", run_sync)(_sync_oracle_version_info)
     sync_driver = getattr(driver, "_driver", None)
     if sync_driver is not None:
         return await async_(_sync_oracle_version_info)(sync_driver)
@@ -471,81 +464,29 @@ def _index_name(store: "SQLSpecQueueStore", suffix: "str") -> "str":
 
 
 def _create_table_block(store: "SQLSpecQueueStore", storage_type: "_OracleJSONStorageType", in_memory: "bool") -> "str":
-    table_name = store.table_name
     in_memory_clause = " INMEMORY PRIORITY HIGH" if in_memory else ""
-    return f"""
-    BEGIN
-        EXECUTE IMMEDIATE 'CREATE TABLE {table_name} (
-            {store._col("id")} {store._id_type()} PRIMARY KEY,
-            {store._col("task_name")} {store._indexed_text_type()} NOT NULL,
-            {store._col("args_json")} {_json_column_type(store._col("args_json"), storage_type)} NOT NULL,
-            {store._col("kwargs_json")} {_json_column_type(store._col("kwargs_json"), storage_type)} NOT NULL,
-            {store._col("queue")} {store._indexed_text_type()} NOT NULL,
-            {store._col("execution_backend")} {store._indexed_text_type()} NOT NULL,
-            {store._col("execution_profile")} {store._indexed_text_type()},
-            {store._col("execution_ref")} {store._indexed_text_type()},
-            {store._col("worker_id")} {store._indexed_text_type()},
-            {store._col("status")} {store._indexed_text_type()} NOT NULL,
-            {store._col("priority")} {store._integer_type()} NOT NULL,
-            {store._col("max_retries")} {store._integer_type()} NOT NULL,
-            {store._col("retry_count")} {store._integer_type()} NOT NULL,
-            {store._col("scheduled_at")} {store._timestamp_type()},
-            {store._col("expires_at")} {store._timestamp_type()},
-            {store._col("created_at")} {store._timestamp_type()} NOT NULL,
-            {store._col("queued_at")} {store._timestamp_type()} NOT NULL,
-            {store._col("started_at")} {store._timestamp_type()},
-            {store._col("completed_at")} {store._timestamp_type()},
-            {store._col("heartbeat_at")} {store._timestamp_type()},
-            {store._col("dispatch_checked_at")} {store._dispatch_checked_type()},
-            {store._col("result_json")} {_json_column_type(store._col("result_json"), storage_type)} NOT NULL,
-            {store._col("error")} {store._error_type()},
-            {store._col("task_key")} {store._indexed_text_type()} UNIQUE,
-            {store._col("metadata_json")} {_json_column_type(store._col("metadata_json"), storage_type)} NOT NULL
-        ){in_memory_clause}';
-    EXCEPTION
-        WHEN OTHERS THEN
-            IF SQLCODE != -955 THEN
-                RAISE;
-            END IF;
-    END;
-    """
+    columns_sql = ",\n            ".join(
+        store._render_task_columns(
+            quote=False,
+            inline_unique_task_key=True,
+            json_type_resolver=lambda col: _json_column_type(col, storage_type),
+        )
+    )
+    return _oracle_ddl_block(
+        f"CREATE TABLE {store.table_name} (\n            {columns_sql}\n        ){in_memory_clause}", ignored_codes=-955
+    )
 
 
 def _create_index_block(store: "SQLSpecQueueStore", suffix: "str", columns: "str") -> "str":
-    return f"""
-    BEGIN
-        EXECUTE IMMEDIATE 'CREATE INDEX {_index_name(store, suffix)}
-            ON {store.table_name}({columns})';
-    EXCEPTION
-        WHEN OTHERS THEN
-            IF SQLCODE != -955 THEN
-                RAISE;
-            END IF;
-    END;
-    """
+    return _oracle_ddl_block(
+        f"CREATE INDEX {_index_name(store, suffix)}\n            ON {store.table_name}({columns})",
+        ignored_codes=(-955, -1408),
+    )
 
 
 def _drop_index_block(store: "SQLSpecQueueStore", suffix: "str") -> "str":
-    return f"""
-    BEGIN
-        EXECUTE IMMEDIATE 'DROP INDEX {_index_name(store, suffix)}';
-    EXCEPTION
-        WHEN OTHERS THEN
-            IF SQLCODE != -1418 THEN
-                RAISE;
-            END IF;
-    END;
-    """
+    return _oracle_ddl_block(f"DROP INDEX {_index_name(store, suffix)}", ignored_codes=-1418)
 
 
 def _drop_table_block(store: "SQLSpecQueueStore") -> "str":
-    return f"""
-    BEGIN
-        EXECUTE IMMEDIATE 'DROP TABLE {store.table_name}';
-    EXCEPTION
-        WHEN OTHERS THEN
-            IF SQLCODE != -942 THEN
-                RAISE;
-            END IF;
-    END;
-    """
+    return _oracle_ddl_block(f"DROP TABLE {store.table_name}", ignored_codes=-942)

@@ -181,6 +181,10 @@ class _RecordingSocket:
     async def send_json(self, data: dict[str, object]) -> None:
         self.sent_json.append(data)
 
+    async def receive(self) -> dict[str, object]:
+        await asyncio.Event().wait()
+        return {"type": "websocket.disconnect"}
+
 
 class _FakeApp:
     def __init__(self, runtime: "_FakeObservabilityRuntime | None") -> None:

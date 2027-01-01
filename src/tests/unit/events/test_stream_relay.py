@@ -1,15 +1,19 @@
 import asyncio
+import logging
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
+from litestar.channels import ChannelsPlugin
+from litestar.channels.backends.memory import MemoryChannelsBackend
 
 from litestar_queues.events import QueueEvent
-from litestar_queues.events.streaming import _stream_queue_events_ws
+from litestar_queues.events.streaming import _event_stream, _run_shielded_cleanup, _stream_queue_events_ws
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Sequence
+    from collections.abc import AsyncIterator, Iterable, Sequence
 
 pytestmark = pytest.mark.anyio
 
@@ -53,12 +57,17 @@ class _RecordingSocket:
         self.closed_codes: list[int] = []
         self._sending = False
         self.reentered_send = False
+        self.disconnect_event = asyncio.Event()
 
     async def accept(self) -> None:
         self.accepted = True
 
     async def close(self, code: int = 1000) -> None:
         self.closed_codes.append(code)
+
+    async def receive(self) -> dict[str, object]:
+        await self.disconnect_event.wait()
+        return {"type": "websocket.disconnect"}
 
     async def send_json(self, data: dict[str, object]) -> None:
         if self._sending:
@@ -203,3 +212,64 @@ async def test_ws_relay_closes_cleanly_on_max_stream_duration_rollover() -> None
 
     assert backend.unsubscribed is True
     assert closed_codes == [1000]
+
+
+async def test_event_stream_unsubscribes_promptly_when_subscriber_backlog_is_full() -> None:
+    unsubscribed = False
+
+    class _TrackingMemoryBackend(MemoryChannelsBackend):
+        async def unsubscribe(self, channels: "Iterable[str]") -> None:
+            nonlocal unsubscribed
+            unsubscribed = True
+            await super().unsubscribe(channels)
+
+    plugin = ChannelsPlugin(backend=_TrackingMemoryBackend(), arbitrary_channels_allowed=True, subscriber_max_backlog=2)
+    async with plugin:
+        started = time.perf_counter()
+        async with _event_stream(plugin, ["full-backlog"], history=0):
+            plugin.publish(b"1", "full-backlog")
+            plugin.publish(b"2", "full-backlog")
+            await asyncio.sleep(0.05)
+        elapsed = time.perf_counter() - started
+
+    assert unsubscribed is True
+    assert elapsed < 1.0
+
+
+async def test_run_shielded_cleanup_logs_error_and_preserves_cancellation(caplog: "pytest.LogCaptureFixture") -> None:
+    entered = asyncio.Event()
+
+    async def _failing_cleanup() -> None:
+        entered.set()
+        await asyncio.sleep(0.02)
+        msg = "cleanup boom"
+        raise RuntimeError(msg)
+
+    async def _runner() -> None:
+        await _run_shielded_cleanup(_failing_cleanup())
+
+    with caplog.at_level(logging.WARNING, logger="litestar_queues.events.streaming"):
+        task = asyncio.create_task(_runner())
+        await entered.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert any("cleanup failed during cancellation" in record.message for record in caplog.records)
+
+
+async def test_ws_relay_exits_on_silent_disconnect_with_heartbeats_disabled() -> None:
+    backend = _SlowUnsubscribeChannelsBackend()
+    socket = _RecordingSocket()
+
+    runner = asyncio.create_task(
+        _stream_queue_events_ws(
+            socket, ["litestar_queues:task:task_1:events"], channels_backend=backend, heartbeat_interval=0
+        )
+    )
+    await asyncio.wait_for(backend.subscribed.wait(), timeout=1.0)
+    socket.disconnect_event.set()
+    await asyncio.wait_for(runner, timeout=1.0)
+
+    assert backend.unsubscribed is True
+    assert socket.closed_codes == []

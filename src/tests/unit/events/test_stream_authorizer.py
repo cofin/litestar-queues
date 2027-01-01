@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
 
@@ -51,6 +52,10 @@ class _RecordingSocket:
 
     async def send_json(self, data: dict[str, object]) -> None:
         self.sent_json.append(data)
+
+    async def receive(self) -> dict[str, object]:
+        await asyncio.Event().wait()
+        return {"type": "websocket.disconnect"}
 
 
 async def test_channel_authorizer_receives_scope_and_key_before_accept() -> None:
@@ -138,12 +143,18 @@ async def test_guard_auth_failure_closes_4001_before_authorizer() -> None:
 
     with (
         create_test_client(route_handlers=[router], openapi_config=None) as client,
-        pytest.raises(WebSocketDisconnect) as exc_info,
+        pytest.raises((WebSocketDisconnect, ExceptionGroup)) as exc_info,
         client.websocket_connect("/queues/events/tasks/task-9"),
     ):
         pass
 
-    assert exc_info.value.code == 4001
+    exc = exc_info.value
+    if isinstance(exc, WebSocketDisconnect):
+        disconnect = exc
+    else:
+        assert isinstance(exc, ExceptionGroup)
+        disconnect = next(nested for nested in exc.exceptions if isinstance(nested, WebSocketDisconnect))
+    assert disconnect.code == 4001
     assert calls == []
 
 

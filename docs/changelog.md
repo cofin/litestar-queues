@@ -2,6 +2,67 @@
 
 Notable changes to Litestar Queues are recorded here. Entries focus on user-visible behavior, public API changes, and operational fixes.
 
+## 0.22.0 - 2026-12-31
+
+**Removed:**
+
+- Remove `litestar_queues.integrations.dishka` (`DishkaTaskDependencyProvider`, `QueueServiceProvider`, `get_current_task_container`, `get_current_app_container`) and the `dishka` optional extra ([#261](https://github.com/cofin/litestar-queues/pull/261)). Applications using an external DI container should wire a small `TaskDependencyProvider` adapter via `QueueConfig.task_dependency_provider` and `QueuePlugin.get_running_service`; see [Task Dependency Injection](learn/dependency-injection.md).
+- Remove the versioned SQLSpec migration (`0001_create_queue_tasks.py`), `SQLSpecBackendConfig.migration_mode`, `ExtensionMigrationMode`, `DEFAULT_MIGRATION_MODE`, `VALID_MIGRATION_MODES`, `validate_migration_mode`, and the `migration_mode` parameter on `configure_queue_migration_extension` and `configure_events_migration_extension`. Passing `migration_mode` now raises `TypeError`; delete the argument to upgrade. Existing queue tables and rows are kept, and schema reconciliation checks the schema on every `upgrade("head")` without adding `ext_litestar_queues_*` rows to `ddl_migrations`; see [SQLSpec Backend](backends/sqlspec.md).
+- Remove stream handler fallback lookups on ASGI `scope["channels"]`, `scope["queue_event_channels"]`, and app state key `queue_event_channels_backend`. Register `ChannelsPlugin` before `QueuePlugin` or configure `QueueEventsConfig(channels=...)` directly; see [Realtime Streams (SSE & WebSocket)](events/streams.md).
+- Remove the undeclared `anyio` import from runtime code (`anyio` was never declared as a core runtime dependency).
+
+**Added:**
+
+- Add the `cli` optional extra (`click`) for `litestar queues ...` commands; `litestar_queues.cli` prefers `rich-click` when installed, falls back to plain `click` when absent, and raises `MissingDependencyError` with install guidance for `litestar-queues[cli]` when neither is installed ([#261](https://github.com/cofin/litestar-queues/pull/261)). On Litestar 3, also install `litestar[cli]` for CLI commands.
+- Register `TypeDependency` alongside `NamedDependency` in `QueueConfig.signature_namespace` when running on Litestar 3, and select the `"app"` dependency scope when present in `app_config.dependency_scopes` (falling back to `"handler"` when `"app"` is absent so unrelated routes keep working).
+- Emit `litestar_queues.dispatch` producer spans and `litestar_queues.execution.dispatch` outcome counters (`dispatched`, `skipped`, `error`) from `KafkaExecutionBackend.dispatch` and `RabbitMQExecutionBackend.dispatch` via the shared `BaseConsumerExecutionBackend.dispatch` implementation.
+- Export `resolve_execution_config` and `ATTEMPT_METADATA_KEY` from `litestar_queues.execution.base`.
+- Add CI jobs covering bare installs without extras (`click` absent) and the Litestar `main` (v3) branch.
+
+**Changed:**
+
+- **Behavior change:** Enable stale-task recovery by default with `WorkerConfig.stale_after = 300.0` (raised automatically to `heartbeat_interval * (heartbeat_miss_threshold + 1)` when the default would be shorter). Interrupted tasks are now retried or failed after 300 seconds without a heartbeat, so tasks with side effects should be safe to run again. Pass `stale_after=None` to disable the sweep. `QueueMaintenanceConfig.stale_after` stays `None` and inherits `WorkerConfig.stale_after`.
+- Declare `msgspec>=0.19.0` as a direct runtime dependency.
+- `SqsExecutionConfig` accepts `visibility_timeout=0` (omitting `VisibilityTimeout` on `ReceiveMessage` so the SQS queue default applies and disabling automatic visibility extension) and rejects `visibility_timeout=1`. `SqsExecutionConfig.queue_url` strips leading and trailing whitespace. See [Amazon SQS Execution](execution/sqs.md).
+- `litestar_queues.events.OffsetPagination` is now always the local `OffsetPagination` dataclass rather than aliasing a SQLSpec or Advanced Alchemy class when those packages are installed; OpenAPI schemas for event query endpoints reflect this dataclass definition.
+- `@task` rejects schedule-only options (`timezone`, `initial_delay`, `jitter`, `start_date`, `end_date`, `max_runs`, `overlap_policy`, `resident_only`) without `cron` or `interval` with `ValueError`. `Task` and `Task.using()` reject non-positive or non-finite `timeout` values with `QueueConfigurationError`, and `TaskResult.wait` rejects negative or non-finite `timeout` values with `ValueError`.
+- `QueuePlugin.on_app_init` preserves app-supplied `dependencies` and `signature_namespace` entries using `setdefault` instead of overwriting them. When a user overrides the named `queue_service` or `queue_events` dependency on Litestar 3, the matching typed alias registers at `"handler"` scope to avoid `CaptiveDependencyError`.
+- `WorkerHeartbeatManager` labels `queue.backend` metrics with the registered backend name (for example `"redis"`) instead of the backend class name.
+- Missing PostgreSQL notification drivers in Advanced Alchemy (`asyncpg`, `psycopg`) raise `MissingDependencyError` with standalone `pip install <package>` hints instead of `QueueConfigurationError`. `MissingDependencyError` now names the missing package (rather than the extra) in its standalone install hint.
+- `litestar queues run-task` and `python -m litestar_queues.consumer` exit with code `8` (`TaskExitCode.MISSING_CONFIG_FACTORY`) only when no config factory is set, importing or calling the factory fails, the factory returns an unsupported type, or `QueueConfigurationError` is raised. Storage connection errors while opening the service now propagate instead of exiting with code `8`.
+- `SqsExecutionBackend.run_consumer` and `RabbitMQExecutionBackend.run_consumer` drain active deliveries on any loop exit (not only `asyncio.CancelledError`), and `Worker.start` retries after `_wait_for_work` errors instead of crashing.
+- Unfenced `BaseQueueBackend.complete_task` calls accept non-terminal statuses (`pending`, `scheduled`, `running`) and reject terminal statuses (`completed`, `failed`, `cancelled`, `expired`) consistently across In-Memory, Ephemeral, Redis, Valkey, SQLSpec, and Advanced Alchemy backends; fenced calls (`expected_retry_count` or `expected_execution_ref`) continue to require `status == "running"`. Unfenced `fail_task` (`apply_fail_task`) now requires `status == "running"` unless `expected_status="unclaimed"` is passed, matching Redis, Valkey, SQLSpec, and Advanced Alchemy.
+- Normalize naive `datetime` bounds to UTC across storage backends and event logs (including Advanced Alchemy `cleanup_terminal`, `list_completed_by_task`, and `cleanup_events`), and return empty results for `limit <= 0`.
+- `SQLSpecQueueBackend` `drop_statements()` drops the `dispatch_repair` index (and Oracle and SQL Server event stores drop `entity` and `scope_key` indexes), Oracle DDL ignores `ORA-01408` when an equivalent index already exists, and Oracle reconciliation accepts equivalent indexes with matching column order.
+- Skip registering the SQLSpec queue reconciler for Spanner when no explicit `queue_store_class` is set so application `upgrade("head")` commands do not fail while keeping runtime settings intact; apply Spanner DDL via `create_schema()`.
+- Recurring schedules whose next run falls past the execution backend's scheduling horizon cancel the pending occurrence instead of leaving it undispatched.
+- Interruption-budget exhaustion routes through `QueueService` failure handling, logging retries at `WARNING` and including `retry_delay` and `retry_at` in `task.failed` events.
+
+**Fixed:**
+
+- Refresh heartbeats during `ImmediateExecutionBackend` runs using the async heartbeat loop while keeping `TaskExecutionContext.worker_id` unset for service-driven runs.
+- Prevent worker busy loops on overdue scheduled work (looking back `NEXT_DUE_LOOKBACK_SECONDS` in due checks and clamping overdue waits to `poll_interval`), on failing control listeners, and on Advanced Alchemy notification listener due checks (checking due tasks only when a listener connection opens or reconnects).
+- Keep tasks claimed during a forced worker stop from being marked abandoned so they can finish draining.
+- Emit wakeup notifications from `SQLAlchemyBackend.fail_task` (when retrying to `pending` or `scheduled`) and `SQLAlchemyBackend.interrupt_task`.
+- Seek back to the failed message offset and pause briefly before re-reading on Kafka storage errors, seek to `offset + 1` on commit errors, skip seeks for revoked partitions, and avoid leaking an owned Kafka producer if `close()` runs while startup is in progress.
+- Drain slow `ChannelsPlugin` subscribers while unsubscribing on event stream teardown so full backlogs do not hang teardown, log shielded cleanup timeouts and errors during cancellation, and exit WebSocket relays promptly on client disconnect even when `heartbeat_interval=0`.
+- Keep nested app lifespans from releasing a task dependency provider still used by the outer lifespan, and ensure `QueuePlugin.get_service()` called before app initialization completes does not skip automatically discovered Channels.
+- Restore signal handlers in `litestar queues run-consumer` after the service context finishes closing instead of before.
+- On databases without reliable row counts, return `None` when completing an already finished task instead of reporting it as completed again.
+- Iterate `app.plugins` directly during OpenTelemetry auto-detection so `ObservabilityConfig(enable_otel=None)` detects Litestar's `OpenTelemetryPlugin` and enables SQLCommenter when appropriate.
+- Shield SSE disconnect cleanup without busy-looping the event loop under `anyio` cancel scopes, skip stray `: ping` heartbeats when `heartbeat_interval=0` with `max_stream_duration`, and verify the Channels backend before opening the HTTP 200 SSE response.
+- Reset `Worker._shutdown_drained` when tracking a newly claimed task so graceful `stop()` drains tasks claimed while an initial drain was already completing.
+- Preserve concurrent `beat()` detail updates arriving while async or threaded heartbeat flushes are in flight in `WorkerHeartbeatManager` and `SingleTaskBeatSink`.
+- Re-fetch concurrently expired records in `QueueService.enqueue_many` when the expiry sweep returns empty so stale expired records are never dispatched.
+- Merge `{"interruptions": n}` inside the Redis/Valkey Lua script during `interrupt_task`, and keep `reserve_external_dispatch` from silently expiring overdue records without emitting `task.expired`.
+- Track newly created records directly via `QueueTaskService.enqueue_with_created` and `enqueue_many_with_created` in `SQLAlchemyBackend`, and recover all running rows in `QueueTaskService.requeue_stale_running` when `stale_after <= 0`.
+- Reject boolean `max_payload_bytes` on `EventDeliveryConfig`, and narrow optional-dependency import guards to `ModuleNotFoundError` (except Cloud Tasks OIDC verification, which keeps failing closed with `401 Unauthorized` while logging the `google-auth` hint only for the built-in verifier) so incompatible installed packages are not misreported as missing.
+- Propagate idle timeout (`False`) from `Worker._wait_for_work` when `control_task` finishes the shared wait before `notification_task`, and return `None` from `Worker._consume_listener_task` on listener errors so failures do not advance idle backoff.
+- Reject terminal records (`completed`, `failed`, `cancelled`, `expired`) in `apply_fail_task` so `InMemoryQueueBackend.fail_task` and `EphemeralQueueBackend.fail_task` cannot overwrite or resurrect finished tasks, and evaluate `scheduled_at` against the explicit `now` timestamp in `apply_claim_task`, `apply_reserve_external_dispatch`, `InMemoryQueueBackend.list_pending`, and `SQLSpecQueueBackend.claim_task_with_expired`.
+- Exclude expired scheduled tasks from `InMemoryQueueBackend.time_until_next_due`.
+- Short-circuit duplicate `SqsExecutionBackend` deliveries for already-terminal tasks (recording the `"terminal"` delivery metric and deleting the receipt without starting heartbeats or emitting `task.claim_lost`), and detach the owned `aiobotocore` client context under `_client_lock` in `SqsExecutionBackend.close` before exiting it.
+- Check `task.cancelled()` before calling `task.exception()` in `_PsycopgNotificationListener.wait` and `SQLSpecQueueBackend._wait_for_event_stream` so concurrent listener cancellation returns `False` instead of raising `CancelledError`.
+
 ## 0.21.0 - 2026-12-28
 
 **Added:**
@@ -109,7 +170,7 @@ Notable changes to Litestar Queues are recorded here. Entries focus on user-visi
 - PostgreSQL advisory-lock maintenance coordination via `SQLSpecBackendConfig.maintenance_coordination="advisory_lock"` (`asyncpg`, `psycopg`, `psqlpy`), skipping `queue_maintenance` DDL across `create_schema()` and schema migrations ([#215](https://github.com/cofin/litestar-queues/issues/215)). See [SQLSpec Backend](backends/sqlspec.md).
 - Cloud Tasks overflow routing via `CloudTasksExecutionConfig.overflow_execution_backend` and `overflow_profiles`, plus Cloud Run deferred scheduling via `CloudRunExecutionConfig.deferred_scheduler="cloudtasks"` and `CloudTasksExecutionBackend.schedule_deferred_wakeup` ([#216](https://github.com/cofin/litestar-queues/issues/216)). See [Google Cloud Tasks](execution/cloud-tasks.md) and [Google Cloud Run Jobs](execution/cloud-run.md).
 - Permanent failure callbacks via `Task.on_final_failure` (`FinalFailureHandler`), dedicated-thread heartbeats via `WorkerConfig.threaded_heartbeat`, `BaseQueueBackend.open_threaded_heartbeater`, and `SQLSpecBackendConfig.heartbeat_pool_config`, resident-only recurring schedules via `ScheduleConfig.resident_only`, and at-rest payload sealing via `TaskPayloadProtector` and `QueueConfig.payload_protector` ([#217](https://github.com/cofin/litestar-queues/issues/217)). See [Failures, Retries & Cancellation](learn/failures-and-cancellation.md), [Recurring Schedules](learn/schedules.md), [Workers & Placements](learn/workers.md), and [Plugin & Service Configuration](learn/configuration.md).
-- Automatic Dishka container binding on `QueuePlugin` startup and shutdown via `DishkaTaskDependencyProvider.bind_app_state` and `unbind_app_state` so apps configured with `setup_dishka(container, app)` can pass `DishkaTaskDependencyProvider()` without manual post-init binding. See [Task Dependency Injection](learn/dependency-injection.md#dishka).
+- Automatic Dishka container binding on `QueuePlugin` startup and shutdown via `DishkaTaskDependencyProvider.bind_app_state` and `unbind_app_state` so apps configured with `setup_dishka(container, app)` can pass `DishkaTaskDependencyProvider()` without manual post-init binding. See [Task Dependency Injection](learn/dependency-injection.md).
 - `CloudTasksExecutionConfig.opt` and `QueueMaintenanceConfig.opt` accepting optional Litestar route-handler metadata merged over default `{"exclude_from_csrf": True, "exclude_from_auth": True}`. See [Google Cloud Tasks](execution/cloud-tasks.md) and [Bounded Queue Maintenance](execution/maintenance.md).
 
 ## 0.16.2 - 2026-12-08
@@ -142,7 +203,7 @@ Notable changes to Litestar Queues are recorded here. Entries focus on user-visi
 
 **Added:**
 
-- The optional `litestar-queues[dishka]` extra adds `DishkaTaskDependencyProvider`, which resolves `FromDishka` parameters in a fresh scope per attempt and excludes them from stored arguments and argument-based uniqueness. `QueueServiceProvider` exposes the running queue service and event producer to Dishka in HTTP requests and workers. See [Task Dependency Injection](learn/dependency-injection.md#dishka) and [#204](https://github.com/cofin/litestar-queues/pull/204).
+- The optional `litestar-queues[dishka]` extra adds `DishkaTaskDependencyProvider`, which resolves `FromDishka` parameters in a fresh scope per attempt and excludes them from stored arguments and argument-based uniqueness. `QueueServiceProvider` exposes the running queue service and event producer to Dishka in HTTP requests and workers. See [Task Dependency Injection](learn/dependency-injection.md) and [#204](https://github.com/cofin/litestar-queues/pull/204).
 
 ## 0.15.1 - 2026-11-28
 

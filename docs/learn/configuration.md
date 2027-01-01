@@ -73,6 +73,8 @@ queue_config = QueueConfig(
 app = Litestar(plugins=[QueuePlugin(config=queue_config)])
 ```
 
+When using `ChannelsPlugin` for live delivery or browser streams, register it before `QueuePlugin` with `arbitrary_channels_allowed=True` (see [Realtime Streams](../events/streams.md)).
+
 ## Multi-Backend Execution Routing
 
 An application can combine local workers with one or more external execution transports by passing `execution_backends` on `QueueConfig`:
@@ -122,9 +124,9 @@ config = QueueConfig(queue_backend="memory", payload_protector=FernetPayloadProt
 - **Sealed Inspection**: `QueueService.get_task()` and `QueueService.list_tasks()` return records with their sealed at-rest `kwargs`.
 - **Single Unseal on Claim**: `QueueService.claim_task()` and `QueueService.claim_tasks()` unseal `kwargs` once when a record is claimed for execution, and `Worker` preserves those unsealed `kwargs` across `assign_worker()`.
 
-## Automatic Dishka Container Binding
+## Binding Application State to Task Dependency Providers
 
-When `QueueConfig(task_dependency_provider=DishkaTaskDependencyProvider())` is passed to `QueuePlugin` without an explicitly bound container, `QueuePlugin` automatically borrows `app.state.dishka_container` during startup via `bind_app_state(app.state)` and releases it on shutdown via `unbind_app_state()`. Applications calling `setup_dishka(container, app)` do not need manual post-init container binding. See [Task Dependency Injection](dependency-injection.md#dishka) for scope and lifecycle details.
+When `QueueConfig.task_dependency_provider` defines `bind_app_state(state)` and `unbind_app_state()`, `QueuePlugin` calls `bind_app_state(app.state)` during startup and `unbind_app_state()` on shutdown. This lets a custom provider borrow an application-owned dependency container from `app.state` without manual post-init wiring. See [Task Dependency Injection](dependency-injection.md#connecting-an-external-di-container) for an example shim and lifecycle details.
 
 ## Route Handler Metadata (`opt`)
 

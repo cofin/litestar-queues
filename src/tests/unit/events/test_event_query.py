@@ -88,6 +88,7 @@ def test_total_counts_matches_before_the_limit_is_applied() -> "None":
     assert [r.sequence for r in page.items] == [0, 1]
     assert page.total == 5
     assert isinstance(page, OffsetPagination)
+    assert OffsetPagination.__module__ == "litestar_queues.events._typing"
 
 
 def test_level_ranks_are_total_and_never_drop_unknown_levels() -> "None":

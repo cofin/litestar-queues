@@ -9,6 +9,7 @@ from pathlib import Path
 from sqlspec.utils.text import quote_identifier, split_qualified_identifier
 
 from litestar_queues.exceptions import QueueConfigurationError
+from litestar_queues.namespace import _is_unquoted_identifier_part
 
 __all__ = (
     "DEFAULT_COLUMN_MAP",
@@ -43,63 +44,65 @@ DEFAULT_COLUMN_MAP = {
     "result_json": "result",
     "metadata_json": "metadata",
 }
-_CANONICAL_COLUMNS = frozenset({
-    "id",
-    "task_name",
-    "args_json",
-    "kwargs_json",
-    "queue",
-    "execution_backend",
-    "execution_profile",
-    "execution_ref",
-    "worker_id",
-    "status",
-    "priority",
-    "max_retries",
-    "retry_count",
-    "scheduled_at",
-    "expires_at",
-    "created_at",
-    "queued_at",
-    "started_at",
-    "completed_at",
-    "heartbeat_at",
-    "dispatch_checked_at",
-    "result_json",
-    "error",
-    "task_key",
-    "metadata_json",
-})
+_TASK_COLUMN_SPECS: "tuple[tuple[str, str, bool, bool, bool], ...]" = (
+    ("id", "id", True, True, False),
+    ("task_name", "indexed_text", True, False, False),
+    ("args_json", "payload_json", True, False, False),
+    ("kwargs_json", "payload_json", True, False, False),
+    ("queue", "indexed_text", True, False, False),
+    ("execution_backend", "indexed_text", True, False, False),
+    ("execution_profile", "indexed_text", False, False, False),
+    ("execution_ref", "indexed_text", False, False, False),
+    ("worker_id", "indexed_text", False, False, False),
+    ("status", "indexed_text", True, False, False),
+    ("priority", "integer", True, False, False),
+    ("max_retries", "integer", True, False, False),
+    ("retry_count", "integer", True, False, False),
+    ("scheduled_at", "timestamp", False, False, False),
+    ("expires_at", "timestamp", False, False, False),
+    ("created_at", "timestamp", True, False, False),
+    ("queued_at", "timestamp", True, False, False),
+    ("started_at", "timestamp", False, False, False),
+    ("completed_at", "timestamp", False, False, False),
+    ("heartbeat_at", "timestamp", False, False, False),
+    ("dispatch_checked_at", "dispatch_checked", False, False, False),
+    ("result_json", "result_json", True, False, False),
+    ("error", "error", False, False, False),
+    ("task_key", "indexed_text", False, False, True),
+    ("metadata_json", "metadata_json", True, False, False),
+)
+_CANONICAL_COLUMNS = frozenset(name for name, *_ in _TASK_COLUMN_SPECS)
 _JSON_COLUMNS = frozenset({"args_json", "kwargs_json", "result_json", "metadata_json"})
 _MAX_IDENTIFIER_LENGTH = 63
 
-EVENT_HISTORY_COLUMNS = (
-    "event_id",
-    "event_type",
-    "task_id",
-    "task_name",
-    "queue",
-    "worker_id",
-    "execution_backend",
-    "execution_profile",
-    "actor_type",
-    "actor_id",
-    "stage",
-    "level",
-    "message",
-    "detail",
-    "progress_current",
-    "progress_total",
-    "progress_percent",
-    "duration_ms",
-    "sequence",
-    "occurred_at",
-    "created_at",
-    "scope",
-    "scope_key",
-    "actor",
-    "entity",
+_EVENT_COLUMN_SPECS: "tuple[tuple[str, str, bool, bool], ...]" = (
+    ("event_id", "id", True, True),
+    ("event_type", "indexed_text", True, False),
+    ("task_id", "id", False, False),
+    ("task_name", "indexed_text", False, False),
+    ("queue", "indexed_text", False, False),
+    ("worker_id", "indexed_text", False, False),
+    ("execution_backend", "indexed_text", False, False),
+    ("execution_profile", "indexed_text", False, False),
+    ("actor_type", "indexed_text", False, False),
+    ("actor_id", "indexed_text", False, False),
+    ("stage", "indexed_text", False, False),
+    ("level", "indexed_text", False, False),
+    ("message", "text", False, False),
+    ("detail", "json", True, False),
+    ("progress_current", "float", False, False),
+    ("progress_total", "float", False, False),
+    ("progress_percent", "float", False, False),
+    ("duration_ms", "float", False, False),
+    ("sequence", "integer", False, False),
+    ("occurred_at", "timestamp", True, False),
+    ("created_at", "timestamp", True, False),
+    ("scope", "indexed_text", False, False),
+    ("scope_key", "indexed_text", False, False),
+    ("actor", "indexed_text", False, False),
+    ("entity", "indexed_text", False, False),
 )
+EVENT_HISTORY_COLUMNS: "tuple[str, ...]" = tuple(name for name, *_ in _EVENT_COLUMN_SPECS)
 """Physical columns the package owns on the SQLSpec event-history table."""
 
 
@@ -245,6 +248,19 @@ def validate_queue_sqlspec_config(sqlspec_config: "object", *, parameter_name: "
         raise QueueConfigurationError(msg)
 
 
+def _derived_table_name_for(table_name: "str", suffix: "str", *, default_override: "str | None" = None) -> "str":
+    validated = validate_table_name(table_name)
+    parts = validated.rsplit(".", maxsplit=1)
+    if len(parts) == 1:
+        if default_override is not None and validated == DEFAULT_TABLE_NAME:
+            return default_override
+        return validate_table_name(_bounded_table_part(validated, suffix))
+    schema, table = parts
+    if default_override is not None and table == DEFAULT_TABLE_NAME:
+        return validate_table_name(f"{schema}.{default_override}")
+    return validate_table_name(f"{schema}.{_bounded_table_part(table, suffix)}")
+
+
 def event_history_table_name_for(table_name: "str") -> "str":
     """Return the default event-history table for a queue table name.
 
@@ -252,12 +268,7 @@ def event_history_table_name_for(table_name: "str") -> "str":
     ``DEFAULT_EVENT_HISTORY_TABLE_SUFFIX`` to the table part. Long derived
     names use the same deterministic shortening as maintenance tables.
     """
-    validated = validate_table_name(table_name)
-    parts = validated.rsplit(".", maxsplit=1)
-    if len(parts) == 1:
-        return validate_table_name(_bounded_table_part(validated, DEFAULT_EVENT_HISTORY_TABLE_SUFFIX))
-    schema, table = parts
-    return validate_table_name(f"{schema}.{_bounded_table_part(table, DEFAULT_EVENT_HISTORY_TABLE_SUFFIX)}")
+    return _derived_table_name_for(table_name, DEFAULT_EVENT_HISTORY_TABLE_SUFFIX)
 
 
 def _bounded_table_part(table: "str", suffix: "str") -> "str":
@@ -278,16 +289,7 @@ def maintenance_table_name_for(table_name: "str") -> "str":
     deterministically shortened (truncated table part plus a stable hash) so the
     packaged migration and the runtime backend agree on one name.
     """
-    validated = validate_table_name(table_name)
-    parts = validated.rsplit(".", maxsplit=1)
-    if len(parts) == 1:
-        if validated == DEFAULT_TABLE_NAME:
-            return "queue_maintenance"
-        return validate_table_name(_bounded_table_part(validated, DEFAULT_MAINTENANCE_TABLE_SUFFIX))
-    schema, table = parts
-    if table == DEFAULT_TABLE_NAME:
-        return validate_table_name(f"{schema}.queue_maintenance")
-    return validate_table_name(f"{schema}.{_bounded_table_part(table, DEFAULT_MAINTENANCE_TABLE_SUFFIX)}")
+    return _derived_table_name_for(table_name, DEFAULT_MAINTENANCE_TABLE_SUFFIX, default_override="queue_maintenance")
 
 
 def task_reservation_table_name_for(table_name: "str") -> "str":
@@ -297,24 +299,9 @@ def task_reservation_table_name_for(table_name: "str") -> "str":
     ``DEFAULT_TASK_RESERVATION_TABLE_SUFFIX`` to the table part. Long derived
     names use the same portable deterministic shortening as maintenance tables.
     """
-    validated = validate_table_name(table_name)
-    parts = validated.rsplit(".", maxsplit=1)
-    if len(parts) == 1:
-        return validate_table_name(_bounded_table_part(validated, DEFAULT_TASK_RESERVATION_TABLE_SUFFIX))
-    schema, table = parts
-    return validate_table_name(f"{schema}.{_bounded_table_part(table, DEFAULT_TASK_RESERVATION_TABLE_SUFFIX)}")
+    return _derived_table_name_for(table_name, DEFAULT_TASK_RESERVATION_TABLE_SUFFIX)
 
 
 def migration_directory() -> "Path":
     """Return the packaged SQLSpec queue extension migration directory."""
     return Path(str(files("litestar_queues.backends.sqlspec").joinpath("migrations")))
-
-
-def _is_unquoted_identifier_part(identifier: "str") -> "bool":
-    """Return whether a SQLSpec-split identifier part is safe unquoted text."""
-    return (
-        identifier.isascii()
-        and bool(identifier)
-        and (identifier[0].isalpha() or identifier[0] == "_")
-        and all(character.isalnum() or character == "_" for character in identifier)
-    )

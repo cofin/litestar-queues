@@ -5,19 +5,21 @@ import contextlib
 import os
 import threading
 from enum import IntEnum, StrEnum
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Protocol, TypeVar
 
 from litestar_queues.task import get_default_service, load_task_modules, set_default_service
 from litestar_queues.worker import Worker
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
     from typing import NoReturn
 
     from litestar_queues.config import QueueConfig, WorkerConfig
     from litestar_queues.service import QueueService
 
 __all__ = ("ShutdownWatchdog",)
+
+_StageT = TypeVar("_StageT")
 
 
 class ShutdownWatchdog:
@@ -127,16 +129,22 @@ class _TaskLoader(Protocol):
     def __call__(self, modules: "tuple[str, ...]", /) -> "int": ...
 
 
-def _create_worker(service: "QueueService", config: "WorkerConfig") -> "_WorkerLike":
-    return Worker(service, config)
-
-
-def _load_tasks(modules: "tuple[str, ...]") -> "int":
-    return load_task_modules(modules)
-
-
 def _raise_stage_error(stage: "_WorkerStage", cause: "Exception") -> "NoReturn":
     raise _WorkerStageError(stage, cause) from cause
+
+
+def _run_stage(stage: "_WorkerStage", fn: "Callable[[], _StageT]") -> "_StageT":
+    try:
+        return fn()
+    except Exception as exc:  # noqa: BLE001 - startup failures are sanitized at this boundary.
+        _raise_stage_error(stage, exc)
+
+
+async def _run_stage_async(stage: "_WorkerStage", awaitable: "Awaitable[_StageT]") -> "_StageT":
+    try:
+        return await awaitable
+    except Exception as exc:  # noqa: BLE001 - startup failures are sanitized at this boundary.
+        _raise_stage_error(stage, exc)
 
 
 async def _cancel_tasks(*tasks: "asyncio.Task[object] | None") -> "None":
@@ -229,8 +237,10 @@ async def _gracefully_stop_worker(
             await _cancel_tasks(graceful_task)
             return await _force_worker(worker, worker_task)
         if graceful_task not in done:
-            done, _ = await asyncio.wait((graceful_task, force_wait_task), return_when=asyncio.FIRST_COMPLETED)
-            if force_wait_task in done:
+            remaining_done, _ = await asyncio.wait(
+                (graceful_task, force_wait_task), return_when=asyncio.FIRST_COMPLETED
+            )
+            if force_wait_task in remaining_done:
                 await _cancel_tasks(graceful_task)
                 return await _force_worker(worker, worker_task)
         try:
@@ -311,34 +321,6 @@ async def _start_and_run_worker(
             await asyncio.gather(worker_task, return_exceptions=True)
 
 
-def _load_worker_tasks(config: "QueueConfig", task_loader: "_TaskLoader") -> "None":
-    try:
-        task_loader(tuple(config.task_modules))
-    except Exception as exc:  # noqa: BLE001 - startup failures are sanitized at this boundary.
-        _raise_stage_error(_WorkerStage.LOAD_TASKS, exc)
-
-
-async def _open_worker_service(service: "QueueService") -> "None":
-    try:
-        await service.open()
-    except Exception as exc:  # noqa: BLE001 - startup failures are sanitized at this boundary.
-        _raise_stage_error(_WorkerStage.OPEN_SERVICE, exc)
-
-
-async def _initialize_worker_schedules(service: "QueueService") -> "None":
-    try:
-        await service.initialize_schedules()
-    except Exception as exc:  # noqa: BLE001 - startup failures are sanitized at this boundary.
-        _raise_stage_error(_WorkerStage.INITIALIZE_SCHEDULES, exc)
-
-
-def _build_worker(service: "QueueService", config: "QueueConfig", worker_factory: "_WorkerFactory") -> "_WorkerLike":
-    try:
-        return worker_factory(service, config.worker)
-    except Exception as exc:  # noqa: BLE001 - worker construction is part of startup.
-        _raise_stage_error(_WorkerStage.START_WORKER, exc)
-
-
 async def run_worker(
     service: "QueueService",
     config: "QueueConfig",
@@ -346,8 +328,8 @@ async def run_worker(
     graceful_stop: "asyncio.Event",
     force_stop: "asyncio.Event",
     ready: "Callable[[], None] | None" = None,
-    _worker_factory: "_WorkerFactory" = _create_worker,
-    _task_loader: "_TaskLoader" = _load_tasks,
+    _worker_factory: "_WorkerFactory" = Worker,
+    _task_loader: "_TaskLoader" = load_task_modules,
 ) -> "WorkerRunResult":
     """Run one worker and own its startup, stop, and service lifecycle."""
     service_opened = False
@@ -355,13 +337,13 @@ async def run_worker(
     result: "WorkerRunResult | None" = None
     primary_error: "BaseException | None" = None
     try:
-        _load_worker_tasks(config, _task_loader)
-        await _open_worker_service(service)
+        _run_stage(_WorkerStage.LOAD_TASKS, lambda: _task_loader(tuple(config.task_modules)))
+        await _run_stage_async(_WorkerStage.OPEN_SERVICE, service.open())
         service_opened = True
         set_default_service(service)
         if config.initialize_schedules:
-            await _initialize_worker_schedules(service)
-        worker = _build_worker(service, config, _worker_factory)
+            await _run_stage_async(_WorkerStage.INITIALIZE_SCHEDULES, service.initialize_schedules())
+        worker = _run_stage(_WorkerStage.START_WORKER, lambda: _worker_factory(service, config.worker))
         result = await _start_and_run_worker(worker, graceful_stop=graceful_stop, force_stop=force_stop, ready=ready)
     except BaseException as exc:  # noqa: BLE001 - cleanup must run without masking this primary failure.
         primary_error = exc

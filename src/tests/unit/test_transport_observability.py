@@ -3,9 +3,12 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from litestar_queues import QueueConfig, QueueService, TaskRequest, Worker, WorkerConfig
+from litestar_queues import QueueConfig, QueueService, TaskRequest, Worker, WorkerConfig, task
 from litestar_queues.backends import InMemoryQueueBackend
 from litestar_queues.events import EventBufferConfig, QueueEvent, QueueEventPublisher
+from litestar_queues.exceptions import QueueDispatchError
+from litestar_queues.execution.kafka import KafkaExecutionBackend, KafkaExecutionConfig
+from litestar_queues.execution.rabbitmq import RabbitMQExecutionBackend, RabbitMQExecutionConfig
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -21,20 +24,26 @@ class _RecordingRuntime:
         self.counters: "list[tuple[str, int, dict[str, str]]]" = []
         self.durations: "list[tuple[str, float, dict[str, str]]]" = []
         self.histograms: "list[tuple[str, float, str, dict[str, str]]]" = []
+        self.spans: "list[tuple[str, str, dict[str, object]]]" = []
+        self.ended_spans: "list[object]" = []
+        self.span_errors: "list[tuple[object, str]]" = []
 
     def start_span(
         self, name: "str", *, kind: "str", attributes: "Mapping[str, object]", parent: "object | None" = None
-    ) -> "None":
-        del name, kind, attributes, parent
+    ) -> "object":
+        del parent
+        token = (name, kind, dict(attributes))
+        self.spans.append(token)
+        return token
 
     def end_span(self, span: "Any | None") -> "None":
-        del span
+        self.ended_spans.append(span)
 
     def record_exception(self, span: "Any | None", exc: "BaseException") -> "None":
         del span, exc
 
     def set_status_error(self, span: "Any | None", description: "str") -> "None":
-        del span, description
+        self.span_errors.append((span, description))
 
     def set_attribute(self, span: "Any | None", key: "str", value: "object") -> "None":
         del span, key, value
@@ -237,3 +246,114 @@ async def test_event_buffer_records_failed_flush_once() -> "None":
         ("litestar_queues.event.flush.size", 1, "events", {"queue.transport": "custom", "queue.outcome": "failed"})
     ]
     assert len([sample for sample in runtime.durations if sample[0] == "litestar_queues.event.flush.duration"]) == 1
+
+
+@pytest.mark.parametrize("transport", ["kafka", "rabbitmq"])
+async def test_kafka_and_rabbitmq_dispatch_emit_spans_and_outcome_counters(transport: "str") -> "None":
+    if transport == "rabbitmq":
+        pytest.importorskip("aio_pika")
+
+    @task(f"tasks.dispatch_telemetry.{transport}")
+    async def sample_task() -> "None":
+        return None
+
+    class _KafkaProducer:
+        def __init__(self) -> "None":
+            self.fail = False
+
+        async def start(self) -> "None":
+            return None
+
+        async def stop(self) -> "None":
+            return None
+
+        async def send_and_wait(self, *_args: "Any", **_kwargs: "Any") -> "object":
+            if self.fail:
+                msg = "broker unavailable"
+                raise RuntimeError(msg)
+            return object()
+
+    class _RabbitExchange:
+        def __init__(self) -> "None":
+            self.fail = False
+
+        async def publish(self, *_args: "Any", **_kwargs: "Any") -> "bool":
+            if self.fail:
+                msg = "broker unavailable"
+                raise RuntimeError(msg)
+            return True
+
+    class _RabbitChannel:
+        def __init__(self, exchange: "_RabbitExchange") -> "None":
+            self.default_exchange = exchange
+
+        async def declare_queue(self, *_args: "Any", **_kwargs: "Any") -> "object":
+            return object()
+
+    class _RabbitConnection:
+        def __init__(self, exchange: "_RabbitExchange") -> "None":
+            self.server_properties = {"version": "4.3.0"}
+            self._channel = _RabbitChannel(exchange)
+
+        async def channel(self, **_kwargs: "Any") -> "_RabbitChannel":
+            return self._channel
+
+        async def close(self) -> "None":
+            return None
+
+    runtime = _RecordingRuntime()
+    queue_backend = InMemoryQueueBackend()
+    if transport == "kafka":
+        producer = _KafkaProducer()
+        exec_cfg: "Any" = KafkaExecutionConfig(bootstrap_servers="localhost:9092", topic="tasks")
+        config = QueueConfig(
+            queue_backend="memory", execution_backend=exec_cfg, worker=WorkerConfig(placement="external")
+        )
+        exec_backend: "Any" = KafkaExecutionBackend(config, execution_config=exec_cfg, producer=producer)
+        fail_switch: "Any" = producer
+    else:
+        exchange = _RabbitExchange()
+        exec_cfg = RabbitMQExecutionConfig(amqp_url="amqp://guest:guest@localhost/", queue_name="tasks")
+        config = QueueConfig(
+            queue_backend="memory", execution_backend=exec_cfg, worker=WorkerConfig(placement="external")
+        )
+        exec_backend = RabbitMQExecutionBackend(
+            config, execution_config=exec_cfg, connection=_RabbitConnection(exchange)
+        )
+        fail_switch = exchange
+
+    async with QueueService(
+        config, queue_backend=queue_backend, execution_backend=exec_backend, observability_runtime=runtime
+    ) as service:
+        dispatched_handle = await service.enqueue(sample_task.using(execution_backend=transport))
+        dispatched_record = await queue_backend.get_task(dispatched_handle.id)
+        assert dispatched_record is not None
+        assert await exec_backend.dispatch(service, dispatched_record) is not None
+
+        skipped_handle = await service.enqueue(sample_task.using(execution_backend=transport))
+        await service.cancel_task(skipped_handle.id)
+        skipped_record = await queue_backend.get_task(skipped_handle.id)
+        assert skipped_record is not None
+        assert await exec_backend.dispatch(service, skipped_record) is None
+
+        fail_switch.fail = True
+        failed_handle = await service.enqueue(sample_task.using(execution_backend=transport))
+        failed_record = await queue_backend.get_task(failed_handle.id)
+        assert failed_record is not None
+        with pytest.raises(QueueDispatchError):
+            await exec_backend.dispatch(service, failed_record)
+
+    dispatch_spans = [span for span in runtime.spans if span[0] == "litestar_queues.dispatch"]
+    ended_dispatch_spans = [
+        span for span in runtime.ended_spans if isinstance(span, tuple) and span[0] == "litestar_queues.dispatch"
+    ]
+    assert len(dispatch_spans) == 3
+    assert len(ended_dispatch_spans) == 3
+    assert all(span[1] == "producer" for span in dispatch_spans)
+    assert len(runtime.span_errors) == 1
+    statuses = [
+        attrs["queue.execution.status"]
+        for name, _value, attrs in runtime.counters
+        if name == "litestar_queues.execution.dispatch" and attrs.get("queue.execution.backend") == transport
+    ]
+    assert statuses == ["dispatched", "skipped", "error"]

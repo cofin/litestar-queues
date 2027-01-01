@@ -13,10 +13,9 @@ from litestar_queues.backends.redis._codec import encode_json as _encode_json
 from litestar_queues.backends.redis._codec import eval_script_pipeline as _eval_script_pipeline
 from litestar_queues.backends.redis._codec import execute_pipeline as _execute_pipeline
 from litestar_queues.backends.redis._codec import serialize_datetime as _serialize_datetime
-from litestar_queues.events._history_buffer import _HistoryBuffer
+from litestar_queues.events._history_buffer import _BufferedEventLogMixin, _HistoryBuffer
 from litestar_queues.events._log_records import (
     event_entity_key,
-    event_log_record_from_event,
     event_log_record_sort_key,
     optional_float,
     optional_int,
@@ -36,12 +35,12 @@ from litestar_queues.exceptions import QueueConfigurationError
 from litestar_queues.models import _ensure_utc_datetime
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping, Sequence
+    from collections.abc import Mapping, Sequence
     from datetime import datetime
 
     from litestar_queues.backends._protocol import ClientLike
     from litestar_queues.backends.redis.backend import RedisQueueBackend
-    from litestar_queues.events import EventHistoryConfig, QueueEvent, QueueEventStageSummary
+    from litestar_queues.events import EventHistoryConfig, EventHistoryExtraColumn, QueueEventStageSummary
     from litestar_queues.events.query import QueueEventQuery
     from litestar_queues.events.typing import OffsetPagination
 
@@ -56,7 +55,7 @@ return redis.call('HGETALL', KEYS[1])
 """
 
 
-class RedisQueueEventLog:
+class RedisQueueEventLog(_BufferedEventLogMixin):
     """Buffered Redis-protocol event-history writer and query interface."""
 
     __slots__ = ("_backend", "_buffer", "_config")
@@ -66,27 +65,17 @@ class RedisQueueEventLog:
         self._config = config
         self._buffer = _HistoryBuffer(config, self._write_history_batch)
 
-    async def publish_event(self, event: "QueueEvent") -> "None":
-        """Accept an immutable event for bounded, timed persistence."""
-        await self._buffer.enqueue(event_log_record_from_event(event, extra_columns=self._config.extra_columns))
+    def _history_extra_columns(self) -> "Sequence[EventHistoryExtraColumn]":
+        return self._config.extra_columns
 
-    async def publish_event_after_commit(
-        self, event: "QueueEvent", *, release: "Callable[[], Awaitable[None]]", barrier: "bool" = False
-    ) -> "None":
-        """Release live publication after the hash and all indexes are acknowledged."""
-        await self._buffer.enqueue(
-            event_log_record_from_event(event, extra_columns=self._config.extra_columns),
-            release=release,
-            barrier=barrier,
-        )
-
-    async def flush_events(self) -> "None":
-        """Attempt accepted history and its ordered live releases."""
-        await self._buffer.flush()
-
-    async def aclose(self) -> "None":
-        """Stop admission and drain history before its client closes."""
-        await self._buffer.stop()
+    async def _query_matching_records(self, query: "QueueEventQuery | None") -> "list[QueueEventLogRecord]":
+        await self.flush_events()
+        client = await self._backend._get_client()
+        index_key = self._select_index_key(query)
+        event_ids = await client.zrangebyscore(index_key, "-inf", "+inf")
+        return [
+            record for record in await self._records_from_ids(client, event_ids) if match_event_record(record, query)
+        ]
 
     async def query_events(
         self, query: "QueueEventQuery | None" = None, *, extra: "Mapping[str, str] | None" = None
@@ -97,13 +86,7 @@ class RedisQueueEventLog:
             The matching page.
         """
         resolved_extra = validate_event_extra_filter(extra, self._config.extra_columns)
-        await self.flush_events()
-        client = await self._backend._get_client()
-        index_key = self._select_index_key(query)
-        event_ids = await client.zrangebyscore(index_key, "-inf", "+inf")
-        records = [
-            record for record in await self._records_from_ids(client, event_ids) if match_event_record(record, query)
-        ]
+        records = await self._query_matching_records(query)
         if resolved_extra:
             records = [record for record in records if event_extra_filter_matches(record, resolved_extra)]
         ordered = sort_event_records(records, order="asc" if query is None else query.order)
@@ -112,14 +95,7 @@ class RedisQueueEventLog:
     async def summarize_stages(self, query: "QueueEventQuery | None" = None) -> "list[QueueEventStageSummary]":
         """Return per-stage event history aggregates."""
         require_unpaginated_query(query)
-        await self.flush_events()
-        client = await self._backend._get_client()
-        index_key = self._select_index_key(query)
-        event_ids = await client.zrangebyscore(index_key, "-inf", "+inf")
-        records = [
-            record for record in await self._records_from_ids(client, event_ids) if match_event_record(record, query)
-        ]
-        return summarize_event_records(records)
+        return summarize_event_records(await self._query_matching_records(query))
 
     async def cleanup_events(
         self,
@@ -138,11 +114,12 @@ class RedisQueueEventLog:
             return 0
         if exclude and any(not ex.filters() for ex in exclude):
             return 0
+        before_utc = _ensure_utc_datetime(before)
         await self.flush_events()
         client = await self._backend._get_client()
         index_key = self._select_index_key(match)
         filtered, orphans = await self._collect_cleanup_candidates(
-            client, index_key=index_key, before=before, match=match, exclude=exclude, limit=limit
+            client, index_key=index_key, before=before_utc, match=match, exclude=exclude, limit=limit
         )
         filtered.sort(key=lambda item: event_log_record_sort_key(item[0]))
         if limit is not None:

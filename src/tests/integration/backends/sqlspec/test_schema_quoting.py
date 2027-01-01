@@ -140,9 +140,7 @@ async def test_postgres_schema_qualified_reconcile_repair_and_downgrade(request:
         },
         migration_config={"version_table_name": version_table},
     )
-    configure_queue_migration_extension(
-        config, queue_table_name=qualified_queue, event_history_enabled=True, migration_mode="reconcile"
-    )
+    configure_queue_migration_extension(config, queue_table_name=qualified_queue, event_history_enabled=True)
     store = create_queue_store(config, table_name=qualified_queue)
     pending_index = store._index_name("pending")
     expected_tables = {

@@ -44,6 +44,8 @@ backend_config = SQLAlchemyBackendConfig(
 
 These notifications cover worker wakeups only (`postgres-listen-notify`); `TaskResult.wait()` and running-task cancellation continue to poll. If `sqlalchemy_config.connection_string` is omitted, `SQLAlchemyBackend` derives the listener URL from `sqlalchemy_config.engine_instance.url`. Before opening the dedicated listener connection, it strips SQLAlchemy-only `connect_args` such as `async_creator_fn`, `prepared_statement_cache_size`, and `prepared_statement_name_func` (plus `dsn` on `asyncpg` and `conninfo` on `psycopg`).
 
+Due rows are checked only when the listener opens or reconnects. Tasks written outside `QueueService` or `SQLAlchemyBackend` (for example through the service class in your own transaction) send no wakeup and are picked up by polling within `poll_backoff_max`.
+
 Non-PostgreSQL SQLAlchemy drivers automatically fall back to adaptive interval polling.
 
 ## Isolating Heartbeats with heartbeat_session_maker
@@ -68,6 +70,11 @@ backend_config = SQLAlchemyBackendConfig(
 ```
 
 ## Schema Indexes for Custom Alembic Migrations
+
+This package ships no Alembic migrations. Generate and apply migrations with Alembic after importing either `litestar_queues.backends.advanced_alchemy.models` or your custom mixin-based models so autogenerate detects all four tables:
+
+- In a Litestar app: `litestar database make-migrations -m "Add queue tables"`, then `litestar database upgrade`.
+- Standalone: `alchemy --config <path.to.config> make-migrations`, then `alchemy --config <path.to.config> upgrade`.
 
 When generating Alembic migrations for custom models composed with the Advanced Alchemy mixins, ensure your migration includes:
 

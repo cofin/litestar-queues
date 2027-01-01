@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from litestar_queues.events.chunking import estimate_event_payload_bytes, split_event_batch_by_size
 from litestar_queues.events.sinks import _select_lifecycle_error
-from litestar_queues.exceptions import QueueConfigurationError
+from litestar_queues.exceptions import MissingDependencyError, QueueConfigurationError
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -115,7 +115,13 @@ class SQLSpecQueueEventSink:
 
     def _get_or_create_sqlspec(self) -> "Any":
         if self._sqlspec is None:
-            from sqlspec import SQLSpec
+            try:
+                from sqlspec import SQLSpec
+            except ModuleNotFoundError as exc:
+                if (exc.name or "").split(".", 1)[0] == "sqlspec":
+                    package = "sqlspec"
+                    raise MissingDependencyError(package, package) from exc
+                raise
 
             self._sqlspec = SQLSpec()
         return self._sqlspec
@@ -159,7 +165,11 @@ def _default_event_config() -> "Any":
     Returns:
         A new ``AiosqliteConfig``.
     """
-    from sqlspec.adapters.aiosqlite import AiosqliteConfig
+    try:
+        from sqlspec.adapters.aiosqlite import AiosqliteConfig
+    except ModuleNotFoundError as exc:
+        package = exc.name or "aiosqlite"
+        raise MissingDependencyError(package) from exc
 
     return AiosqliteConfig()
 

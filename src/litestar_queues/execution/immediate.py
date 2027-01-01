@@ -1,8 +1,11 @@
 """Immediate inline execution backend for synchronous testing and development."""
 
+import os
 from typing import TYPE_CHECKING
 
+from litestar_queues.events import bind_beat_sink
 from litestar_queues.execution.base import BaseExecutionBackend
+from litestar_queues.worker.heartbeat import WorkerHeartbeatManager
 
 if TYPE_CHECKING:
     from litestar_queues.models import QueuedTaskRecord
@@ -24,4 +27,21 @@ class ImmediateExecutionBackend(BaseExecutionBackend):
         Returns:
             The updated queue record.
         """
-        return await service.execute_record(record, worker_id=worker_id)
+        worker_config = service.config.worker
+        effective_worker_id = worker_id or worker_config.id or f"worker-{os.getpid()}"
+        heartbeat_manager = WorkerHeartbeatManager(
+            service,
+            interval=worker_config.heartbeat_interval,
+            miss_threshold=worker_config.heartbeat_miss_threshold,
+            worker_id=effective_worker_id,
+            jitter_fraction=worker_config.heartbeat_jitter_fraction,
+            threaded=False,
+        )
+        try:
+            await heartbeat_manager.start()
+            heartbeat_manager.register(record.id, expected_retry_count=record.retry_count)
+            with bind_beat_sink(heartbeat_manager):
+                return await service.execute_record(record, worker_id=worker_id)
+        finally:
+            heartbeat_manager.unregister(record.id)
+            await heartbeat_manager.aclose()

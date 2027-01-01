@@ -625,12 +625,19 @@ async def test_prometheus_auto_enables_with_litestar_prometheus_middleware() -> 
     pytest.importorskip("prometheus_client")
 
     from litestar import Litestar
-    from litestar.plugins.prometheus import PrometheusConfig
+    from litestar.middleware import ASGIMiddleware
+    from litestar.plugins.prometheus import PrometheusConfig, PrometheusMiddleware
 
     from litestar_queues.observability import ObservabilityConfig
 
     config = ObservabilityConfig()
-    wired = Litestar(route_handlers=[], middleware=[PrometheusConfig().middleware])
+    prometheus_middleware_cls: Any = PrometheusMiddleware
+    prometheus_middleware: Any = (
+        prometheus_middleware_cls()
+        if issubclass(PrometheusMiddleware, ASGIMiddleware)
+        else PrometheusConfig().middleware
+    )
+    wired = Litestar(route_handlers=[], middleware=[prometheus_middleware])
     bare = Litestar(route_handlers=[])
 
     assert config.should_enable_prometheus(wired) is True
@@ -656,6 +663,29 @@ async def test_prometheus_auto_enables_with_bare_asgi_prometheus_middleware() ->
     wired = Litestar(route_handlers=[], middleware=[PrometheusMiddleware()])
 
     assert config.should_enable_prometheus(wired) is True
+
+
+async def test_otel_auto_enables_with_litestar_opentelemetry_plugin() -> "None":
+    """A Litestar app registering OpenTelemetryPlugin enables queue OTel auto-detection."""
+    pytest.importorskip("opentelemetry")
+
+    from litestar import Litestar
+    from litestar.plugins import InitPlugin
+
+    from litestar_queues.observability import ObservabilityConfig
+
+    class OpenTelemetryPlugin(InitPlugin):
+        def middleware(self, app: "Any") -> "Any":
+            return app
+
+    config = ObservabilityConfig()
+    wired = Litestar(route_handlers=[], plugins=[OpenTelemetryPlugin()])
+    bare = Litestar(route_handlers=[])
+
+    assert config.should_enable_otel(wired) is True
+    assert config.should_enable_otel(bare) is False
+    assert config.should_enable_otel() is False
+    assert ObservabilityConfig(enable_otel=False).should_enable_otel(wired) is False
 
 
 async def test_runtimes_sharing_a_registry_reuse_collectors() -> "None":

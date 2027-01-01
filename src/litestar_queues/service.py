@@ -9,7 +9,7 @@ import time
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from inspect import Parameter, isawaitable
@@ -159,6 +159,27 @@ async def _raise_forever_identity_collision(backend: "BaseQueueBackend", key: "s
         "reservation was released. Do not reuse a deduplication key across uniqueness policies."
     )
     raise QueueConfigurationError(msg)
+
+
+@dataclass(frozen=True, slots=True)
+class _EnqueueOptions:
+    scheduled_at: "datetime | None" = None
+    run_after: "float | timedelta | None" = None
+    expires_in: "float | timedelta | None" = None
+    expires_at: "datetime | None" = None
+    key: "str | None" = None
+    queue: "str | None" = None
+    priority: "int | None" = None
+    retries: "int | None" = None
+    retry_backoff: "float | RetryBackoff | None" = None
+    timeout: "float | None" = None
+    execution_backend: "str | None" = None
+    execution_profile: "str | None" = None
+    description: "str | None" = None
+    log_level: "str | None" = None
+    log_success: "bool | None" = None
+    requeue_on_stale: "bool | None" = None
+    metadata: "dict[str, Any] | None" = None
 
 
 class QueueService:
@@ -535,49 +556,13 @@ class QueueService:
         *,
         args: "tuple[Any, ...]" = (),
         kwargs: "dict[str, Any] | None" = None,
-        scheduled_at: "datetime | None" = None,
-        run_after: "float | timedelta | None" = None,
-        expires_in: "float | timedelta | None" = None,
-        expires_at: "datetime | None" = None,
-        key: "str | None" = None,
-        queue: "str | None" = None,
-        priority: "int | None" = None,
-        retries: "int | None" = None,
-        retry_backoff: "float | RetryBackoff | None" = None,
-        timeout: "float | None" = None,
-        execution_backend: "str | None" = None,
-        execution_profile: "str | None" = None,
-        description: "str | None" = None,
-        log_level: "str | None" = None,
-        log_success: "bool | None" = None,
-        requeue_on_stale: "bool | None" = None,
-        metadata: "dict[str, Any] | None" = None,
+        **option_kwargs: "Any",
     ) -> "TaskResult":
         """Internal enqueue shared by ``QueueService.enqueue`` and ``Task.enqueue``."""
+        options = _EnqueueOptions(**option_kwargs)
         task_obj = self.resolve_task(task)
         call_kwargs = dict(kwargs) if kwargs is not None else {}
-        request = self._prepare_enqueue(
-            task_obj,
-            args=args,
-            kwargs=call_kwargs,
-            scheduled_at=scheduled_at,
-            run_after=run_after,
-            expires_in=expires_in,
-            expires_at=expires_at,
-            key=key,
-            queue=queue,
-            priority=priority,
-            retries=retries,
-            retry_backoff=retry_backoff,
-            timeout=timeout,
-            execution_backend=execution_backend,
-            execution_profile=execution_profile,
-            description=description,
-            log_level=log_level,
-            log_success=log_success,
-            requeue_on_stale=requeue_on_stale,
-            metadata=metadata,
-        )
+        request = self._prepare_enqueue(task_obj, args=args, kwargs=call_kwargs, options=options)
         persisted_kwargs = await self._seal_kwargs(task_obj.name, call_kwargs)
         reserved_id: "UUID | None" = None
         if task_obj.unique_until == "forever" and request.key is not None:
@@ -615,21 +600,8 @@ class QueueService:
         enqueue_attempted = False
         try:
             if telemetry_enabled and runtime is not None:
-                span_attributes: "dict[str, object]" = {
-                    "messaging.system": "litestar_queues",
-                    "messaging.operation.name": "publish",
-                    "messaging.destination.name": request.queue,
-                    "queue.task.name": request.task_name,
-                    "queue.execution.backend": request.execution_backend,
-                }
-                if request.execution_profile:
-                    span_attributes["queue.execution.profile"] = request.execution_profile
-                metric_attributes = _publish_metric_attributes(
-                    queue=request.queue,
-                    task_name=request.task_name,
-                    execution_backend=request.execution_backend,
-                    execution_profile=request.execution_profile,
-                )
+                span_attributes = _queue_observability_attributes("publish", request)
+                metric_attributes = _queue_metric_attributes(request)
                 span = runtime.start_span("litestar_queues.publish", kind="producer", attributes=span_attributes)
                 started_at = time.perf_counter()
                 runtime.inject_trace_context(metadata)
@@ -679,61 +651,53 @@ class QueueService:
         *,
         args: "tuple[Any, ...]",
         kwargs: "dict[str, Any]",
-        scheduled_at: "datetime | None",
-        run_after: "float | timedelta | None",
-        expires_in: "float | timedelta | None",
-        expires_at: "datetime | None",
-        key: "str | None",
-        queue: "str | None",
-        priority: "int | None",
-        retries: "int | None",
-        retry_backoff: "float | RetryBackoff | None",
-        timeout: "float | None",
-        execution_backend: "str | None",
-        execution_profile: "str | None",
-        description: "str | None",
-        log_level: "str | None",
-        log_success: "bool | None",
-        requeue_on_stale: "bool | None",
-        metadata: "dict[str, Any] | None",
+        options: "_EnqueueOptions",
     ) -> "TaskRequest":
-        effective_key, identity_metadata = self._resolve_identity(task_obj, key, args, kwargs)
+        effective_key, identity_metadata = self._resolve_identity(task_obj, options.key, args, kwargs)
         effective_scheduled_at, effective_expires_at = _resolve_schedule_and_expiration(
-            task_obj, scheduled_at=scheduled_at, run_after=run_after, expires_in=expires_in, expires_at=expires_at
+            task_obj,
+            scheduled_at=options.scheduled_at,
+            run_after=options.run_after,
+            expires_in=options.expires_in,
+            expires_at=options.expires_at,
         )
         effective_execution_backend = (
-            execution_backend or task_obj.execution_backend or execution_backend_name(self._config.execution_backend)
+            options.execution_backend
+            or task_obj.execution_backend
+            or execution_backend_name(self._config.execution_backend)
         )
-        effective_execution_profile = execution_profile if execution_profile is not None else task_obj.execution_profile
+        effective_execution_profile = (
+            options.execution_profile if options.execution_profile is not None else task_obj.execution_profile
+        )
         registered = get_task_registry().get(task_obj.name)
-        metadata_timeout = timeout
+        metadata_timeout = options.timeout
         if (
             metadata_timeout is None
             and task_obj.timeout is not None
             and (registered is None or task_obj.timeout != registered.timeout)
         ):
             metadata_timeout = task_obj.timeout
-        _validate_task_timeout(timeout)
+        _validate_task_timeout(options.timeout)
         _validate_task_timeout(task_obj.timeout)
         effective_metadata = _task_metadata(
             task_obj,
-            metadata=metadata,
-            description=description,
-            log_level=log_level,
-            log_success=log_success,
-            requeue_on_stale=requeue_on_stale,
-            retry_backoff=retry_backoff,
+            metadata=options.metadata,
+            description=options.description,
+            log_level=options.log_level,
+            log_success=options.log_success,
+            requeue_on_stale=options.requeue_on_stale,
+            retry_backoff=options.retry_backoff,
             default_retry_backoff=self._config.retry_backoff,
             timeout=metadata_timeout,
         )
         effective_metadata.setdefault("log_success", self._config.log_success)
         effective_metadata.update(identity_metadata)
-        effective_queue = queue if queue is not None else task_obj.queue
+        effective_queue = options.queue if options.queue is not None else task_obj.queue
         effective_execution_backend = self._prepare_cloud_tasks_routing(
             record_execution=effective_execution_backend,
             execution_profile=effective_execution_profile,
             task_timeout=task_obj.timeout,
-            timeout=timeout,
+            timeout=options.timeout,
             scheduled_at=effective_scheduled_at,
             metadata=effective_metadata,
         )
@@ -742,8 +706,8 @@ class QueueService:
             args=args,
             kwargs=kwargs,
             queue=effective_queue,
-            priority=priority if priority is not None else task_obj.priority,
-            max_retries=retries if retries is not None else task_obj.retries,
+            priority=options.priority if options.priority is not None else task_obj.priority,
+            max_retries=options.retries if options.retries is not None else task_obj.retries,
             scheduled_at=effective_scheduled_at,
             expires_at=effective_expires_at,
             key=effective_key,
@@ -807,19 +771,19 @@ class QueueService:
                 replace(request, kwargs=sealed_kwargs, execution_backend=resolved_execution, metadata=metadata)
             )
         persisted = await self.get_queue_backend().enqueue_many(prepared)
+        expired_by_id: "dict[UUID, QueuedTaskRecord]" = {}
+        if any(record.status in {"pending", "scheduled"} and record.is_expired for record in persisted):
+            expired_by_id = {record.id: record for record in await self.expire_overdue_tasks()}
         results: "list[QueuedTaskRecord]" = []
         for record in persisted:
             if telemetry_enabled and runtime is not None:
-                runtime.record_counter(
-                    "litestar_queues.enqueue",
-                    attributes=_publish_metric_attributes(
-                        queue=record.queue,
-                        task_name=record.task_name,
-                        execution_backend=record.execution_backend,
-                        execution_profile=record.execution_profile,
-                    ),
-                )
-            current = await self._expire_if_due(record)
+                runtime.record_counter("litestar_queues.enqueue", attributes=_queue_metric_attributes(record))
+            current = expired_by_id.get(record.id)
+            if current is None:
+                if record.status in {"pending", "scheduled"} and record.is_expired:
+                    current = await self.get_queue_backend().get_task(record.id) or record
+                else:
+                    current = record
             scheduled = await self.schedule_persisted(current)
             results.append(await self._run_immediate(scheduled))
         return results
@@ -892,34 +856,39 @@ class QueueService:
         timeout: "float | None",
         scheduled_at: "datetime | None",
         metadata: "dict[str, Any]",
+        resolved_execution: "str | None" = None,
     ) -> "str":
         """Apply Cloud Tasks overflow routing, limit validation, and timeout metadata.
 
         Returns:
             The resolved execution backend name after any overflow routing.
         """
-        resolved_execution = self._resolve_cloud_tasks_overflow(
-            record_execution=record_execution,
-            task_timeout=task_timeout,
-            timeout=timeout,
-            execution_profile=execution_profile,
+        effective_execution = (
+            resolved_execution
+            if resolved_execution is not None
+            else self._resolve_cloud_tasks_overflow(
+                record_execution=record_execution,
+                task_timeout=task_timeout,
+                timeout=timeout,
+                execution_profile=execution_profile,
+            )
         )
         configured_execution = execution_backend_name(self._config.execution_backend)
-        if _CLOUD_TASKS_BACKEND in {configured_execution, resolved_execution}:
+        if _CLOUD_TASKS_BACKEND in {configured_execution, effective_execution}:
             validated_timeout = self._validate_cloud_tasks_record(
                 configured_execution=configured_execution,
-                record_execution=resolved_execution,
+                record_execution=effective_execution,
                 task_timeout=task_timeout,
                 timeout=timeout,
                 scheduled_at=scheduled_at,
             )
             if validated_timeout is not None:
                 metadata["timeout"] = validated_timeout
-        if resolved_execution != record_execution:
+        if effective_execution != record_execution:
             candidate_timeout = timeout if timeout is not None else task_timeout
             if candidate_timeout is not None:
                 metadata["timeout"] = candidate_timeout
-        return resolved_execution
+        return effective_execution
 
     def _resolve_cloud_tasks_overflow(
         self,
@@ -1139,6 +1108,7 @@ class QueueService:
         expected_retry_count: "int | None" = None,
         message: "str | None" = None,
         cancel_external: "bool" = True,
+        task_context: "TaskExecutionContext | None" = None,
     ) -> "tuple[bool, QueuedTaskRecord | None]":
         backend = self.get_queue_backend()
         if cancel_external:
@@ -1162,8 +1132,12 @@ class QueueService:
         if record is None:
             return True, None
         payload = {"status": record.status, "retry_count": record.retry_count}
-        task_context = _task_execution_context(record, worker_id=None, event_publisher=self.get_event_publisher())
-        await task_context.lifecycle("task.cancelled", message=message, payload=payload)
+        effective_context = (
+            task_context
+            if task_context is not None
+            else _task_execution_context(record, worker_id=None, event_publisher=self.get_event_publisher())
+        )
+        await effective_context.lifecycle("task.cancelled", message=message, payload=payload)
         self._log_task_event("Queue task cancelled", record, level=logging.INFO, payload=payload)
         if include_running:
             await backend.notify_worker_control(record.worker_id)
@@ -1244,32 +1218,18 @@ class QueueService:
     async def _fail_interrupted_task(
         self, record: "QueuedTaskRecord", *, worker_id: "str"
     ) -> "QueuedTaskRecord | None":
-        queued_at, retry_at = retry_schedule(record)
-        updated = await self.get_queue_backend().fail_task(
-            record.id,
-            INTERRUPTION_LIMIT_ERROR,
+        context = _task_execution_context(record, worker_id=worker_id, event_publisher=self.get_event_publisher())
+        final_record, status = await self._fail_record(
+            record,
+            RuntimeError(INTERRUPTION_LIMIT_ERROR),
+            context,
             retry=True,
-            expected_retry_count=record.retry_count,
-            retry_at=retry_at,
-            queued_at=queued_at,
+            error_message=INTERRUPTION_LIMIT_ERROR,
+            log_message="Queue task exceeded its shutdown interruption budget",
+            publish_claim_lost_on_miss=False,
+            include_exc_info=False,
         )
-        if updated is None:
-            return None
-        payload = {"status": updated.status, "retry_count": updated.retry_count, "will_retry": not updated.is_terminal}
-        context = _task_execution_context(updated, worker_id=worker_id, event_publisher=self.get_event_publisher())
-        await context.lifecycle("task.failed", message=INTERRUPTION_LIMIT_ERROR, payload=payload)
-        self._log_task_event(
-            "Queue task exceeded its shutdown interruption budget",
-            updated,
-            level=logging.ERROR,
-            payload={**payload, "error": INTERRUPTION_LIMIT_ERROR},
-        )
-        if updated.status == "failed":
-            await self._invoke_final_failure_hook(updated, RuntimeError(INTERRUPTION_LIMIT_ERROR))
-            await self._reschedule_if_needed(updated)
-        elif updated.status in {"pending", "scheduled"}:
-            updated = await self.schedule_persisted(updated)
-        return updated
+        return None if status == "claim_lost" else final_record
 
     async def reset_task_identity(self, key: "str") -> "bool":
         """Delete a ``unique_until="forever"`` reservation by its exact effective key.
@@ -1394,6 +1354,7 @@ class QueueService:
             expected_retry_count=record.retry_count,
             message=str(exc),
             cancel_external=False,
+            task_context=task_context,
         )
         if not cancelled:
             if on_status is not None:
@@ -1637,6 +1598,37 @@ class QueueService:
             return False, None, None, 0.0
         return True, updated, retry_at, retry_delay
 
+    async def _safe_publish_event(
+        self, event: "QueueEvent", *, record: "QueuedTaskRecord", warning_message: "str"
+    ) -> "None":
+        try:
+            await self.get_event_publisher().publish(event)
+        except Exception:
+            self._logger.warning(
+                warning_message,
+                exc_info=True,
+                extra={"queue_task_id": str(record.id), "queue_task_name": record.task_name},
+            )
+
+    async def _safe_reschedule(
+        self,
+        record: "QueuedTaskRecord",
+        *,
+        include_resident_only: "bool",
+        warning_message: "str",
+        isolate_errors: "bool" = True,
+    ) -> "None":
+        try:
+            await self._reschedule_if_needed(record, include_resident_only=include_resident_only)
+        except Exception:
+            if not isolate_errors:
+                raise
+            self._logger.warning(
+                warning_message,
+                exc_info=True,
+                extra={"queue_task_id": str(record.id), "queue_task_name": record.task_name},
+            )
+
     async def _post_fail_record(
         self,
         updated: "QueuedTaskRecord",
@@ -1645,21 +1637,21 @@ class QueueService:
         include_resident_only: "bool",
         isolate_errors: "bool",
         propagate_dispatch_error: "bool",
+        respect_horizon: "bool" = False,
     ) -> "QueuedTaskRecord":
         if updated.status == "failed":
             await self._invoke_final_failure_hook(updated, exc)
-            try:
-                await self._reschedule_if_needed(updated, include_resident_only=include_resident_only)
-            except Exception:
-                if not isolate_errors:
-                    raise
-                self._logger.warning(
-                    "Failed to reschedule recurring task after failure",
-                    exc_info=True,
-                    extra={"queue_task_id": str(updated.id), "queue_task_name": updated.task_name},
-                )
+            await self._safe_reschedule(
+                updated,
+                include_resident_only=include_resident_only,
+                warning_message="Failed to reschedule recurring task after failure",
+                isolate_errors=isolate_errors,
+            )
             return updated
-        if updated.status in {"pending", "scheduled"}:
+        if updated.status in {"pending", "scheduled"} and (
+            not respect_horizon
+            or not self._beyond_scheduling_horizon(updated.scheduled_at, execution_backend=updated.execution_backend)
+        ):
             try:
                 return await self.schedule_persisted(updated)
             except Exception:
@@ -1680,16 +1672,22 @@ class QueueService:
         *,
         retry: "bool",
         include_resident_only: "bool" = True,
+        error_message: "str | None" = None,
         log_message: "str" = "Queue task failed",
         isolate_errors: "bool" = False,
         propagate_dispatch_error: "bool" = False,
         publish_claim_lost_on_miss: "bool" = True,
+        include_exc_info: "bool" = True,
         on_status: "Callable[[str], None] | None" = None,
         on_settled: "Callable[[], None] | None" = None,
     ) -> "tuple[QueuedTaskRecord, str]":
-        error_message = self._format_failure_message(record, exc, isolate_errors=isolate_errors)
+        resolved_error = (
+            error_message
+            if error_message is not None
+            else self._format_failure_message(record, exc, isolate_errors=isolate_errors)
+        )
         persisted, updated, retry_at, retry_delay = await self._persist_task_failure(
-            record, error_message, retry=retry, isolate_errors=isolate_errors
+            record, resolved_error, retry=retry, isolate_errors=isolate_errors
         )
         if not persisted:
             return record, "failed"
@@ -1704,24 +1702,17 @@ class QueueService:
         if on_status is not None:
             on_status(updated.status)
         will_retry = retry and updated.status in {"pending", "scheduled"}
-        payload: "dict[str, Any]" = {
-            "status": updated.status,
-            "retry_count": updated.retry_count,
-            "will_retry": will_retry,
-        }
-        if will_retry:
-            payload["retry_delay"] = retry_delay
-            payload["retry_at"] = retry_at.isoformat() if retry_at is not None else None
-        log_payload: "dict[str, Any]" = {**payload, "error": error_message, "error_type": type(exc).__name__}
+        payload = _build_failure_payload(updated, will_retry=will_retry, retry_delay=retry_delay, retry_at=retry_at)
+        log_payload: "dict[str, Any]" = {**payload, "error": resolved_error, "error_type": type(exc).__name__}
         self._log_task_event(
             log_message,
             updated,
             level=logging.WARNING if will_retry else logging.ERROR,
             payload=log_payload,
-            exc_info=None if isinstance(exc, NonRetryableError) else exc,
+            exc_info=None if (not include_exc_info or isinstance(exc, NonRetryableError)) else exc,
         )
         try:
-            await task_context.lifecycle("task.failed", message=error_message, payload=payload)
+            await task_context.lifecycle("task.failed", message=resolved_error, payload=payload)
         except Exception:
             if not isolate_errors:
                 raise
@@ -1875,54 +1866,28 @@ class QueueService:
         if updated is None:
             return None
         will_retry = updated.status in {"pending", "scheduled"}
-        payload: "dict[str, Any]" = {
-            "status": updated.status,
-            "retry_count": updated.retry_count,
-            "will_retry": will_retry,
-            "reconciled": True,
-        }
-        if will_retry:
-            payload["retry_delay"] = retry_delay
-            payload["retry_at"] = retry_at.isoformat() if retry_at is not None else None
+        payload = _build_failure_payload(
+            updated, will_retry=will_retry, retry_delay=retry_delay, retry_at=retry_at, reconciled=True
+        )
         self._log_task_event(
             "Queue task failed",
             updated,
             level=logging.WARNING if will_retry else logging.ERROR,
             payload={**payload, "error": sanitized_error},
         )
-        try:
-            await self.get_event_publisher().publish(
-                _task_queue_event(updated, "task.failed", attempt=attempt, message=sanitized_error, payload=payload)
-            )
-        except Exception:
-            self._logger.warning(
-                "Failed to publish task.failed event during reconciliation",
-                exc_info=True,
-                extra={"queue_task_id": str(updated.id), "queue_task_name": updated.task_name},
-            )
-        if updated.status == "failed":
-            await self._invoke_final_failure_hook(updated, exc)
-            try:
-                await self._reschedule_if_needed(updated, include_resident_only=_RECONCILE_INCLUDE_RESIDENT_ONLY.get())
-            except Exception:
-                self._logger.warning(
-                    "Failed to reschedule recurring task after reconciled failure",
-                    exc_info=True,
-                    extra={"queue_task_id": str(updated.id), "queue_task_name": updated.task_name},
-                )
-            return updated
-        if will_retry and not self._beyond_scheduling_horizon(
-            updated.scheduled_at, execution_backend=updated.execution_backend
-        ):
-            try:
-                return await self.schedule_persisted(updated)
-            except Exception:
-                self._logger.warning(
-                    "Failed to redispatch task after reconciled retryable failure",
-                    exc_info=True,
-                    extra={"queue_task_id": str(updated.id), "queue_task_name": updated.task_name},
-                )
-        return updated
+        await self._safe_publish_event(
+            _task_queue_event(updated, "task.failed", attempt=attempt, message=sanitized_error, payload=payload),
+            record=updated,
+            warning_message="Failed to publish task.failed event during reconciliation",
+        )
+        return await self._post_fail_record(
+            updated,
+            exc,
+            include_resident_only=_RECONCILE_INCLUDE_RESIDENT_ONLY.get(),
+            isolate_errors=True,
+            propagate_dispatch_error=False,
+            respect_horizon=True,
+        )
 
     async def _reconcile_cancelled_task(
         self,
@@ -1947,16 +1912,11 @@ class QueueService:
             return None
         payload: "dict[str, Any]" = {"status": updated.status, "retry_count": updated.retry_count, "reconciled": True}
         self._log_task_event("Queue task cancelled", updated, level=logging.INFO, payload=payload)
-        try:
-            await self.get_event_publisher().publish(
-                _task_queue_event(updated, "task.cancelled", attempt=attempt, message=message, payload=payload)
-            )
-        except Exception:
-            self._logger.warning(
-                "Failed to publish task.cancelled event during reconciliation",
-                exc_info=True,
-                extra={"queue_task_id": str(updated.id), "queue_task_name": updated.task_name},
-            )
+        await self._safe_publish_event(
+            _task_queue_event(updated, "task.cancelled", attempt=attempt, message=message, payload=payload),
+            record=updated,
+            warning_message="Failed to publish task.cancelled event during reconciliation",
+        )
         return updated
 
     async def _reconcile_completed_task(
@@ -1972,25 +1932,17 @@ class QueueService:
         if updated is None:
             return None
         payload: "dict[str, Any]" = {"status": updated.status, "retry_count": updated.retry_count, "reconciled": True}
-        try:
-            await self.get_event_publisher().publish(
-                _task_queue_event(updated, "task.completed", attempt=attempt, payload=payload)
-            )
-        except Exception:
-            self._logger.warning(
-                "Failed to publish task.completed event during reconciliation",
-                exc_info=True,
-                extra={"queue_task_id": str(updated.id), "queue_task_name": updated.task_name},
-            )
+        await self._safe_publish_event(
+            _task_queue_event(updated, "task.completed", attempt=attempt, payload=payload),
+            record=updated,
+            warning_message="Failed to publish task.completed event during reconciliation",
+        )
         self._log_task_completed(updated)
-        try:
-            await self._reschedule_if_needed(updated, include_resident_only=_RECONCILE_INCLUDE_RESIDENT_ONLY.get())
-        except Exception:
-            self._logger.warning(
-                "Failed to reschedule recurring task after reconciled completion",
-                exc_info=True,
-                extra={"queue_task_id": str(updated.id), "queue_task_name": updated.task_name},
-            )
+        await self._safe_reschedule(
+            updated,
+            include_resident_only=_RECONCILE_INCLUDE_RESIDENT_ONLY.get(),
+            warning_message="Failed to reschedule recurring task after reconciled completion",
+        )
         return updated
 
     async def recover_stale_tasks(
@@ -2047,27 +1999,22 @@ class QueueService:
             record = records_by_id.get(task_id)
             if record is None:
                 continue
-            try:
-                exec_backend = self.get_execution_backend(record.execution_backend)
-            except ValueError:
-                continue
-            if not exec_backend.schedules_on_enqueue:
-                continue
-            examined += 1
             if record.status not in {"pending", "scheduled"} or self._beyond_scheduling_horizon(
                 record.scheduled_at, execution_backend=record.execution_backend
             ):
-                unchanged += 1
-                continue
-            try:
-                ref = await exec_backend.schedule(self, record)
-            except Exception:
-                failed += 1
-            else:
-                if ref is not None:
-                    changed += 1
-                else:
+                try:
+                    exec_backend = self.get_execution_backend(record.execution_backend)
+                except ValueError:
+                    continue
+                if exec_backend.schedules_on_enqueue:
+                    examined += 1
                     unchanged += 1
+                continue
+            ex, ch, fl, un = await self._dispatch_schedule_occurrence(record)
+            examined += ex
+            changed += ch
+            failed += fl
+            unchanged += un
         if examined == 0:
             return None
         return DispatchRepairResult(examined=examined, changed=changed, failed=failed, unchanged=unchanged)
@@ -2450,7 +2397,9 @@ class QueueService:
         active: "QueuedTaskRecord | None",
         execution_backend: "str",
     ) -> "tuple[QueuedTaskRecord, bool]":
-        metadata = self._schedule_occurrence_metadata(task_obj, schedule_metadata, scheduled_at)
+        metadata = self._schedule_occurrence_metadata(
+            task_obj, schedule_metadata, scheduled_at, resolved_execution=execution_backend
+        )
         queue_backend = self.get_queue_backend()
         if active is not None and not await self.cancel_task(active.id):
             current = await queue_backend.get_task(active.id)
@@ -2495,6 +2444,13 @@ class QueueService:
         record_execution = self._resolve_schedule_execution_backend(task_obj)
         if self._beyond_scheduling_horizon(scheduled_at, execution_backend=record_execution):
             if existing is not None:
+                if active is not None:
+                    await self._cancel_task(
+                        active.id,
+                        include_running=False,
+                        expected_retry_count=active.retry_count,
+                        message="Schedule next run exceeds scheduling horizon",
+                    )
                 await self._publish_schedule_rejected(existing)
                 return (0, 0, 0, 0, 0, 0)
             self._reject_beyond_scheduling_horizon(task_name, scheduled_at, execution_backend=record_execution)
@@ -2576,7 +2532,12 @@ class QueueService:
         raise QueueConfigurationError(msg)
 
     def _schedule_occurrence_metadata(
-        self, task_obj: "Task[Any, Any]", schedule_metadata: "dict[str, Any]", scheduled_at: "datetime | None"
+        self,
+        task_obj: "Task[Any, Any]",
+        schedule_metadata: "dict[str, Any]",
+        scheduled_at: "datetime | None",
+        *,
+        resolved_execution: "str | None" = None,
     ) -> "dict[str, Any]":
         """Build the metadata one occurrence of a recurring schedule runs under.
 
@@ -2596,6 +2557,7 @@ class QueueService:
             timeout=None,
             scheduled_at=scheduled_at,
             metadata=metadata,
+            resolved_execution=resolved_execution,
         )
         return metadata
 
@@ -2751,14 +2713,11 @@ class QueueService:
                 record, hook_attr="on_stale_failure", args=(record,), label="stale failure hook"
             )
             await self._invoke_final_failure_hook(record, RuntimeError(message))
-            try:
-                await self._reschedule_if_needed(record, include_resident_only=include_resident_only)
-            except Exception:
-                self._logger.warning(
-                    "Failed to reschedule recurring task after stale failure",
-                    exc_info=True,
-                    extra={"queue_task_id": str(record.id), "queue_task_name": record.task_name},
-                )
+            await self._safe_reschedule(
+                record,
+                include_resident_only=include_resident_only,
+                warning_message="Failed to reschedule recurring task after stale failure",
+            )
 
     async def _publish_expired_event(self, record: "QueuedTaskRecord", *, worker_id: "str | None") -> "None":
         payload = {
@@ -3081,15 +3040,21 @@ def _convert_argument(value: "Any", annotation: "Any", *, task_name: "str", labe
         raise NonRetryableError(msg) from exc
 
 
-def _publish_metric_attributes(
-    *, queue: "str", task_name: "str", execution_backend: "str", execution_profile: "str | None"
-) -> "dict[str, str]":
-    return {
-        "messaging.destination.name": queue,
-        "queue.task.name": task_name,
-        "queue.execution.backend": execution_backend,
-        "queue.execution.profile": execution_profile or "",
-    }
+def _build_failure_payload(
+    updated: "QueuedTaskRecord",
+    *,
+    will_retry: "bool",
+    retry_delay: "float",
+    retry_at: "datetime | None",
+    reconciled: "bool" = False,
+) -> "dict[str, Any]":
+    payload: "dict[str, Any]" = {"status": updated.status, "retry_count": updated.retry_count, "will_retry": will_retry}
+    if reconciled:
+        payload["reconciled"] = True
+    if will_retry:
+        payload["retry_delay"] = retry_delay
+        payload["retry_at"] = retry_at.isoformat() if retry_at is not None else None
+    return payload
 
 
 class _ExecutionObservability:

@@ -171,7 +171,7 @@ def write_llms_files(site_dir: Path = DEFAULT_SITE_DIR, docs_dir: Path = DEFAULT
     llms_index_lines = [
         "# Litestar Queues",
         "",
-        "> Task queues, workers, schedules, realtime event streams, and storage/execution backend integrations for Litestar.",
+        "> Async task queues, workers, and schedules for Litestar.",
         "",
         "## Documentation Index",
         "",

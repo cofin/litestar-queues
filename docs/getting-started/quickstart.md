@@ -14,7 +14,7 @@ Create `app.py` with the following code:
 
 1. **`@task(queue="reports")`** wraps `render_report` in a `Task` bound to the `"reports"` queue and registers it in the task registry while preserving its direct async callability.
 2. **`QueueConfig()`** defaults to `queue_backend="ephemeral"` (a zero-config, cross-process WAL SQLite database) and `WorkerConfig(placement="server")`.
-3. **`QueuePlugin`** registers `QueueService` for dependency injection (`queue_service: NamedDependency[QueueService]`) and hooks into the Litestar CLI so `litestar run` automatically supervises a dedicated worker subprocess.
+3. **`QueuePlugin`** registers `QueueService` for dependency injection (`queue_service: NamedDependency[QueueService]`, or `TypeDependency[QueueService]` on Litestar 3) and hooks into the Litestar CLI so `litestar run` automatically supervises a dedicated worker subprocess. On Litestar 3, annotate handler parameters with `NamedDependency[...]` or `TypeDependency[...]` rather than relying on implicit parameter names.
 
 ## Run the Application
 
