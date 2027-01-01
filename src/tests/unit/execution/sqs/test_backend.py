@@ -383,3 +383,46 @@ async def test_close_waits_for_in_flight_client_creation_and_exits_context(monke
     assert created_contexts[0].exited is True
     assert backend._client is None
     assert backend._client_context is None
+
+
+@pytest.mark.parametrize(("retries", "expected_status", "expected_sends"), [(1, "pending", 2), (0, "failed", 1)])
+async def test_sqs_crash_redelivery_recovered_by_default_stale_sweep(
+    retries: "int", expected_status: "str", expected_sends: "int"
+) -> "None":
+    from litestar_queues.consumer import TaskExitCode, consume_one
+    from litestar_queues.worker import Worker
+
+    @task(f"tasks.sqs_crash_recover_{retries}", retries=retries, execution_backend="sqs")
+    async def crash() -> "None":
+        return None
+
+    execution_config = SqsExecutionConfig(queue_url="http://sqs.test/queue")
+    client = FakeSqsClient()
+    queue_backend = InMemoryQueueBackend()
+    config = QueueConfig(
+        queue_backend="memory", execution_backend=execution_config, worker=WorkerConfig(placement="external")
+    )
+    execution_backend = SqsExecutionBackend(config, execution_config=execution_config, client=client)
+
+    async with QueueService(config, queue_backend=queue_backend, execution_backend=execution_backend) as service:
+        enqueued = await service.enqueue(crash)
+        worker = Worker(service)
+        await worker.run_once()
+        dispatched = await queue_backend.get_task(enqueued.id)
+        assert dispatched is not None
+        attempt_ref = dispatched.execution_ref
+        assert attempt_ref is not None
+        await queue_backend.claim_task(enqueued.id, expected_retry_count=0, expected_execution_ref=attempt_ref)
+
+        outcome = await consume_one(service, enqueued.id, expected_retry_count=0, expected_execution_ref=attempt_ref)
+        assert outcome is TaskExitCode.CLAIM_LOST
+
+        queue_backend._records[enqueued.id].heartbeat_at = datetime.now(UTC) - timedelta(seconds=301)
+        await worker._maybe_requeue_stale()
+        await worker._maybe_reconcile_external()
+        await worker.run_once()
+        final = await queue_backend.get_task(enqueued.id)
+
+    assert final is not None
+    assert final.status == expected_status
+    assert len(client.sent) == expected_sends

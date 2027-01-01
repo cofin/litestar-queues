@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from litestar_queues.task import Task
 
 __all__ = (
+    "DEFAULT_STALE_AFTER",
     "STALE_REQUEUE_PRIORITY",
     "ExecutionBackendConfig",
     "ExecutionBackendConfigProtocol",
@@ -60,6 +61,9 @@ __all__ = (
     "execution_backend_name",
     "queue_backend_name",
 )
+
+DEFAULT_STALE_AFTER: "float" = 300.0
+"""Default stale-running heartbeat age threshold in seconds."""
 
 STALE_REQUEUE_PRIORITY: "StaleRequeuePriority" = "preserve"
 """Default stale-requeue policy: recovered work keeps the priority it was enqueued with."""
@@ -501,8 +505,8 @@ class WorkerConfig:
     reconcile_interval: "float" = 30
     """Interval between external-execution reconciliation passes in seconds."""
 
-    stale_after: "float | None" = None
-    """Running-task age threshold in seconds; ``None`` disables stale recovery."""
+    stale_after: "float | None" = DEFAULT_STALE_AFTER
+    """Running-task age threshold in seconds; defaults to ``300.0`` and scales up when ``heartbeat_interval * (heartbeat_miss_threshold + 1)`` is larger. ``None`` disables stale recovery."""
 
     stale_check_interval: "float" = 60.0
     """Interval between stale-task recovery passes in seconds."""
@@ -612,6 +616,9 @@ class WorkerConfig:
             if self.queues and queue not in self.queues:
                 msg = f"WorkerConfig.queue_concurrency contains {queue!r}, which is not in WorkerConfig.queues."
                 raise QueueConfigurationError(msg)
+        if self.stale_after == DEFAULT_STALE_AFTER:
+            heartbeat_budget = self.heartbeat_interval * (self.heartbeat_miss_threshold + 1)
+            self.stale_after = max(DEFAULT_STALE_AFTER, heartbeat_budget)
 
 
 @dataclass(slots=True)

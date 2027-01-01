@@ -461,7 +461,11 @@ async def test_worker_periodic_requeue_calls_backend_on_cadence() -> "None":
 async def test_worker_skips_periodic_requeue_when_stale_after_is_none() -> "None":
     backend = _CountingInMemoryQueueBackend()
     async with QueueService(
-        QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory", execution_backend="local"),
+        QueueConfig(
+            worker=WorkerConfig(placement="external", stale_after=None),
+            queue_backend="memory",
+            execution_backend="local",
+        ),
         queue_backend=backend,
     ) as service:
         worker = Worker(service)
@@ -470,6 +474,32 @@ async def test_worker_skips_periodic_requeue_when_stale_after_is_none() -> "None
             await worker._maybe_requeue_stale()
 
     assert backend.requeue_calls == []
+
+
+async def test_local_worker_default_config_recovers_stale_running_task() -> "None":
+    clear_task_registry()
+
+    @task("tasks.local_default_stale_recovery", retries=1)
+    async def stalled() -> "str":
+        return "ok"
+
+    backend = InMemoryQueueBackend()
+    async with QueueService(
+        QueueConfig(worker=WorkerConfig(placement="external"), queue_backend="memory", execution_backend="local"),
+        queue_backend=backend,
+    ) as service:
+        result = await service.enqueue(stalled)
+        claimed, _ = await service.claim_task(result.id)
+        assert claimed is not None
+        backend._records[result.id].heartbeat_at = datetime.now(UTC) - timedelta(seconds=301)
+        worker = Worker(service)
+
+        await worker._maybe_requeue_stale()
+        recovered = await backend.get_task(result.id)
+
+    assert recovered is not None
+    assert recovered.status == "pending"
+    assert recovered.retry_count == 1
 
 
 async def test_worker_periodic_requeue_respects_cadence_window() -> "None":

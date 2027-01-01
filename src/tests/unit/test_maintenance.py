@@ -9,10 +9,12 @@ from typing import TYPE_CHECKING, Any, cast
 import pytest
 
 from litestar_queues import (
+    QueueConfig,
     QueueMaintenanceConfig,
     QueueMaintenancePhaseResult,
     QueueMaintenanceService,
     QueueMaintenanceSummary,
+    WorkerConfig,
 )
 from litestar_queues.events import QueueEventRetentionRule
 from litestar_queues.exceptions import QueueConfigurationError
@@ -119,11 +121,13 @@ class _StubService:
         is_external: "bool" = False,
         has_schedules: "bool" = False,
         event_log: "_StubEventLog | None" = None,
+        worker_stale_after: "float | None" = None,
     ) -> "None":
         self._backend = backend
         self._execution_backend = _StubExecutionBackend(is_external=is_external)
         self._has_schedules = has_schedules
         self._event_log = event_log
+        self.config = QueueConfig(worker=WorkerConfig(placement="external", stale_after=worker_stale_after))
         self.expire_calls: "list[int | None]" = []
         self.reconcile_calls: "list[int | None]" = []
         self.reconcile_resident_flags: "list[bool]" = []
@@ -985,3 +989,13 @@ async def test_maintenance_route_logs_and_isolates_hook_exceptions(
     ]
     assert len(hook_logs) == 1
     assert hook_logs[0].exc_info is not None
+
+
+async def test_maintenance_inherits_worker_stale_after_when_unset() -> "None":
+    backend = _StubBackend()
+    stub = _StubService(backend=backend, worker_stale_after=450.0)
+    summary = await _run(stub, QueueMaintenanceConfig(), phases=["stale"])
+    stale_phase = summary.phases[0]
+    assert stale_phase.phase == "stale"
+    assert stale_phase.status == "completed"
+    assert stub.recover_calls == [(timedelta(seconds=450.0), 100)]

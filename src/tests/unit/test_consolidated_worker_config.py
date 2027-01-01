@@ -41,6 +41,13 @@ def test_claim_loss_cancellation_defaults_on_and_is_opt_out() -> None:
     assert Worker(service, WorkerConfig(cancel_on_claim_loss=False))._heartbeat_manager._on_claim_lost is None
 
 
+def test_worker_stale_after_defaults_and_scales_with_heartbeat_budget() -> None:
+    assert WorkerConfig().stale_after == 300.0
+    assert WorkerConfig(stale_after=None).stale_after is None
+    assert WorkerConfig(heartbeat_interval=120.0, heartbeat_miss_threshold=2).stale_after == 360.0
+    assert WorkerConfig(stale_after=30.0, heartbeat_interval=120.0).stale_after == 30.0
+
+
 def test_worker_startup_timeout_must_be_positive() -> None:
     assert WorkerConfig(startup_timeout=0.25).startup_timeout == 0.25
 

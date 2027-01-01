@@ -20,7 +20,7 @@ _MAINTENANCE_DOCS = (DOCS / "execution" / "maintenance.md").read_text()
 
 
 def test_retention_defaults_are_non_destructive() -> None:
-    """Stale recovery and both retention phases stay disabled by default."""
+    """Maintenance leaves stale recovery unset to inherit the worker default and disables retention phases."""
     config = QueueMaintenanceConfig()
     assert config.stale_after is None
     assert config.terminal_retention is None

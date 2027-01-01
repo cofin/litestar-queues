@@ -89,9 +89,10 @@ class QueueMaintenanceConfig:
 
     Durations and retention values are seconds. Every limit and duration must be
     positive and ``coordination_timeout`` must exceed ``time_budget`` so ownership outlives
-    the whole run. ``stale_after``,
-    ``terminal_retention``, and ``event_retention_rules`` default to ``None`` (or empty) which
-    disables their phase; there are no destructive defaults.
+    the whole run. ``stale_after`` defaults to ``None``, which inherits
+    ``WorkerConfig.stale_after`` (``300.0`` seconds by default).
+    ``terminal_retention`` and ``event_retention_rules`` default to ``None`` (or empty),
+    disabling their phases so there are no destructive retention defaults.
     """
 
     time_budget: "float" = 300.0
@@ -107,7 +108,7 @@ class QueueMaintenanceConfig:
     """Maximum external executions reconciled in one run."""
 
     stale_after: "float | None" = None
-    """Running-task age threshold in seconds; ``None`` disables stale recovery."""
+    """Running-task age threshold in seconds; ``None`` inherits ``WorkerConfig.stale_after``."""
 
     stale_limit: "int" = 100
     """Maximum stale running tasks recovered in one run."""
@@ -483,13 +484,18 @@ class QueueMaintenanceService:
             raise QueueConfigurationError(msg)
         return tuple(phase for phase in PHASE_ORDER if phase in requested)
 
+    def _effective_stale_after(self) -> "float | None":
+        if self._config.stale_after is not None:
+            return self._config.stale_after
+        return self._service.config.worker.stale_after
+
     def _phase_enabled(self, phase: "MaintenancePhase") -> "bool":
         if phase == "expire":
             return True
         if phase == "external":
             return any(backend.is_external for backend in self._service.get_execution_backends().values())
         if phase == "stale":
-            return self._config.stale_after is not None
+            return self._effective_stale_after() is not None
         if phase == "schedules":
             return self._service.has_registered_schedules(include_resident_only=False)
         if phase == "terminal":
@@ -538,7 +544,7 @@ class QueueMaintenanceService:
             )
         if phase == "stale":
             return await self._service.recover_stale_tasks(
-                stale_after=timedelta(seconds=cast("float", self._config.stale_after)),
+                stale_after=timedelta(seconds=cast("float", self._effective_stale_after())),
                 limit=self._config.stale_limit,
                 include_resident_only=False,
             )

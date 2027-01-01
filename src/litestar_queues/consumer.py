@@ -23,7 +23,7 @@ from uuid import UUID
 
 from litestar_queues._environment import CONFIG_FACTORY_ENV, TASK_ID_ENV
 from litestar_queues.backends.base import is_dispatch_reservation_stale, is_external_dispatch_reservation
-from litestar_queues.config import QueueConfig
+from litestar_queues.config import DEFAULT_STALE_AFTER, QueueConfig
 from litestar_queues.events import bind_beat_sink
 from litestar_queues.exceptions import QueueConfigurationError
 from litestar_queues.models import HeartbeatTouch, _ensure_utc_datetime
@@ -856,7 +856,7 @@ def _stale_after_delta(config: "QueueConfig") -> "timedelta":
         return timedelta(seconds=config.maintenance.stale_after)
     if config.worker.stale_after is not None:
         return timedelta(seconds=config.worker.stale_after)
-    return timedelta(seconds=300.0)
+    return timedelta(seconds=DEFAULT_STALE_AFTER)
 
 
 def _runtime_logger(*, config: "QueueConfig | None" = None, service: "QueueService | None" = None) -> "logging.Logger":

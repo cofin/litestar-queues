@@ -4687,3 +4687,30 @@ async def test_enqueue_many_refetches_concurrently_expired_record_when_sweep_ret
     assert executed == []
     assert len(results) == 1
     assert results[0].status == "expired"
+
+
+async def test_immediate_execution_refreshes_heartbeat_for_long_task() -> "None":
+    clear_task_registry()
+    touch_calls: "list[int]" = []
+
+    class _RecordingHeartbeatBackend(InMemoryQueueBackend):
+        async def touch_heartbeats(self, touches: "Any") -> "Any":
+            touch_calls.append(len(touches))
+            return await super().touch_heartbeats(touches)
+
+    @task("tasks.immediate_heartbeat")
+    async def slow_inline() -> "str":
+        await asyncio.sleep(0.08)
+        return "done"
+
+    backend = _RecordingHeartbeatBackend()
+    config = QueueConfig(
+        worker=WorkerConfig(placement="external", heartbeat_interval=0.02, heartbeat_jitter_fraction=0.0),
+        queue_backend="memory",
+        execution_backend="immediate",
+    )
+    async with QueueService(config, queue_backend=backend) as service:
+        result = await service.enqueue(slow_inline)
+
+    assert result.status == "completed"
+    assert len(touch_calls) >= 1
